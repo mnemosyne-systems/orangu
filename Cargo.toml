@@ -84,7 +84,7 @@ ocrs = { version = "0.14.0", default-features = false, features = ["onnx"] }
 rten = { version = "0.28.0", default-features = false, features = ["onnx_format"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
-calamine = "0.38.0"
+calamine = "0.39.0"
 chrono = "0.4.45"
 zip = "9.6.0"
 quick-xml = "0.42.0"

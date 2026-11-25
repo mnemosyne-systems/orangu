@@ -1,7 +1,7 @@
 # The inference engine: a contributor's map
 
-`orangu-server` carries twenty-three architecture modules across twenty-five
-servable architecture families — twenty-two language models, two diffusion
+`orangu-server` carries twenty-four architecture modules across twenty-six
+servable architecture families — twenty-three language models, two diffusion
 transformers, one for pictures and one for video, and one speech model, each
 of the last three with a module of its own outside `engine::arch` — and six
 device backends.
@@ -257,10 +257,10 @@ Architectures, by what they are rather than by name:
 | `nemotron` | one sub-layer per block, rectangular SSM state, gate-less squared-ReLU FFN — routed (`nemotron_h_moe`) or dense (`nemotron_h`) |
 | `dflash` | not a servable model — a draft sidecar that resolves to its target |
 
-Thirty modules above, twenty-three architecture modules: `qwen_hybrid`, `kda`,
+Thirty-one modules above, twenty-four architecture modules: `qwen_hybrid`, `kda`,
 `hyper`, `indexer`, `dsa`, `ffn` and `position` are shared parts, not
 architectures of their own.
-Twenty-six `ArchFamily` variants, twenty-five *servable* families: `dflash` is a
+Twenty-seven `ArchFamily` variants, twenty-six *servable* families: `dflash` is a
 module and a variant but resolves to the model it drafts for rather than
 serving itself, and `QwenImage`, `Ltxv` and `Qwen3Tts` are variants whose
 modules live outside `engine::arch` altogether (below). Those are the two

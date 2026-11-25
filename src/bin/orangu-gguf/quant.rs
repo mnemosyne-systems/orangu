@@ -526,6 +526,7 @@ fn allows_quantization(name: &str, dims: &[u64], architecture: &str) -> bool {
             "attn_v_b.weight",
         ],
         "xing4_0" => &["hc_"],
+        "whisper" => &["audio.conv.", "position_embd.weight"],
         _ => &[],
     };
     if kept.iter().any(|s| has(s)) {

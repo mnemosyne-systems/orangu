@@ -173,16 +173,13 @@ struct RoleFlags {
     /// Embedding only.
     #[arg(long)]
     embedding: bool,
-    /// Picture generation — a qwen_image, qwen_image_2_1, flux2_klein, moss_image or minimax_h3_image model, the only kind this role
-    /// serves and the only role such a model is served in.
+    /// Picture generation (qwen_image, qwen_image_2_1, flux2_klein, moss_image, minimax_h3_image).
     #[arg(long)]
     image: bool,
-    /// Video generation — an ltxv model (LTX-2.5), the only kind this role serves and the only
-    /// role such a model is served in.
+    /// Video generation (ltxv).
     #[arg(long)]
     video: bool,
-    /// Text to speech — a qwen3tts model (Qwen3-TTS), the only kind this role serves and the
-    /// only role such a model is served in.
+    /// Text to speech (qwen3tts).
     #[arg(long)]
     audio: bool,
 }
@@ -582,6 +579,20 @@ enum Command {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Transcribe a WAV file with a speech-to-text model (proof of concept).
+    #[command(hide = true)]
+    Transcribe {
+        /// A path to a speech-to-text .gguf file.
+        model: PathBuf,
+        /// A WAV file to transcribe.
+        audio: PathBuf,
+        /// The spoken language (`en`, `de`, ...); detected when omitted.
+        #[arg(long)]
+        language: Option<String>,
+        /// Encode full thirty-second windows, not only the sound.
+        #[arg(long)]
+        full_window: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -616,6 +627,7 @@ impl Command {
             Command::Refresh { .. } => "refresh",
             Command::Bundle { .. } => "bundle",
             Command::Prune { .. } => "prune",
+            Command::Transcribe { .. } => "transcribe",
         }
     }
 }
@@ -3611,6 +3623,9 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
         );
     }
     let threads = configure_cpu_threads(threads_flag, conf.threads)?;
+    if conf.codec.is_none() && conf.voices.is_none() {
+        orangu::model_download::download_audio_companions(&conf.models, &path, None)?;
+    }
     let companions = engine::audio::Companions::locate(
         &conf.models,
         conf.codec.as_deref(),
@@ -5857,7 +5872,53 @@ fn run_command(
             yes,
         }),
         Command::Prune { identifier, yes } => prune::run(identifier, yes),
+        Command::Transcribe {
+            model,
+            audio,
+            language,
+            full_window,
+        } => transcribe(&model, &audio, language.as_deref(), full_window),
     }
+}
+
+/// `transcribe`: one WAV file through a speech-to-text model on the CPU,
+/// the text on stdout and the timings on stderr.
+fn transcribe(model: &Path, audio: &Path, language: Option<&str>, full_window: bool) -> Result<()> {
+    let started = std::time::Instant::now();
+    let model = engine::speech::load(model, Arc::new(engine::backend::CpuBackend))?;
+    let loaded = started.elapsed();
+    let bytes = std::fs::read(audio).with_context(|| format!("reading {}", audio.display()))?;
+    let samples = engine::speech::wav::decode(&bytes)
+        .with_context(|| format!("decoding {}", audio.display()))?;
+    let options = engine::speech::Options {
+        language: language.map(str::to_string),
+        full_windows: full_window,
+    };
+    let t = model.transcribe(&samples, &options)?;
+    println!("{}", t.text);
+    eprintln!(
+        "{}, language {}, {:.1}s of audio; load {:.2}s, mel {:.2}s, encode {:.2}s, decode {:.2}s ({} tokens)",
+        model.family(),
+        t.language,
+        t.seconds,
+        loaded.as_secs_f32(),
+        t.timings.mel.as_secs_f32(),
+        t.timings.encode.as_secs_f32(),
+        t.timings.decode.as_secs_f32(),
+        t.timings.tokens
+    );
+    let stages: Vec<String> = t
+        .timings
+        .stages
+        .iter()
+        .map(|(s, d)| format!("{s} {:.2}s", d.as_secs_f32()))
+        .collect();
+    eprintln!(
+        "encoder ({} positions): {}",
+        t.timings.positions,
+        stages.join(", ")
+    );
+    Ok(())
 }
 
 /// Display order for `list`. Indices always refer to the canonical,
