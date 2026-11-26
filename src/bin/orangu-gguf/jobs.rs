@@ -33,7 +33,9 @@ use orangu::engine::importance::Entry;
 use orangu::workers::protocol::{Message, read_frame, write_message};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -418,8 +420,64 @@ impl Piece<'_> {
     }
 }
 
+/// A link's reader that ends as soon as the link is cut, even while it is
+/// waiting for an answer. A timeout with no cut is retried, so a slow pass
+/// that is still wanted reads its whole answer; only the cut flag ends it
+/// early. It borrows the reader, so nothing is wrapped into the link itself.
+struct CutReader<'a> {
+    inner: &'a mut (dyn Read + Send),
+    cut: &'a AtomicBool,
+}
+
+impl Read for CutReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.cut.load(Ordering::Relaxed) {
+                // Not `Interrupted`: `read_exact` retries that kind, which
+                // would spin here because the flag stays set.
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the link was cut",
+                ));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Sends one job on `link` and waits for its answer.
 pub fn call(link: &mut Claimed, name: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+    call_on(link, name, data, None)
+}
+
+/// Sends one job on `link` and waits for its answer, ending early when `cut`
+/// is set. The link's socket needs a short read timeout so a cut is noticed
+/// while the read waits.
+pub fn call_cut(
+    link: &mut Claimed,
+    name: &str,
+    data: Vec<u8>,
+    cut: &AtomicBool,
+) -> Result<Vec<u8>> {
+    call_on(link, name, data, Some(cut))
+}
+
+fn call_on(
+    link: &mut Claimed,
+    name: &str,
+    data: Vec<u8>,
+    cut: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
     write_message(
         &mut *link.link.writer,
         0,
@@ -428,7 +486,17 @@ pub fn call(link: &mut Claimed, name: &str, data: Vec<u8>) -> Result<Vec<u8>> {
             data,
         },
     )?;
-    match read_frame(&mut *link.link.reader)?.1 {
+    let answer = match cut {
+        Some(cut) => {
+            read_frame(&mut CutReader {
+                inner: &mut *link.link.reader,
+                cut,
+            })?
+            .1
+        }
+        None => read_frame(&mut *link.link.reader)?.1,
+    };
+    match answer {
         Message::JobDone { data } => Ok(data),
         Message::Error(e) => Err(anyhow!("{}", e.message)),
         other => Err(anyhow!("it answered {other:?}")),
@@ -966,5 +1034,74 @@ mod tests {
             (2, &stats["blk.0.ffn_down.weight"].sums, &vec![7, 9])
         );
         assert!(decode_entries(&encode_entries(&stats)[..10]).is_err());
+    }
+
+    #[test]
+    fn a_cut_reader_ends_a_waiting_read() {
+        struct Idle;
+        impl Read for Idle {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+        let cut = AtomicBool::new(false);
+        let kind = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let mut reader = CutReader {
+                    inner: &mut Idle,
+                    cut: &cut,
+                };
+                reader.read(&mut [0u8; 4]).unwrap_err().kind()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cut.store(true, Ordering::Relaxed);
+            waiting.join().unwrap()
+        });
+        // Not Interrupted: `read_exact` would retry that and spin.
+        assert_eq!(kind, io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_cut_reader_retries_a_timeout_that_was_not_a_cut() {
+        struct Slow(bool);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                buf[0] = 7;
+                Ok(1)
+            }
+        }
+        let cut = AtomicBool::new(false);
+        let mut slow = Slow(false);
+        let mut reader = CutReader {
+            inner: &mut slow,
+            cut: &cut,
+        };
+        let mut buf = [0u8; 1];
+        assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], 7);
+    }
+
+    #[test]
+    fn a_cut_reader_reports_a_real_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            }
+        }
+        let cut = AtomicBool::new(false);
+        let mut reader = CutReader {
+            inner: &mut Broken,
+            cut: &cut,
+        };
+        assert_eq!(
+            reader.read(&mut [0u8; 4]).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
     }
 }

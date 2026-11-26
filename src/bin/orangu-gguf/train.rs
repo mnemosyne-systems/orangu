@@ -515,14 +515,14 @@ pub fn run<N: Network>(
                     at_once,
                     &counted,
                 )
-                .map(|(losses, ran)| {
-                    by_node[0] += ran[0];
-                    for (name, count) in present.iter().zip(&ran[1..]) {
+                .map(|step| {
+                    by_node[0] += step.ran[0];
+                    for (name, count) in present.iter().zip(&step.ran[1..]) {
                         if let Some(at) = names.iter().position(|n| n == name) {
                             by_node[at] += count;
                         }
                     }
-                    losses
+                    step.losses
                 })
             };
             let saved = saver.map(|s| {
