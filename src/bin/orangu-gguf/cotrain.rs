@@ -30,19 +30,26 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
 
 use crate::aligned::Aligned;
-use crate::jobs::{Bytes, Reader, call};
+use crate::jobs::{Bytes, Reader, call_cut};
 use crate::node::Claimed;
 use crate::train::Network;
 
 /// Floats in one message: parameters and gradients travel in pieces of at
 /// most this many.
 const PIECE: usize = 32 << 20;
+
+/// How often a claimed link's reader wakes so it can notice that the link was
+/// cut. On Windows a `shutdown` does not always wake a read already in
+/// progress, so the socket is read with this timeout and the cut flag is
+/// checked between reads.
+const CUT_POLL: Duration = Duration::from_millis(100);
 
 /// What a node holds for training: a model, and the gradient of the last
 /// sequence it ran.
@@ -177,11 +184,15 @@ pub fn serve(
                 );
             }
             #[cfg(test)]
-            std::thread::sleep(std::time::Duration::from_millis(
-                tests::REMOTE_PAUSE_MS.load(std::sync::atomic::Ordering::Relaxed),
-            ));
+            let pause = tests::REMOTE_PAUSE_MS.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            tests::pause_remote(pause);
             let began = Instant::now();
             let loss = t.run(&window, sequence);
+            #[cfg(test)]
+            if pause != 0 {
+                tests::SLOW_PASS_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             eprintln!(
                 "train: a sequence of {sequence} tokens ran in {:.1} s, loss {loss:.4}",
                 began.elapsed().as_secs_f64()
@@ -209,20 +220,21 @@ pub fn serve(
     }
 }
 
-/// Sends `model`'s kind, config and parameters to `link`.
-fn send_model<N: Network>(link: &mut Claimed, model: &N) -> Result<()> {
+/// Sends `model`'s kind, config and parameters to `link`, stopping early if
+/// the link is cut.
+fn send_model<N: Network>(link: &mut Claimed, model: &N, cut: &AtomicBool) -> Result<()> {
     let mut open = Bytes::default();
     open.u64(u64::from(N::KIND));
     let mut config = Vec::new();
     N::write_config(&mut config, model.config())?;
     open.blob(&config);
-    call(link, "train-open", open.0)?;
+    call_cut(link, "train-open", open.0, cut)?;
     let params = model.params();
     for (i, piece) in params.chunks(PIECE).enumerate() {
         let mut w = Bytes::default();
         w.u64((i * PIECE) as u64);
         w.floats(piece);
-        call(link, "train-weights", w.0)?;
+        call_cut(link, "train-weights", w.0, cut)?;
     }
     Ok(())
 }
@@ -234,12 +246,13 @@ fn remote_pass(
     window: &[u32],
     sequence: usize,
     mut grads: Aligned,
+    cut: &AtomicBool,
 ) -> Result<(f32, Aligned, f64, f64)> {
     let mut w = Bytes::default();
     w.tokens(window);
     w.u64(sequence as u64);
     let began = Instant::now();
-    let loss = call(link, "train-pass", w.0)?;
+    let loss = call_cut(link, "train-pass", w.0, cut)?;
     let passed = began.elapsed().as_secs_f64();
     let began = Instant::now();
     let loss = f32::from_le_bytes(
@@ -251,7 +264,7 @@ fn remote_pass(
         let mut w = Bytes::default();
         w.u64((i * PIECE) as u64);
         w.u64(piece.len() as u64);
-        let data = call(link, "train-gradient", w.0)?;
+        let data = call_cut(link, "train-gradient", w.0, cut)?;
         if data.len() != piece.len() * 4 {
             bail!("a gradient piece came back as {} bytes", data.len());
         }
@@ -282,6 +295,20 @@ impl Shared {
     }
 }
 
+/// One step's result: each window's loss, in order; how many windows each
+/// node ran (this one first); and which claimed links were released on
+/// purpose or lost, as indices into the links the step was given. Released
+/// and lost links are gone from that list too. `released` and `lost` are
+/// read by callers that need to tell the two apart (the step's tests do);
+/// production logging already happens as each link goes.
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct Step {
+    pub losses: Vec<f32>,
+    pub ran: Vec<usize>,
+    pub released: Vec<usize>,
+    pub lost: Vec<usize>,
+}
+
 /// One step's gradient into `grads` (zero on the way in), each of `windows`
 /// run here or on one of `links` and the results added in window order.
 /// This node runs its share of the windows still to start, up to `at_once`
@@ -289,8 +316,8 @@ impl Shared {
 /// runs the windows the nodes are still at, and a node it finishes one
 /// before (its connection cut, its pass not waited for), or that ran none,
 /// is released. `counted` is called after each window. Lost and released
-/// links are removed. Returns each window's loss, in order, and how many
-/// windows each node ran.
+/// links are removed, and reported separately so a caller can tell a link
+/// that failed from one this step let go on purpose.
 #[allow(clippy::too_many_arguments)]
 pub fn step<N: Network>(
     model: &N,
@@ -301,7 +328,7 @@ pub fn step<N: Network>(
     spare: &mut Vec<Aligned>,
     at_once: usize,
     counted: &(dyn Fn() + Sync),
-) -> Result<(Vec<f32>, Vec<usize>)> {
+) -> Result<Step> {
     let len = grads.len();
     let keep = spare.len();
     let shared = Mutex::new(Shared {
@@ -391,9 +418,7 @@ pub fn step<N: Network>(
     let names: Vec<String> = links.iter().map(|l| l.found.name.clone()).collect();
     // Each link's socket, to cut a link this node has overtaken.
     let sockets: Vec<_> = links.iter().map(|l| l.link.tcp.clone()).collect();
-    let cut: Vec<std::sync::atomic::AtomicBool> = (0..links.len())
-        .map(|_| std::sync::atomic::AtomicBool::new(false))
-        .collect();
+    let cut: Vec<AtomicBool> = (0..links.len()).map(|_| AtomicBool::new(false)).collect();
     let mb = |floats: usize| floats as f64 * 4.0 / 1e6;
     let mut ran = vec![0usize; links.len() + 1];
     let lost = Mutex::new(vec![false; links.len()]);
@@ -409,7 +434,12 @@ pub fn step<N: Network>(
                 let mut count = 0;
                 let name = link.found.name.clone();
                 let began = Instant::now();
-                if let Err(e) = send_model(link, model) {
+                // Read with a short timeout so a cut is noticed even when the
+                // platform does not wake a read already in progress.
+                if let Err(e) = link.link.tcp.set_read_timeout(Some(CUT_POLL)) {
+                    eprintln!("train: {name}: cannot set the read timeout: {e:#}");
+                }
+                if let Err(e) = send_model(link, model, &cut[l]) {
                     eprintln!("train: {name} left out: {e:#}");
                     lost.lock().unwrap()[l] = true;
                     return count;
@@ -421,7 +451,7 @@ pub fn step<N: Network>(
                     mb(len) / secs.max(1e-9)
                 );
                 while let Some(i) = pick(Some(l)) {
-                    match remote_pass(link, &windows[i], sequence, buffer()) {
+                    match remote_pass(link, &windows[i], sequence, buffer(), &cut[l]) {
                         Ok((loss, part, passed, fetched)) => {
                             let used = deliver(i, loss, part).is_some();
                             eprintln!(
@@ -435,7 +465,7 @@ pub fn step<N: Network>(
                                 count += 1;
                             }
                         }
-                        Err(_) if cut[l].load(std::sync::atomic::Ordering::Relaxed) => {
+                        Err(_) if cut[l].load(Ordering::Relaxed) => {
                             shared.lock().unwrap().running.retain(|&(w, _, _)| w != i);
                             return count;
                         }
@@ -529,7 +559,7 @@ pub fn step<N: Network>(
                         slow[l] = Some((at.elapsed().as_secs_f64(), here));
                         // Its pass is not waited for: the link is cut, and
                         // its thread ends when its read fails.
-                        cut[l].store(true, std::sync::atomic::Ordering::Relaxed);
+                        cut[l].store(true, Ordering::Relaxed);
                         let _ = sockets[l].shutdown(std::net::Shutdown::Both);
                     }
                 }
@@ -541,17 +571,23 @@ pub fn step<N: Network>(
         }
     });
     let lost = lost.into_inner().unwrap();
+    let mut released = Vec::new();
+    let mut lost_links = Vec::new();
     let mut at = 0;
     links.retain(|link| {
+        let l = at;
         at += 1;
         let idle = ran[at] == 0;
         let reason = if lost[at - 1] {
+            lost_links.push(l);
             None
         } else if let Some((there, here)) = slow[at - 1] {
+            released.push(l);
             Some(format!(
                 "a sequence it had been at for {there:.1} s took {here:.1} s here"
             ))
         } else if idle {
+            released.push(l);
             Some("the step's sequences were all taken before it was ready".to_string())
         } else {
             None
@@ -571,7 +607,12 @@ pub fn step<N: Network>(
             windows.len()
         );
     }
-    Ok((s.losses, ran))
+    Ok(Step {
+        losses: s.losses,
+        ran,
+        released,
+        lost: lost_links,
+    })
 }
 
 #[cfg(test)]
@@ -588,6 +629,24 @@ pub(crate) mod tests {
     /// How long a node waits before each window it is sent, so this one
     /// overtakes it.
     pub static REMOTE_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// Set when a node's pass that had a test-only pause finished.
+    pub static SLOW_PASS_DONE: AtomicBool = AtomicBool::new(false);
+
+    /// Waits out a remote pass's test-only pause, ending early once the test
+    /// clears `REMOTE_PAUSE_MS`. The worker is detached, so this lets it
+    /// finish and exit soon after the test rather than sleeping the full
+    /// pause.
+    pub fn pause_remote(pause: u64) {
+        let deadline = Instant::now() + Duration::from_millis(pause);
+        while REMOTE_PAUSE_MS.load(Ordering::Relaxed) != 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
 
     fn settings() -> Settings {
         Settings {
@@ -651,7 +710,7 @@ pub(crate) mod tests {
             assert_eq!(links.len(), nodes - 1);
             let mut grads = Aligned::zeros(len);
             let mut spare = vec![Aligned::zeros(len)];
-            let (got, ran) = step(
+            let step = step(
                 &model,
                 &mut links,
                 &windows,
@@ -662,11 +721,23 @@ pub(crate) mod tests {
                 &|| {},
             )
             .unwrap();
-            assert_eq!(links.len(), nodes - 1, "a node was lost");
-            assert_eq!(ran.iter().sum::<usize>(), windows.len());
-            assert!(ran.iter().all(|&r| r > 0), "{nodes} nodes ran {ran:?}");
+            assert!(step.lost.is_empty(), "{nodes} nodes lost {:?}", step.lost);
             assert_eq!(
-                got.iter().map(|l| l.to_bits()).collect::<Vec<_>>(),
+                step.released.len() + step.lost.len() + links.len(),
+                nodes - 1,
+                "{nodes} nodes: claimed links went missing"
+            );
+            assert_eq!(step.ran.iter().sum::<usize>(), windows.len());
+            for l in 0..nodes - 1 {
+                if step.ran[l + 1] == 0 {
+                    assert!(
+                        step.released.contains(&l),
+                        "{nodes} nodes: link {l} ran nothing but was not released"
+                    );
+                }
+            }
+            assert_eq!(
+                step.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(),
                 losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(),
                 "{nodes} nodes"
             );
@@ -678,10 +749,11 @@ pub(crate) mod tests {
                 "{nodes} nodes: the gradient differs"
             );
         }
-        // The slow node's pass is several times what the whole step takes
-        // here even on a slow machine, so finishing before it is a property
-        // of the step and not of the machine's speed.
-        REMOTE_PAUSE_MS.store(6000, std::sync::atomic::Ordering::Relaxed);
+        // The slow node's pass is far longer than any local pass, even on a
+        // loaded machine, so the step returning before that pass finishes is
+        // a property of the step and not of the machine's speed.
+        REMOTE_PAUSE_MS.store(15000, std::sync::atomic::Ordering::Relaxed);
+        SLOW_PASS_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
         let addr = Worker::start(settings()).unwrap().1;
         let found = orangu::workers::channel::probe(
             addr,
@@ -693,8 +765,7 @@ pub(crate) mod tests {
         assert_eq!(links.len(), 1);
         let mut grads = Aligned::zeros(len);
         let mut spare = vec![Aligned::zeros(len)];
-        let began = std::time::Instant::now();
-        let (got, ran) = step(
+        let step = step(
             &model,
             &mut links,
             &windows,
@@ -706,15 +777,17 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(
-            began.elapsed() < std::time::Duration::from_millis(4500),
+            !SLOW_PASS_DONE.load(std::sync::atomic::Ordering::SeqCst),
             "the step waited for the slow node's pass"
         );
         REMOTE_PAUSE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
         LOCAL_PAUSE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(links.is_empty(), "the slow node was kept");
-        assert_eq!(ran, vec![windows.len(), 0]);
+        assert!(step.lost.is_empty(), "the slow node was lost");
+        assert_eq!(step.released, vec![0], "the slow node was not released");
+        assert_eq!(step.ran, vec![windows.len(), 0]);
         assert_eq!(
-            got.iter().map(|l| l.to_bits()).collect::<Vec<_>>(),
+            step.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>(),
             losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>()
         );
         assert!(
