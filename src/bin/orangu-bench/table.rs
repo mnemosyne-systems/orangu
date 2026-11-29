@@ -72,7 +72,7 @@ fn group_near(ns: &[u32]) -> Vec<Vec<u32>> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
     for &n in ns {
         match groups.last_mut() {
-            Some(g) if n <= g[0] + near(g[0]) => g.push(n),
+            Some(g) if n <= g[0].saturating_add(near(g[0])) => g.push(n),
             _ => groups.push(vec![n]),
         }
     }
@@ -362,5 +362,13 @@ mod tests {
             "{md}"
         );
         assert!(!md.contains('×'), "{md}");
+    }
+
+    #[test]
+    fn group_near_does_not_overflow_on_large_counts() {
+        let large = [4_200_000_000, 4_200_000_001];
+        assert_eq!(group_near(&large), vec![vec![4_200_000_000, 4_200_000_001]]);
+        let max_vals = [u32::MAX - 1, u32::MAX];
+        assert_eq!(group_near(&max_vals), vec![vec![u32::MAX - 1, u32::MAX]]);
     }
 }
