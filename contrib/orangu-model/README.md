@@ -92,7 +92,7 @@ test can fetch in seconds while still covering both kinds of source.
 
 | Script | What it does | How long |
 |:---|:---|:---|
-| `00-smoke.sh` | The whole pipeline on a 20 MB corpus at the `smoke` size, then both quantizations | ~20 minutes |
+| `00-smoke.sh` | The whole pipeline on a 20 MB corpus at the `smoke` size, then both quantizations | ~1 hour |
 | `10-bf16.sh` | The training run: random weights to a BF16 GGUF | days to weeks |
 | `20-q6_k.sh` | BF16 to Q6_K | seconds to minutes |
 | `30-q4_k_m.sh` | BF16 to Q4_K_M | seconds to minutes |
@@ -154,9 +154,9 @@ downloaded copy of the same one — makes it stop rather than rewrite it.
 
 ### Run the smoke test first
 
-It costs about twenty minutes, and it is the only thing standing between a typo in the
+It costs about an hour, and it is the only thing standing between a typo in the
 settings and finding out about it a week into the training run. Its output
-is meant to be gibberish — 200 steps on 20 MB of source teaches a model
+is meant to be gibberish — 240 steps on 20 MB of source teaches a model
 nothing. What it proves is that every stage runs on this machine and that
 `orangu-server` loads what came out:
 
@@ -211,8 +211,12 @@ everything in `smoke/` so it never collides with the real run.
   `1b` checkpoint is another ~13 GB, and it is rewritten every 200 steps.
 - **Memory.** Training holds four numbers per parameter: the weight, its
   gradient, and the optimizer's two moments. That is ~17 GB for `1b`
-  before activations and the gradients of the sequences run side by side,
-  and ~4 GB for `smoke`.
+  before activations and the gradients of the sequences run side by side.
+  `smoke` (~208M parameters) holds ~4 GB of that state and peaks at about
+  6.5 GB with its activation cache and buffer pool, so it does not fit
+  beside other work in an 8 GB machine or WSL VM. There, run
+  `./00-smoke.sh -ts tiny` (~1.5 GB), or set `ORANGU_GGUF_CACHE_MIB=0
+  ORANGU_GGUF_POOL_MIB=0` to trade ~1.5 GB for slower steps.
 - **Time.** Training runs in 32-bit floating point on every core, and on
   the graphics cards and NPU the machine has. `smoke` is minutes. `1b` is
   days or longer, depending on the machine.
