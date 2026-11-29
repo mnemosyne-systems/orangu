@@ -946,8 +946,8 @@ fn compress_array_logs(output: &str) -> Option<String> {
     let is_repetitive = {
         let mut prefix_counts = std::collections::HashMap::new();
         for line in &lines {
-            if line.len() >= 4 {
-                let prefix = &line[0..4];
+            if let Some((end, ch)) = line.char_indices().nth(3) {
+                let prefix = &line[..end + ch.len_utf8()];
                 *prefix_counts.entry(prefix).or_insert(0) += 1;
             }
         }
@@ -1536,5 +1536,14 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n
         let plain = compress_shell_output("cargo build", &output, 20);
         let (with_stats, _) = compress_shell_output_with_stats("cargo build", &output, 20);
         assert_eq!(plain, with_stats);
+    }
+
+    #[test]
+    fn repetitive_multibyte_lines_compress_without_panicking() {
+        for sample in ["── step item\n", "  🚀 launch\n", "✓✓✓✓ pass\n"] {
+            let output = sample.repeat(60);
+            let compressed = compress_array_logs(&output).expect("repetitive lines compress");
+            assert!(compressed.contains("... [54 items omitted] ..."));
+        }
     }
 }
