@@ -232,7 +232,11 @@ impl ServerTools {
                 let chars = tool
                     .get("max_content_tokens")
                     .and_then(Value::as_u64)
-                    .map_or(DEFAULT_FETCH_CHARS, |tokens| tokens as usize * 4);
+                    .map_or(DEFAULT_FETCH_CHARS, |tokens| {
+                        usize::try_from(tokens)
+                            .unwrap_or(usize::MAX)
+                            .saturating_mul(4)
+                    });
                 fetch = Some((Limits::from_declaration(tool, "web_fetch"), chars));
             } else if kind.starts_with("code_execution_") {
                 if sandbox == "off" {
@@ -1118,5 +1122,18 @@ mod tests {
         assert_eq!(result_text(&viewed), "print(1)");
         assert!(is_result("bash_code_execution_tool_result"));
         assert!(!is_result("tool_result"));
+    }
+
+    #[tokio::test]
+    async fn web_fetch_max_content_tokens_does_not_overflow() {
+        let tools = [json!({
+            "type": "web_fetch_20250910",
+            "name": "web_fetch",
+            "max_content_tokens": u64::MAX
+        })];
+        let declared = ServerTools::from_request(&tools, &[], "", "off", "off")
+            .await
+            .expect("huge max_content_tokens must not overflow");
+        assert_eq!(declared.fetch.map(|(_, chars)| chars), Some(usize::MAX));
     }
 }
