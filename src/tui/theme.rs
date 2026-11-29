@@ -323,7 +323,7 @@ fn parse_color(value: &str) -> Result<Color> {
     let hex = value
         .strip_prefix('#')
         .ok_or_else(|| anyhow!("expected #RRGGBB, found '{value}'"))?;
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(anyhow!("expected 6 hex digits, found '{value}'"));
     }
     let red = u8::from_str_radix(&hex[0..2], 16)
@@ -973,5 +973,12 @@ mod tests {
         assert_eq!(Theme::current_theme_name(), "oranguday");
 
         Theme::apply_named("classic").expect("restore classic");
+    }
+
+    #[test]
+    fn parse_color_rejects_non_ascii_six_byte_input_without_panicking() {
+        for invalid in ["#ééé", "#あいう", "#😀ab", "#+f+f+f", "#-1-1-1", "#12345g"] {
+            assert!(parse_color(invalid).is_err(), "expected Err for {invalid}");
+        }
     }
 }
