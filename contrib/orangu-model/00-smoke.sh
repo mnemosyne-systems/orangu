@@ -14,7 +14,9 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 #
-# Stage 0: prove the whole pipeline works here, in about twenty minutes.
+# Stage 0: prove the whole pipeline works here, in about an hour on a
+# laptop CPU. Training holds about 6.5 GB at its peak; on a machine or WSL
+# VM with 8 GB or less, pass `-ts tiny` (~1.5 GB, minutes).
 #
 # `corpus-smoke.json` is a four-repository corpus of about 20 MB at the
 # `smoke` size — clone, tokenizer, packing, training, and a written GGUF
@@ -43,6 +45,6 @@ echo
 echo "  orangu-server ${BF16} --port 8100"
 echo
 echo "The web console is then on http://localhost:8200. Expect nonsense out"
-echo "of it: this model has ~63M parameters and saw 240 steps, so what you"
+echo "of it: this model has ~208M parameters and saw 240 steps, so what you"
 echo "are checking is that a prompt goes in and tokens come back, not what"
 echo "they say. Then run ./10-bf16.sh for the real thing."

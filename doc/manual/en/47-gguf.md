@@ -48,8 +48,8 @@ orangu-gguf corpus.json
 
 The manifest is the whole command: the size, the context length, the weight
 format, the corpus and the schedule all live in it, and everything it does
-not mention takes a documented default. `smoke` trains in about a quarter
-of an hour and exists to prove the whole pipeline works on your machine
+not mention takes a documented default. `smoke` trains in about an hour
+on a laptop CPU, needs about 6.5 GB of memory, and exists to prove the whole pipeline works on your machine
 before you commit a week to it; `tiny` is a smaller shape again, for when
 the question is only whether the tool runs at all. Then serve what came
 out:
@@ -468,7 +468,7 @@ The stages, in order:
 
 ```sh
 cd contrib/orangu-model
-./00-smoke.sh       # the whole pipeline, on 20 MB, in about twenty minutes
+./00-smoke.sh       # the whole pipeline, on 20 MB, in about an hour
 ./10-bf16.sh        # the real run, entirely per corpus.json
 ./20-q6_k.sh
 ./30-q4_k_m.sh
@@ -690,8 +690,8 @@ one attention block, with routed experts in every feed-forward:
 
 | Size | Hidden | Streams | Blocks | Heads | KV heads | Experts (used) | Expert width | Parameters |
 |:---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `tiny` | 256 | 2 | 4 | 4 | 2 | 8 (2) | 256 | ~28M |
-| `smoke` | 768 | 2 | 8 | 6 | 2 | 16 (4) | 512 | ~0.25B |
+| `tiny` | 256 | 2 | 4 | 4 | 2 | 8 (2) | 256 | ~15M |
+| `smoke` | 768 | 2 | 8 | 6 | 2 | 16 (4) | 512 | ~0.21B |
 | `1b` | 1024 | 4 | 16 | 8 | 2 | 32 (4) | 512 | ~1.07B |
 
 A token passes through only the experts it is routed to, so the parameters
@@ -726,7 +726,7 @@ sequence lengths it trains on.
 
 **These are real training runs, and they cost what training costs.**
 Everything runs on the CPU in 32-bit floating point. `tiny` is minutes and
-`smoke` is about a quarter of an hour;
+`smoke` is about an hour (and ~6.5 GB at `qwen4exp`);
 the three real sizes are days to weeks of continuous compute on a corpus
 large enough to be worth it, and they need memory to match — training holds
 four numbers per parameter (the weight, its gradient, and the optimizer's
