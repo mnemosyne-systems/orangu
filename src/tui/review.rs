@@ -194,7 +194,10 @@ pub(crate) fn wrapped_multiline_lines(text: &str, width: usize) -> Vec<String> {
 /// `width` columns — the multi-line counterpart of `cursor_position`.
 pub(crate) fn multiline_cursor_position(text: &str, cursor: usize, width: usize) -> (usize, usize) {
     let width = width.max(1);
-    let cursor = cursor.min(text.len());
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
     let line_start = text[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let mut row = 0usize;
     if line_start > 0 {
@@ -220,6 +223,13 @@ mod tests {
         assert_eq!(multiline_cursor_position("abc\ncd", 5, 2), (2, 1));
         assert_eq!(wrapped_multiline_lines("a\n\nb", 10).len(), 3);
         assert_eq!(multiline_cursor_position("a\n\nb", 4, 10), (2, 1));
+    }
+
+    #[test]
+    fn multiline_cursor_position_clamps_mid_char_cursor() {
+        // "café" has 'é' at bytes 3..5; byte 4 is mid-character.
+        assert_eq!(multiline_cursor_position("café", 4, 10), (0, 3));
+        assert_eq!(multiline_cursor_position("a\ncafé", 6, 10), (1, 3));
     }
 
     #[test]
