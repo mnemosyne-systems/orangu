@@ -1180,7 +1180,7 @@ fn format_comment_blocks(comments: &[IssueComment]) -> String {
 /// like one is returned unchanged.
 fn format_comment_date(date: &str) -> String {
     let bytes = date.as_bytes();
-    if bytes.len() >= 19 && bytes[10] == b'T' {
+    if date.is_ascii() && bytes.len() >= 19 && bytes[10] == b'T' {
         format!("{} {}", &date[..10], &date[11..19])
     } else {
         date.to_string()
@@ -2896,5 +2896,17 @@ mod tests {
                 .expect("parse")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn format_comment_date_handles_non_ascii_without_panicking() {
+        assert_eq!(
+            format_comment_date("2026-06-01T12:30:45Z"),
+            "2026-06-01 12:30:45"
+        );
+        // Non-ASCII input with 'T' at byte 10 and a multi-byte char crossing byte 19
+        // must be returned unchanged instead of panicking on UTF-8 byte slicing.
+        let non_ascii = "2026-06-01T12:30:4é";
+        assert_eq!(format_comment_date(non_ascii), non_ascii);
     }
 }
