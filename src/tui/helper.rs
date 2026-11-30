@@ -109,8 +109,15 @@ impl Completer for OranguHelper {
         pos: usize,
         ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        if let Some(remainder) = line.strip_prefix("/model ") {
-            let prefix = &remainder[..pos.saturating_sub(7)];
+        let mut pos = pos.min(line.len());
+        while !line.is_char_boundary(pos) {
+            pos -= 1;
+        }
+
+        if let Some(remainder) = line.strip_prefix("/model ")
+            && pos >= 7
+        {
+            let prefix = &remainder[..pos - 7];
             let matches = self
                 .models
                 .iter()
@@ -138,5 +145,40 @@ impl Completer for OranguHelper {
         }
 
         self.file_completer.complete(line, pos, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyline::history::DefaultHistory;
+
+    #[test]
+    fn complete_clamps_out_of_bounds_and_mid_char_pos() {
+        let helper = OranguHelper::new(vec!["gpt-4".to_string(), "café".to_string()]);
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        // Out-of-bounds pos on slash command
+        let (start, matches) = helper.complete("/mo", 99, &ctx).unwrap();
+        assert_eq!(start, 0);
+        assert!(matches.iter().any(|m| m.display == "/model"));
+
+        // Mid-UTF-8-character pos on /model argument ("/model café", 'é' is 2 bytes at 10..12)
+        let (start, matches) = helper.complete("/model café", 11, &ctx).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].display, "café");
+    }
+
+    #[test]
+    fn complete_before_model_space_completes_command() {
+        let helper = OranguHelper::new(vec!["gpt-4".to_string()]);
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let (start, matches) = helper.complete("/model gpt-4", 3, &ctx).unwrap();
+        assert_eq!(start, 0);
+        assert!(matches.iter().any(|m| m.display == "/model"));
     }
 }
