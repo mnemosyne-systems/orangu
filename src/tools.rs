@@ -2215,17 +2215,22 @@ pub fn resolve_workspace_path(workspace: &Path, raw_path: &str) -> Result<PathBu
         .canonicalize()
         .map_err(|error| anyhow!("failed to resolve configured workspace: {error}"))?;
     let mut existing = normalized.as_path();
+    // `symlink_metadata`, not `exists`: a dangling link must stop the walk.
     let anchor = loop {
-        if existing.exists() {
+        if existing.symlink_metadata().is_ok() {
             break existing;
         }
         existing = existing
             .parent()
             .ok_or_else(|| anyhow!("path has no existing parent inside the workspace"))?;
     };
-    let canonical_anchor = anchor
-        .canonicalize()
-        .map_err(|error| anyhow!("failed to resolve workspace path: {error}"))?;
+    let canonical_anchor = anchor.canonicalize().map_err(|error| {
+        if anchor.is_symlink() {
+            anyhow!("path goes through a dangling symlink")
+        } else {
+            anyhow!("failed to resolve workspace path: {error}")
+        }
+    })?;
     if !canonical_anchor.starts_with(&canonical_workspace) {
         return Err(anyhow!(
             "path escapes the configured workspace through a symlink"
@@ -2747,6 +2752,22 @@ mod tests {
 
         let err = resolve_workspace_path(workspace.path(), "escape/new.txt")
             .expect_err("symlink must not leave workspace");
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlink_escape() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(
+            outside.path().join("evil.txt"),
+            workspace.path().join("notes.txt"),
+        )
+        .expect("symlink");
+
+        let err = resolve_workspace_path(workspace.path(), "notes.txt")
+            .expect_err("dangling symlink must not leave workspace");
         assert!(err.to_string().contains("symlink"), "{err}");
     }
 

@@ -486,7 +486,7 @@ fn resolve(workspace: &Path, raw: &str) -> FileResult<PathBuf> {
     let canonical_workspace = canonical(workspace)?;
     let mut existing = resolved.as_path();
     let anchor = loop {
-        if existing.exists() {
+        if existing.symlink_metadata().is_ok() {
             break existing;
         }
         match existing.parent() {
@@ -1904,6 +1904,19 @@ mod tests {
             create(dir.path(), create_request("escape/new.txt", "x\n")).expect_err("symlinked out");
         assert!(matches!(err, FileError::OutsideWorkspace(_)));
         assert!(!outside.path().join("new.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_pointing_out_of_the_workspace_is_refused() {
+        let dir = workspace_with(&[]);
+        let outside = workspace_with(&[]);
+        let target = outside.path().join("evil.txt");
+        std::os::unix::fs::symlink(&target, dir.path().join("notes.txt")).expect("symlink");
+
+        let err = create(dir.path(), create_request("notes.txt", "x\n")).expect_err("dangling");
+        assert!(matches!(err, FileError::OutsideWorkspace(_)));
+        assert!(!target.exists());
     }
 
     #[test]
