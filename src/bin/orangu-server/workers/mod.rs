@@ -19,6 +19,8 @@
 //! - [`protocol`]: the frames a parent and a worker exchange.
 //! - [`auth`]: proving `[workers].secret` without sending it.
 //! - [`channel`]: finding the other nodes of `[workers].name`.
+//! - [`facts`]: a node's own speed and weight samples, found once a peer
+//!   shows itself and kept across starts.
 //! - [`identity`]: making sure every node has the same model, quantization
 //!   included.
 //! - [`pipeline`]: one node's slice — its own layers, then its workers' —
@@ -45,6 +47,7 @@ pub use orangu::workers::{auth, channel, protocol, transport};
 pub mod clock;
 pub mod demand;
 pub mod divide;
+pub mod facts;
 pub mod fetch;
 pub mod guard;
 pub mod identity;

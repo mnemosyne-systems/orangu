@@ -321,9 +321,8 @@ pub struct Node {
     /// Whether this node holds the whole model within its memory: it can
     /// serve requests alone, so it routes rather than splits.
     fits_alone: bool,
-    /// Samples of every layer's weights, hashed: what tells two releases of
-    /// a model apart in a probe. Zeros on a node with part of the model.
-    content_hash: [u8; 32],
+    /// This node's own speed and weight samples ([`super::facts`]).
+    facts: super::facts::Facts,
     /// Standbys that took over a lost worker's layers since the last plan:
     /// `(lost worker, standby)`.
     standing_in: Mutex<Vec<(String, String)>>,
@@ -358,8 +357,8 @@ pub struct Node {
     /// What the last plan's shares followed: a speed, or memory.
     shares_by: Mutex<&'static str>,
     /// The layers and decision this node's prompt-weight copies were built
-    /// for.
-    copied: Mutex<Option<(Range<usize>, Decision)>>,
+    /// for, and whether the layers were run once since.
+    copied: Mutex<Option<(Range<usize>, Decision, bool)>>,
     /// The top-level pipeline and its generation.
     top: RwLock<(Arc<LayerPipeline>, u64)>,
     assignment: Mutex<Option<Assignment>>,
@@ -825,6 +824,25 @@ fn node_info_line(record: &DiscoveryRecord, via: Option<&str>) -> String {
     format!("orangu_server_worker_node_info{{{labels}}} 1\n")
 }
 
+/// What a node's [`super::facts`] are kept under: the served model on
+/// this process's devices and build (`engine::probe_cache::model_key`), and
+/// the processors the node runs its layers on. `None` keeps nothing.
+fn facts_key(settings: &NodeSettings) -> Option<String> {
+    let model = orangu::engine::probe_cache::model_key()?;
+    let devices: Vec<String> = settings.capacity.setups[0]
+        .devices
+        .iter()
+        .filter(|d| d.in_use)
+        .map(|d| format!("{}:{}", d.kind, d.name))
+        .collect();
+    Some(format!(
+        "{model}|{}|split={}|{}",
+        settings.capacity.backend,
+        settings.split,
+        devices.join(",")
+    ))
+}
+
 impl Node {
     /// Starts the node: binds its listener, plans a top-level tree when it
     /// has workers and the model can be split, and starts the thread that
@@ -878,40 +896,26 @@ impl Node {
                 ..NodeSetup::default()
             });
         }
-        // Measured before a parent can ask: not for a node sharing by
-        // memory, nor for one that has only part of the model on disk and
-        // does not know yet which layers it will have.
-        if settings.shares != Shares::Memory
-            && settings.capacity.setups[0].decode_rate == 0.0
-            && model.supports_layer_split()
-            && !super::fetch::incomplete()
-        {
-            match super::speed::measure(model.as_ref(), &layer_bytes) {
-                Ok((speed, layers, took)) => {
-                    log::info!(
-                        "orangu-server: [workers] this node runs {:.2} GB of weights a second \
-                         in a decode step, {:.1} in a {}-token prompt chunk, and each costs \
-                         {:.1} and {:.1} ms whatever its layers (layers {}..{}, measured in \
-                         {:.1} s)",
-                        speed.decode,
-                        speed.prompt,
-                        super::speed::PROMPT_TOKENS,
-                        speed.decode_fixed_ms,
-                        speed.prompt_fixed_ms,
-                        layers.start,
-                        layers.end,
-                        took.as_secs_f64()
-                    );
-                    settings.capacity.setups[0].decode_rate = speed.decode;
-                    settings.capacity.setups[0].prompt_rate = speed.prompt;
-                    settings.capacity.setups[0].decode_fixed_ms = speed.decode_fixed_ms;
-                    settings.capacity.setups[0].prompt_fixed_ms = speed.prompt_fixed_ms;
-                }
-                Err(e) => log::warn!(
-                    "orangu-server: [workers] could not time this node's layers, its share \
-                     follows its memory: {e:#}"
-                ),
-            }
+        // Known from an earlier start, or found once a peer shows itself
+        // (`facts`): with no other node there is nothing to divide with.
+        let facts = super::facts::Facts::load(
+            facts_key(&settings),
+            settings.shares != Shares::Memory
+                && settings.capacity.setups[0].decode_rate == 0.0
+                && model.supports_layer_split(),
+            settings.channel.is_some() && !super::fetch::incomplete(),
+        );
+        if let Some(speed) = facts.speed() {
+            log::info!(
+                "orangu-server: [workers] this node runs {:.2} GB of weights a second in a \
+                 decode step, {:.1} in a {}-token prompt chunk, and each costs {:.1} and \
+                 {:.1} ms whatever its layers (kept from an earlier start)",
+                speed.decode,
+                speed.prompt,
+                super::speed::PROMPT_TOKENS,
+                speed.decode_fixed_ms,
+                speed.prompt_fixed_ms,
+            );
         }
         let local = if model.supports_layer_split() {
             LayerPipeline::new(model.clone(), 0..n_layer, Vec::new())?
@@ -924,13 +928,6 @@ impl Node {
         let fits_alone = model.supports_layer_split()
             && !super::fetch::incomplete()
             && settings.capacity.budget_bytes >= total_bytes + non_layer_bytes;
-        // Samples of every layer, for nodes of a channel to compare before
-        // they route to each other: a few KiB of each tensor.
-        let content_hash = if settings.channel.is_some() && !super::fetch::incomplete() {
-            identity::model_identity(&loaded, "", "", 0..n_layer).range_hash
-        } else {
-            [0; 32]
-        };
         // The model this node serves, by its layout: what a parent compares.
         let own_identity =
             identity::model_identity(&loaded, &settings.label, &settings.quant, 0..0);
@@ -975,7 +972,7 @@ impl Node {
             forwards: Arc::new(AtomicUsize::new(0)),
             assigning: AtomicUsize::new(0),
             fits_alone,
-            content_hash,
+            facts,
             standing_in: Mutex::new(Vec::new()),
             this: OnceLock::new(),
             decision: OnceLock::new(),
@@ -1121,6 +1118,110 @@ impl Node {
             self.settings.slots,
             super::load::busy(),
         )
+    }
+
+    /// This node's setup as it stands: the configured one, with the rates
+    /// [`super::facts`] measured or kept.
+    fn own_setup(&self) -> NodeSetup {
+        self.facts.setup(&self.settings.capacity.setups[0])
+    }
+
+    /// This node's capacity, its setup as [`Self::own_setup`] has it.
+    fn own_capacity(&self) -> Capacity {
+        let mut capacity = self.settings.capacity.clone();
+        capacity.setups[0] = self.own_setup();
+        capacity
+    }
+
+    /// The hash of samples of every layer's weights: what tells two
+    /// releases of a model apart in a probe. Zeros on a node with part of
+    /// the model, and until the samples are read — which this starts.
+    fn content_hash(&self) -> [u8; 32] {
+        self.hash_content_behind();
+        self.facts.content()
+    }
+
+    /// Another node of the channel is there — found by a scan, or asking
+    /// this one: what a node finds of itself only for dividing is found
+    /// now, behind the requests ([`super::facts`]).
+    fn peer_seen(&self) {
+        self.hash_content_behind();
+        if self.facts.speed_missing()
+            && !super::fetch::incomplete()
+            && let Some(node) = self.this.get().and_then(Weak::upgrade)
+        {
+            let _ = std::thread::Builder::new()
+                .name("orangu-workers-speed".to_string())
+                .spawn(move || {
+                    node.ensure_speed();
+                });
+        }
+    }
+
+    /// Reads the samples [`Self::content_hash`] hashes on a thread of its
+    /// own, once.
+    fn hash_content_behind(&self) {
+        if !self.facts.start_hashing() {
+            return;
+        }
+        let Some(node) = self.this.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("orangu-workers-samples".to_string())
+            .spawn(move || node.hash_content());
+    }
+
+    /// Reads the samples [`Self::content_hash`] hashes on this thread,
+    /// unless they are known or being read already.
+    fn hash_content_now(&self) {
+        if self.facts.start_hashing() {
+            self.hash_content();
+        }
+    }
+
+    /// Reads and keeps the samples' hash, for the caller
+    /// [`super::facts::Facts::start_hashing`] chose.
+    fn hash_content(&self) {
+        let n_layer = self.model.config().n_layer;
+        let hash = identity::model_identity(&self.loaded, "", "", 0..n_layer).range_hash;
+        self.facts.keep_content(hash);
+    }
+
+    /// This node's speed, timed now when it is wanted and not known — the
+    /// first time another node of the channel is there to divide with.
+    fn ensure_speed(&self) -> Option<super::speed::Speed> {
+        self.facts.ensure_speed(|| {
+            if super::fetch::incomplete() {
+                return None;
+            }
+            match super::speed::measure(self.model.as_ref(), &self.layer_bytes) {
+                Ok((speed, layers, took)) => {
+                    log::info!(
+                        "orangu-server: [workers] this node runs {:.2} GB of weights a second \
+                         in a decode step, {:.1} in a {}-token prompt chunk, and each costs \
+                         {:.1} and {:.1} ms whatever its layers (layers {}..{}, measured in \
+                         {:.1} s)",
+                        speed.decode,
+                        speed.prompt,
+                        super::speed::PROMPT_TOKENS,
+                        speed.decode_fixed_ms,
+                        speed.prompt_fixed_ms,
+                        layers.start,
+                        layers.end,
+                        took.as_secs_f64()
+                    );
+                    Some(speed)
+                }
+                Err(e) => {
+                    log::warn!(
+                        "orangu-server: [workers] could not time this node's layers, its share \
+                         follows its memory: {e:#}"
+                    );
+                    None
+                }
+            }
+        })
     }
 
     /// Whether this node serves the model alone: it can lead, and holds the
@@ -1293,7 +1394,7 @@ impl Node {
             name: self.settings.name.clone(),
             label: self.settings.label.clone(),
             quant: self.settings.quant.clone(),
-            whole: self.content_hash != [0; 32],
+            whole: self.facts.holds_content(),
             free: matches!(self.probe_state(), ProbeState::Idle | ProbeState::Leading)
                 && self.load() < CLAIM_CUTOFF,
         }];
@@ -1727,7 +1828,7 @@ impl Node {
             ActivationFormat::F32 => ("f32", f32_timing),
             _ => ("f16", f16_timing),
         };
-        let own = &self.settings.capacity.setups[0];
+        let own = &self.own_setup();
         let peer_rate = info
             .capacity
             .setups
@@ -1795,7 +1896,7 @@ impl Node {
         if !self.fits_alone || super::fetch::incomplete() {
             return None;
         }
-        let own = &self.settings.capacity.setups[0];
+        let own = &self.own_setup();
         super::divide::step_ms(
             self.layer_bytes.iter().sum::<u64>() + self.head_bytes,
             f64::from(own.decode_rate),
@@ -1854,7 +1955,7 @@ impl Node {
     /// is its probe's time, halved — a dial and a question — and its
     /// bandwidth is not known.
     fn tree_members(&self, extra: &[super::channel::Found]) -> Vec<super::divide::Member> {
-        let own = &self.settings.capacity.setups[0];
+        let own = &self.own_setup();
         let mut members = vec![self.member(
             &self.settings.name,
             f64::from(own.decode_rate),
@@ -2016,7 +2117,7 @@ impl Node {
     /// it is claimed, so a node with part of the model can be claimed.
     fn same_model(&self, found: &super::channel::Found, weights: bool) -> bool {
         found.model == self.identity.header_hash
-            && (!weights || (found.content != [0; 32] && found.content == self.content_hash))
+            && (!weights || (found.content != [0; 32] && found.content == self.content_hash()))
     }
 
     /// A node of this channel probed this one from `tcp`'s far end: if it
@@ -2589,6 +2690,11 @@ impl Node {
             found.extend(super::channel::probe_all(&rest, &hash, tls.as_ref()));
             // A gguf node runs no layers: it is never this node's worker.
             found.retain(|f| f.node != self.id && f.kind == super::protocol::NodeKind::Server);
+            if !found.is_empty() {
+                // Compared with theirs below: read here, off the requests.
+                self.hash_content_now();
+                self.peer_seen();
+            }
             self.check_parent(&found);
             {
                 let mut slot = self.found.lock().unwrap();
@@ -2917,7 +3023,7 @@ impl Node {
             "saved_prefixes": saved_prefixes,
             // This node's processors and speed, and what the last
             // plan's shares followed.
-            "setup": setups_json(&self.settings.capacity.setups[..1])[0],
+            "setup": setups_json(std::slice::from_ref(&self.own_setup()))[0],
             "shares": *self.shares_by.lock().unwrap(),
             // Each node's decode speed as requests found it (gigabytes of its
             // layers a second, and over how many tokens), and the speed the
@@ -3042,7 +3148,7 @@ impl Node {
         let found = self.found.lock().unwrap().0.clone();
         let seen = self.prefills.lock().unwrap();
         let generation = self.top.read().unwrap().1;
-        let own = self.settings.capacity.setups[0].clone();
+        let own = self.own_setup();
         let mut setups = vec![own.clone()];
         let mut candidates = Vec::new();
         if self.fits_alone && !super::fetch::incomplete() {
@@ -3228,7 +3334,7 @@ impl Node {
     }
 
     fn subtree_capacity(&self) -> Capacity {
-        let mut capacity = self.settings.capacity.clone();
+        let mut capacity = self.own_capacity();
         capacity.subtree_nodes = 1;
         capacity.subtree_device_bytes = capacity.device_bytes;
         capacity.subtree_host_bytes = capacity.host_bytes;
@@ -3259,7 +3365,7 @@ impl Node {
             .collect();
         let mut weights = vec![own_budget];
         weights.extend(&budgets);
-        let mut rates = vec![self.rate(&self.settings.capacity.setups[..1])];
+        let mut rates = vec![self.rate(std::slice::from_ref(&self.own_setup()))];
         rates.extend(
             candidates
                 .iter()
@@ -3307,7 +3413,7 @@ impl Node {
         own_budget: u64,
         candidates: Vec<(Arc<ChildLink>, ChildInfo)>,
     ) -> Vec<(Arc<ChildLink>, ChildInfo)> {
-        let own = self.rate(&self.settings.capacity.setups[..1]);
+        let own = self.rate(std::slice::from_ref(&self.own_setup()));
         let rates: Vec<f64> = candidates
             .iter()
             .map(|(_, info)| self.rate(&info.capacity.setups))
@@ -3434,7 +3540,7 @@ impl Node {
         let mut planned = HashMap::new();
         planned.insert(
             self.settings.name.clone(),
-            self.rate(&self.settings.capacity.setups[..1]),
+            self.rate(std::slice::from_ref(&self.own_setup())),
         );
         for (_, info) in candidates {
             if let Some(first) = info.capacity.setups.first() {
@@ -3475,7 +3581,7 @@ impl Node {
         self.note_rates(&candidates);
 
         // What a plan costs: a decode step through every stage, and its slowest.
-        let own = self.rate(&self.settings.capacity.setups[..1]);
+        let own = self.rate(std::slice::from_ref(&self.own_setup()));
         let costs = |local: &Range<usize>,
                      shares: &[Range<usize>],
                      nodes: &[(Arc<ChildLink>, ChildInfo)]| {
@@ -3614,6 +3720,11 @@ impl Node {
             }
             false
         });
+        // Cut by speed, so measured first; with nobody to divide with,
+        // not at all.
+        if !candidates.is_empty() {
+            self.ensure_speed();
+        }
         let top = path.len() == 1;
         let own_budget = self.own_budget(top);
         if top {
@@ -3981,7 +4092,10 @@ impl Node {
             );
         }
         self.release_unused(&pipeline.local_layers(), true);
-        self.copy_prompt_weights(&pipeline.local_layers(), terms.weights);
+        // Alone, the model's own paths serve (`set_chosen` above), which
+        // prepare their layers at the first request as a server without
+        // `[workers]` does: running them here first would only delay the start.
+        self.copy_prompt_weights(&pipeline.local_layers(), terms.weights, !used.is_empty());
         let mut top = self.top.write().unwrap();
         *top = (pipeline, top.1 + 1);
         drop(top);
@@ -4035,7 +4149,7 @@ impl Node {
         if self.settings.head == HeadOn::Last {
             return true;
         }
-        let mut setups = self.settings.capacity.setups.clone();
+        let mut setups = self.own_capacity().setups;
         for link in &self.links() {
             if let Some(info) = link.info() {
                 setups.extend(info.capacity.setups);
@@ -4105,7 +4219,7 @@ impl Node {
         let weights = *self
             .decision
             .get_or_init(|| prompt_weights::decide(&self.loaded, self.settings.prompt_weights));
-        self.copy_prompt_weights(&(0..n_layer), weights);
+        self.copy_prompt_weights(&(0..n_layer), weights, false);
         *last = Instant::now();
         log::info!("orangu-server: [workers] serving alone; the workers are let go");
         Ok(())
@@ -4135,24 +4249,30 @@ impl Node {
 
     /// Builds the prompt-weight copies of the layers this node runs, by the
     /// top-level node's decision: a node copies only its own layers,
-    /// and every node rounds as the top does — then runs the layers once
-    /// ([`super::speed::warm`]). Kept while a plan leaves the layers and the
-    /// decision as they were.
-    fn copy_prompt_weights(&self, local: &Range<usize>, weights: Decision) {
+    /// and every node rounds as the top does — then, with `warm`, runs the
+    /// layers once ([`super::speed::warm`]). Kept while a plan leaves the
+    /// layers and the decision as they were.
+    fn copy_prompt_weights(&self, local: &Range<usize>, weights: Decision, warm: bool) {
         let mut copied = self.copied.lock().unwrap();
-        if copied.as_ref() == Some(&(local.clone(), weights)) {
+        let built = copied
+            .as_ref()
+            .is_some_and(|(range, decision, _)| range == local && *decision == weights);
+        let warmed = built && copied.as_ref().is_some_and(|(_, _, warmed)| *warmed);
+        if built && (warmed || !warm) {
             return;
         }
-        prompt_weights::build_for_layers(
-            &self.loaded,
-            weights,
-            local.clone(),
-            self.model.config().n_layer,
-            "as the top-level node decided",
-        );
+        if !built {
+            prompt_weights::build_for_layers(
+                &self.loaded,
+                weights,
+                local.clone(),
+                self.model.config().n_layer,
+                "as the top-level node decided",
+            );
+        }
         // The layers are new to this node: run them once now, so that no
         // request pays for reading them in and preparing the device.
-        if !local.is_empty() && self.model.supports_layer_split() {
+        if warm && !local.is_empty() && self.model.supports_layer_split() {
             match super::speed::warm(self.model.as_ref(), local.clone()) {
                 Ok(took) => log::info!(
                     "orangu-server: [workers] layers {}..{} warmed in {:.1} s",
@@ -4167,7 +4287,7 @@ impl Node {
                 ),
             }
         }
-        *copied = Some((local.clone(), weights));
+        *copied = Some((local.clone(), weights, warm));
     }
 
     /// A worker runs its parent's model: assigned another model than
@@ -4336,7 +4456,7 @@ impl Node {
         // asked to apply.
         let local = pipeline.local_layers();
         self.release_unused(&local, !local.is_empty() && local.end == n_layer);
-        self.copy_prompt_weights(&pipeline.local_layers(), terms.weights);
+        self.copy_prompt_weights(&pipeline.local_layers(), terms.weights, true);
         let store = Arc::new(self.session_store(pipeline, terms));
         *self.assignment.lock().unwrap() = Some(Assignment {
             store,
@@ -4546,12 +4666,16 @@ impl Node {
             None
         };
         let hello = match read_message(reader) {
-            Ok(Message::Hello(hello)) => hello,
+            Ok(Message::Hello(hello)) => {
+                self.peer_seen();
+                hello
+            }
             // A node scanning for its channel: answered only on this one.
             Ok(Message::Probe { channel }) => {
                 if let Some(own) = self.settings.channel.as_deref()
                     && super::channel::channel_hash(own, self.settings.secret.as_deref()) == channel
                 {
+                    self.peer_seen();
                     let _ = write_message(
                         writer,
                         0,
@@ -4564,7 +4688,14 @@ impl Node {
                             api_port: self.settings.api_port,
                             api_tls: self.settings.api_tls,
                             model: self.identity.header_hash,
-                            content: self.content_hash,
+                            // A hash being read is waited for while the
+                            // prober still listens; past that, zeros, and
+                            // its next scan finds the hash.
+                            content: {
+                                self.hash_content_behind();
+                                self.facts
+                                    .content_within(super::channel::ANSWER_TIMEOUT / 2)
+                            },
                             workers: self.workers_held(),
                             label: self.settings.label.clone(),
                             quant: self.settings.quant.clone(),
@@ -4574,8 +4705,8 @@ impl Node {
                                 0
                             },
                             pace: super::protocol::Pace {
-                                decode_rate: self.settings.capacity.setups[0].decode_rate,
-                                decode_fixed_ms: self.settings.capacity.setups[0].decode_fixed_ms,
+                                decode_rate: self.own_setup().decode_rate,
+                                decode_fixed_ms: self.own_setup().decode_fixed_ms,
                                 budget_bytes: self.own_budget(false),
                                 step_ms: self.step_ms(),
                             },
@@ -4918,7 +5049,7 @@ impl Node {
                 let local = pipeline.local_layers();
                 let n_layer = self.model.config().n_layer;
                 self.release_unused(&local, !local.is_empty() && local.end == n_layer);
-                self.copy_prompt_weights(&pipeline.local_layers(), terms.weights);
+                self.copy_prompt_weights(&pipeline.local_layers(), terms.weights, true);
                 let store = Arc::new(self.session_store(pipeline, terms));
                 if let Some(assignment) = self.assignment.lock().unwrap().as_mut() {
                     assignment.store = store;
@@ -7121,12 +7252,18 @@ mod tests {
             run(split.as_ref(), &tokens, 5),
             run(fixture::model().as_ref(), &tokens, 5)
         );
-        // One that does not say how fast it is measures itself.
-        let mut s = settings("measured", vec![], None);
+        // One that does not say how fast it is measures itself — not while it
+        // has nobody to divide with, but as it plans with a worker.
+        let mut s = settings("alone", vec![], None);
+        s.shares = Shares::Decode;
+        let alone = node_with(s, Variant::default());
+        assert_eq!(alone.own_setup().decode_rate, 0.0);
+        let c = with_rate("c", vec![], 1.0);
+        let mut s = settings("measured", vec![c.local_addr().unwrap().to_string()], None);
         s.shares = Shares::Decode;
         let measured = node_with(s, Variant::default());
-        assert!(measured.settings.capacity.setups[0].decode_rate > 0.0);
-        for n in [&top, &a, &b, &measured] {
+        assert!(measured.own_setup().decode_rate > 0.0);
+        for n in [&top, &a, &b, &c, &alone, &measured] {
             n.stop();
         }
     }
@@ -7172,7 +7309,7 @@ mod tests {
             let range = entry.layer_start as usize..entry.layer_end as usize;
             assert_eq!(
                 *n.copied.lock().unwrap(),
-                Some((range, decided)),
+                Some((range, decided, true)),
                 "{name} in {}",
                 describe(&plan)
             );

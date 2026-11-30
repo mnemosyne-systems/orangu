@@ -274,10 +274,13 @@ while it pays. On Llama-3.2-3B Q4_K_M that matched exactly for prompts up to
 
 Shares follow speed, as far as memory holds, and load: each node's speed
 counts at `1 − load`, never under 5% of it, so a busy machine gets fewer
-layers. At start each node times the
-model's first layers on the processor its layers run on — a decode step
-and a 128-token prompt chunk — and reports that, with its CPU, GPUs and
-NPU, to its parent. A parent gives every node (a worker counting with its
+layers. Once another node of its channel is there — found by a scan, or
+asking this one — each node times the model's first layers on the
+processor its layers run on — a decode step and a 128-token prompt chunk —
+and reports that, with its CPU, GPUs and NPU, to its parent. Until then a
+node reports no speed, and a plan made meanwhile shares by memory. The speed is kept in the
+probe cache under the model, the devices and the build, so a later start
+takes it as it is and times nothing. A parent gives every node (a worker counting with its
 whole subtree) a share of the layers' bytes in proportion to its speed,
 `shares = decode` by default or `shares = prompt` for a tree that mostly
 reads long prompts. A node whose share would pass its budget keeps what
@@ -335,7 +338,12 @@ first time the layer runs, not at startup. It skips:
 - the NPU's precompile of every block;
 - the automatic split of a model too big for its GPU;
 - the prefix warm-up: a top-level node's prefix cache fills from the
-  requests it serves.
+  requests it serves;
+- timing its layers and reading samples of its weights while no other node
+  of its channel is there (the speed as shares above use it; the samples' hash is kept
+  in the probe cache the same way);
+- running its layers once before the first request, while it serves alone.
+  A plan that gives layers to workers runs them once on every node.
 
 It still chooses its GPU kernels as any server does. A choice an earlier
 start kept in the probe cache is taken as it is; one that was not kept is
@@ -356,7 +364,7 @@ hand-over adds a round trip, so it decodes faster than a node alone only
 when its fast nodes cannot hold the model by themselves — a GPU with room
 for half of it beside a board that holds all of it. The node a request
 reaches weighs the two before it claims anyone, from what each node
-measured at start (`setup` in `/v1/workers`):
+measured (`setup` in `/v1/workers`):
 
 - **Alone**: every layer and the output head at the node's decode speed
   (`decode_gb_per_s`), and what a step costs it whatever its layers
