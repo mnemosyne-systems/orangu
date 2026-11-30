@@ -185,6 +185,20 @@ pub fn clip_line(line: &str, mut x_offset: usize, visible_width: usize) -> Strin
                         }
                     }
                 }
+                // ECMA-48 nF sequences: intermediate bytes (0x20..=0x2F) followed
+                // by a final byte (0x30..=0x7E), e.g. `ESC ( B` from `tput sgr0`.
+                Some(&c) if (' '..='/').contains(&c) => {
+                    while let Some(&next) = chars.peek() {
+                        seq.push(chars.next().unwrap());
+                        if ('0'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // Single-character 2-byte escape sequence (0x30..=0x7E).
+                Some(&c) if ('0'..='~').contains(&c) => {
+                    seq.push(chars.next().unwrap());
+                }
                 _ => {}
             }
             if x_offset > 0 {
@@ -264,6 +278,16 @@ pub fn visible_line_width(line: &str) -> usize {
                             None => break 'outer,
                         }
                     }
+                }
+                Some(&c) if (' '..='/').contains(&c) => {
+                    for next in chars.by_ref() {
+                        if ('0'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(&c) if ('0'..='~').contains(&c) => {
+                    chars.next();
                 }
                 _ => {}
             }
@@ -364,5 +388,23 @@ mod tests {
         let clipped = clip_line("\t\t\t", 0, 2);
         assert_eq!(clipped, "\t\t\x1b[0m");
         assert_eq!(visible_line_width(&clipped), 2);
+    }
+
+    #[test]
+    fn visible_width_ignores_nf_and_two_byte_escape_sequences() {
+        assert_eq!(visible_line_width("\x1b(Bhello"), 5);
+        assert_eq!(visible_line_width("\x1b[31mred\x1b(B\x1b[m done"), 8);
+        assert_eq!(visible_line_width("\x1b(0box\x1b(B"), 3);
+        assert_eq!(visible_line_width("\x1b7saved\x1b8"), 5);
+    }
+
+    #[test]
+    fn clip_line_preserves_nf_escape_sequences_without_counting_width() {
+        assert_eq!(clip_line("\x1b(Bhello", 0, 5), "\x1b(Bhello");
+        assert_eq!(
+            clip_line("\x1b[31mred\x1b(B\x1b[m done", 0, 8),
+            "\x1b[31mred\x1b(B\x1b[m done"
+        );
+        assert_eq!(clip_line("\x1b(Bhello", 2, 3), "\x1b(Bllo");
     }
 }
