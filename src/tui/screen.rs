@@ -1331,7 +1331,10 @@ pub(crate) fn cursor_position(
     prompt_prefix: &str,
 ) -> (usize, usize) {
     let input_width = width.saturating_sub(prompt_prefix.chars().count()).max(1);
-    let cursor = cursor.min(input.len());
+    let mut cursor = cursor.min(input.len());
+    while !input.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
     let line_start = input[..cursor].rfind('\n').map_or(0, |index| index + 1);
     // Each earlier line takes the rows `wrapped_input_lines` gives it.
     let rows_above: usize = match line_start {
@@ -1863,5 +1866,12 @@ mod tests {
             Some((91, 0))
         );
         assert_eq!(output_scrollbar_position(100, 10, 45), Some((91, 45)));
+    }
+
+    #[test]
+    fn cursor_position_clamps_mid_char_cursor() {
+        // "café" has 'é' at bytes 3..5; byte 4 is mid-character.
+        assert_eq!(cursor_position("café", 4, 20, "> "), (0, 3));
+        assert_eq!(cursor_position("a\ncafé", 6, 20, "> "), (1, 3));
     }
 }
