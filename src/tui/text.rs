@@ -129,9 +129,9 @@ pub fn clip_ratatui_line<'a>(
     new_line
 }
 
-pub fn clip_line(line: &str, x_offset: usize, visible_width: usize) -> String {
+pub fn clip_line(line: &str, mut x_offset: usize, visible_width: usize) -> String {
     let mut result = String::new();
-    let mut col = 0usize;
+    let mut current_width = 0usize;
     let mut pre_clip_ansi = String::new();
     let mut in_visible = false;
     let mut truncated = false;
@@ -187,7 +187,7 @@ pub fn clip_line(line: &str, x_offset: usize, visible_width: usize) -> String {
                 }
                 _ => {}
             }
-            if col < x_offset {
+            if x_offset > 0 {
                 pre_clip_ansi.push_str(&seq);
             } else {
                 result.push_str(&seq);
@@ -195,13 +195,15 @@ pub fn clip_line(line: &str, x_offset: usize, visible_width: usize) -> String {
             continue;
         }
 
-        if col < x_offset {
-            col += 1;
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(1);
+        if x_offset > 0 {
+            // A viewport cannot render half of a wide character, so skip
+            // the entire character when its leading cell is clipped.
+            x_offset = x_offset.saturating_sub(ch_width);
             continue;
         }
 
-        let vis_col = col - x_offset;
-        if vis_col >= visible_width {
+        if current_width + ch_width > visible_width {
             truncated = true;
             break;
         }
@@ -212,7 +214,7 @@ pub fn clip_line(line: &str, x_offset: usize, visible_width: usize) -> String {
         }
 
         result.push(ch);
-        col += 1;
+        current_width += ch_width;
     }
 
     if truncated {
@@ -267,7 +269,7 @@ pub fn visible_line_width(line: &str) -> usize {
             }
             continue;
         }
-        col += 1;
+        col += UnicodeWidthChar::width(ch).unwrap_or(1);
     }
     col
 }
@@ -325,5 +327,42 @@ mod tests {
                 .add_modifier
                 .contains(ratatui::style::Modifier::BOLD)
         );
+    }
+
+    #[test]
+    fn visible_line_width_counts_wide_and_zero_width_characters() {
+        // Wide characters (CJK) take 2 display columns each.
+        assert_eq!(visible_line_width("你好"), 4);
+        assert_eq!(visible_line_width("\x1b[31m你好\x1b[0m"), 4);
+
+        // Zero-width characters (e.g. zero-width space) take 0 columns.
+        assert_eq!(visible_line_width("a\u{200b}b"), 2);
+
+        // Control characters with no defined Unicode width (e.g. tabs) default to 1 column.
+        assert_eq!(visible_line_width("\t"), 1);
+        assert_eq!(visible_line_width("a\tb"), 3);
+    }
+
+    #[test]
+    fn clip_line_handles_wide_characters_without_overflowing() {
+        // "你好" is 4 columns wide. When clipped to 3 columns, only "你" (2 cols) fits.
+        let clipped = clip_line("你好", 0, 3);
+        assert_eq!(clipped, "你\x1b[0m");
+        assert_eq!(visible_line_width(&clipped), 2);
+
+        // When clipped to 4 columns, both characters fit.
+        let clipped = clip_line("你好", 0, 4);
+        assert_eq!(clipped, "你好");
+        assert_eq!(visible_line_width(&clipped), 4);
+
+        // With x_offset = 1, the leading cell of "你" is clipped so "你" is skipped whole.
+        let clipped = clip_line("你好", 1, 2);
+        assert_eq!(clipped, "好");
+        assert_eq!(visible_line_width(&clipped), 2);
+
+        // Tab characters occupy at least 1 column and do not overflow.
+        let clipped = clip_line("\t\t\t", 0, 2);
+        assert_eq!(clipped, "\t\t\x1b[0m");
+        assert_eq!(visible_line_width(&clipped), 2);
     }
 }
