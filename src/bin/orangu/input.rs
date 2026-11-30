@@ -2089,14 +2089,14 @@ pub fn apply_completion_candidate(
 }
 
 fn previous_boundary(input: &str, cursor: usize) -> Option<usize> {
-    input[..cursor.min(input.len())]
+    input[..input.floor_char_boundary(cursor)]
         .char_indices()
         .last()
         .map(|(index, _)| index)
 }
 
 fn next_boundary(input: &str, cursor: usize) -> Option<usize> {
-    let cursor = cursor.min(input.len());
+    let cursor = input.floor_char_boundary(cursor);
     input[cursor..]
         .char_indices()
         .nth(1)
@@ -2155,7 +2155,7 @@ fn readline_word_end(buffer: &str, cursor: usize) -> usize {
 
 /// Byte index of the start of the line containing `cursor`.
 pub(crate) fn line_start(text: &str, cursor: usize) -> usize {
-    text[..cursor.min(text.len())]
+    text[..text.floor_char_boundary(cursor)]
         .rfind('\n')
         .map(|index| index + 1)
         .unwrap_or(0)
@@ -2164,7 +2164,7 @@ pub(crate) fn line_start(text: &str, cursor: usize) -> usize {
 /// Byte index of the end of the line containing `cursor` (just before its
 /// `\n`, or the end of the text).
 pub(crate) fn line_end(text: &str, cursor: usize) -> usize {
-    let cursor = cursor.min(text.len());
+    let cursor = text.floor_char_boundary(cursor);
     text[cursor..]
         .find('\n')
         .map(|index| cursor + index)
@@ -3137,5 +3137,15 @@ mod tests {
 
         assert!(!cancel_state.handle_escape(start + Duration::from_secs(5)));
         assert!(!cancel_state.handle_escape(start + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn cursor_helpers_clamp_mid_character_offsets_safely() {
+        let text = "a\néb\nc";
+        // Byte 3 is inside 'é' (bytes 2..4); floor_char_boundary(3) is 2.
+        assert_eq!(previous_boundary(text, 3), Some(1));
+        assert_eq!(next_boundary(text, 3), Some(4));
+        assert_eq!(line_start(text, 3), 2);
+        assert_eq!(line_end(text, 3), 5);
     }
 }
