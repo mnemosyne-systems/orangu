@@ -122,7 +122,8 @@ impl SafeTensors {
             if begin > end || end > data_len {
                 bail!("tensor '{name}' has byte range {begin}..{end} outside the data section");
             }
-            let elements: usize = shape.iter().product();
+            // Checked: a crafted shape must not wrap round to the range's size.
+            let elements = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
             let width = match dtype.as_str() {
                 "F32" => 4,
                 "F16" | "BF16" => 2,
@@ -141,10 +142,9 @@ impl SafeTensors {
                     bail!("tensor '{name}' is stored as {other}, which this reader does not read")
                 }
             };
-            if elements * width != end - begin {
+            if elements.and_then(|e| e.checked_mul(width)) != Some(end - begin) {
                 bail!(
-                    "tensor '{name}': {} {dtype} elements do not fill {} bytes",
-                    elements,
+                    "tensor '{name}': shape {shape:?} of {dtype} does not fill {} bytes",
                     end - begin
                 );
             }
@@ -624,6 +624,20 @@ mod tests {
             .unwrap();
         file.write_all(header.as_bytes()).unwrap();
         file.write_all(&[0u8; 8]).unwrap();
+        assert!(SafeTensors::open(&path).is_err());
+    }
+
+    #[test]
+    fn a_shape_whose_size_overflows_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.safetensors");
+        // 2^32 * 2^32 elements wraps to zero, which would match an empty range.
+        let header =
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}";
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header.as_bytes()).unwrap();
         assert!(SafeTensors::open(&path).is_err());
     }
 }
