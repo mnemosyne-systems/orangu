@@ -755,7 +755,7 @@ fn blocks_piece(node: &Node) -> Piece {
 /// Number a heading the way the manual has always been numbered: chapters
 /// `1`, sections `1.2`, and so on, resetting every deeper counter.
 fn number_heading(depth: u8, text: &str, numbers: &mut [usize; 6]) -> String {
-    let index = (depth as usize).min(numbers.len()) - 1;
+    let index = (depth as usize).clamp(1, numbers.len()) - 1;
     numbers[index] += 1;
     for deeper in numbers.iter_mut().skip(index + 1) {
         *deeper = 0;
@@ -1421,5 +1421,11 @@ Prose.
             std::fs::remove_file(&path).ok();
             assert!(error.contains("outside a box"), "{error}");
         }
+    }
+
+    #[test]
+    fn number_heading_clamps_zero_depth() {
+        let mut numbers = [0usize; 6];
+        assert_eq!(number_heading(0, "Title", &mut numbers), "1 Title");
     }
 }
