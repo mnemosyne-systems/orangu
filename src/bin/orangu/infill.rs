@@ -92,7 +92,7 @@ fn split_at_cursor<'a>(text: &'a str, location: &Location) -> Result<(&'a str, &
             start
                 + line
                     .char_indices()
-                    .nth(column - 1)
+                    .nth(column.saturating_sub(1))
                     .map_or(line.len(), |(at, _)| at)
         }
     };
@@ -355,5 +355,15 @@ mod tests {
     fn no_graph_means_no_related_files() {
         let graph = Arc::new(Mutex::new(None));
         assert!(related_files(Path::new("."), "a.rs", &graph).is_empty());
+    }
+
+    #[test]
+    fn split_at_cursor_clamps_zero_column() {
+        let location = Location {
+            path: "a.rs".to_string(),
+            line: 1,
+            column: Some(0),
+        };
+        assert_eq!(split_at_cursor("abc", &location).unwrap(), ("", "abc"));
     }
 }
