@@ -2182,7 +2182,7 @@ fn column_index(line: &str, column: usize) -> usize {
 /// Move a byte cursor to the same column on the previous line (or its end
 /// when that line is shorter); the first line keeps the cursor put.
 pub(crate) fn cursor_line_up(text: &str, cursor: usize) -> usize {
-    let cursor = cursor.min(text.len());
+    let cursor = text.floor_char_boundary(cursor);
     let start = line_start(text, cursor);
     if start == 0 {
         return cursor;
@@ -2195,7 +2195,7 @@ pub(crate) fn cursor_line_up(text: &str, cursor: usize) -> usize {
 /// Move a byte cursor to the same column on the next line (or its end when
 /// that line is shorter); the last line keeps the cursor put.
 pub(crate) fn cursor_line_down(text: &str, cursor: usize) -> usize {
-    let cursor = cursor.min(text.len());
+    let cursor = text.floor_char_boundary(cursor);
     let column = text[line_start(text, cursor)..cursor].chars().count();
     let end = line_end(text, cursor);
     if end == text.len() {
@@ -3147,5 +3147,7 @@ mod tests {
         assert_eq!(next_boundary(text, 3), Some(4));
         assert_eq!(line_start(text, 3), 2);
         assert_eq!(line_end(text, 3), 5);
+        assert_eq!(cursor_line_up(text, 3), 0);
+        assert_eq!(cursor_line_down(text, 3), 6);
     }
 }
