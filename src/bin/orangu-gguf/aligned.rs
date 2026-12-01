@@ -38,6 +38,7 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 // One cache line of floats. `align(64)` is what the `Vec` inherits.
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -64,17 +65,40 @@ impl Line {
 // The pool is thread-local, which is what makes it lock-free and what
 // makes it work under a work-stealing pool: a buffer allocated on one
 // thread and dropped on another simply joins the second thread's list.
-// It is bounded twice — by count and by total bytes — so a run that
-// briefly needs a large buffer does not keep it forever.
+// It is bounded twice — by count per thread and by total bytes across the
+// process — so a run that briefly needs a large buffer does not keep it
+// forever, and a machine with more cores does not hold more.
 thread_local! {
-    static POOL: RefCell<Vec<Vec<Line>>> = const { RefCell::new(Vec::new()) };
+    static POOL: RefCell<Pool> = const { RefCell::new(Pool(Vec::new())) };
 }
 
-// Buffers one thread keeps, and the total they may occupy. Sized for a
-// block's working set rather than a whole model: what the pool is for is
-// the churn inside a step, not holding the model twice.
+// Bytes held by every thread's pool together, counting large buffers only.
+static POOLED: AtomicUsize = AtomicUsize::new(0);
+
+// Buffers up to this size are bounded by the count alone.
+const SMALL_BYTES: usize = 64 << 10;
+
+// What a buffer counts against the process's byte budget.
+fn counted(buffer: &Vec<Line>) -> usize {
+    let bytes = buffer.capacity() * size_of::<Line>();
+    if bytes > SMALL_BYTES { bytes } else { 0 }
+}
+
+// One thread's buffers; what they held is returned to the total when the
+// thread exits.
+struct Pool(Vec<Vec<Line>>);
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        POOLED.fetch_sub(self.0.iter().map(counted).sum(), Relaxed);
+    }
+}
+
+// Buffers one thread keeps, and the total all of them may occupy. Sized
+// for a block's working set rather than a whole model: what the pool is
+// for is the churn inside a step, not holding the model twice.
 const POOL_COUNT: usize = 48;
-const POOL_BYTES: usize = 128 << 20;
+const POOL_BYTES: usize = 256 << 20;
 
 /// The bounds above, overridable so they can be swept. They were measured
 /// before a training step kept any of its activations; a step that holds
@@ -107,16 +131,21 @@ fn pool_bytes() -> usize {
 // would keep the large one busy and force the next large request to
 // allocate.
 fn take(lines: usize) -> Option<Vec<Line>> {
-    POOL.with(|pool| {
+    POOL.try_with(|pool| {
         let mut pool = pool.borrow_mut();
         let best = pool
+            .0
             .iter()
             .enumerate()
             .filter(|(_, buffer)| buffer.capacity() >= lines)
             .min_by_key(|(_, buffer)| buffer.capacity())
             .map(|(at, _)| at)?;
-        Some(pool.swap_remove(best))
+        let buffer = pool.0.swap_remove(best);
+        POOLED.fetch_sub(counted(&buffer), Relaxed);
+        Some(buffer)
     })
+    .ok()
+    .flatten()
 }
 
 // Returns a buffer to this thread's pool, or drops it if the pool is full.
@@ -124,12 +153,18 @@ fn give(buffer: Vec<Line>) {
     if buffer.capacity() == 0 {
         return;
     }
-    POOL.with(|pool| {
+    let bytes = counted(&buffer);
+    // A buffer dropped while this thread is exiting is simply freed.
+    let _ = POOL.try_with(|pool| {
         let mut pool = pool.borrow_mut();
-        let held: usize = pool.iter().map(|b| b.capacity() * size_of::<Line>()).sum();
-        if pool.len() < pool_count() && held + buffer.capacity() * size_of::<Line>() <= pool_bytes()
+        if pool.0.len() < pool_count()
+            && POOLED
+                .try_update(Relaxed, Relaxed, |p| {
+                    (p + bytes <= pool_bytes()).then_some(p + bytes)
+                })
+                .is_ok()
         {
-            pool.push(buffer);
+            pool.0.push(buffer);
         }
     });
 }
@@ -274,18 +309,37 @@ mod tests {
         // Far more buffers than the pool keeps.
         let held: Vec<Aligned> = (0..POOL_COUNT * 2).map(|_| Aligned::zeros(64)).collect();
         drop(held);
-        let kept = POOL.with(|pool| pool.borrow().len());
+        let kept = POOL.with(|pool| pool.borrow().0.len());
         assert!(kept <= POOL_COUNT, "the pool kept {kept} buffers");
 
         // And a buffer past the byte budget is dropped rather than kept.
         drop(Aligned::zeros(POOL_BYTES));
-        let bytes: usize = POOL.with(|pool| {
-            pool.borrow()
-                .iter()
-                .map(|b| b.capacity() * size_of::<Line>())
-                .sum()
-        });
+        let bytes: usize = POOL.with(|pool| pool.borrow().0.iter().map(counted).sum());
         assert!(bytes <= POOL_BYTES, "the pool holds {bytes} bytes");
+    }
+
+    // The byte budget is the process's, not each thread's.
+    #[test]
+    fn the_pool_is_bounded_across_threads() {
+        let threads = 8;
+        let ready = std::sync::Barrier::new(threads + 1);
+        let done = std::sync::Barrier::new(threads + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    // Each offers a quarter of the budget, twice.
+                    let quarter = POOL_BYTES / 4 / size_of::<f32>();
+                    let (a, b) = (Aligned::zeros(quarter), Aligned::zeros(quarter));
+                    drop((a, b));
+                    ready.wait();
+                    done.wait();
+                });
+            }
+            ready.wait();
+            let pooled = POOLED.load(Relaxed);
+            assert!(pooled <= POOL_BYTES, "the pools hold {pooled} bytes");
+            done.wait();
+        });
     }
 
     #[test]

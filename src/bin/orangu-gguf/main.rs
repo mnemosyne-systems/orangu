@@ -301,6 +301,15 @@ const COMPLETION_SCRIPTS: shell_completions::Scripts = shell_completions::Script
     powershell: shell::POWERSHELL,
 };
 
+/// A fixed glibc `mmap` threshold, so freed activations leave the per-thread arenas.
+fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` only changes allocator parameters.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse_from(normalize(std::env::args_os()));
 
@@ -308,6 +317,7 @@ fn main() -> Result<()> {
         return shell_completions::print("orangu-gguf", &COMPLETION_SCRIPTS);
     }
 
+    tune_allocator();
     stages::init();
     stages::machine();
     stages::phase("start");
