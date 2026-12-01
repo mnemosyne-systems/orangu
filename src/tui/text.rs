@@ -146,7 +146,7 @@ pub fn clip_line(line: &str, mut x_offset: usize, visible_width: usize) -> Strin
                     loop {
                         match chars.next() {
                             Some(c) => {
-                                let done = c.is_ascii_alphabetic() || c == '~' || c == '@';
+                                let done = ('@'..='~').contains(&c);
                                 seq.push(c);
                                 if done {
                                     break;
@@ -249,7 +249,7 @@ pub fn visible_line_width(line: &str) -> usize {
                     loop {
                         match chars.next() {
                             Some(c) => {
-                                if c.is_ascii_alphabetic() || c == '~' || c == '@' {
+                                if ('@'..='~').contains(&c) {
                                     break;
                                 }
                             }
@@ -406,5 +406,12 @@ mod tests {
             "\x1b[31mred\x1b(B\x1b[m done"
         );
         assert_eq!(clip_line("\x1b(Bhello", 2, 3), "\x1b(Bllo");
+    }
+
+    #[test]
+    fn csi_final_bytes_cover_full_ecma48_range() {
+        assert_eq!(visible_line_width("\x1b[1{hello"), 5);
+        assert_eq!(visible_line_width("\x1b[0}world"), 5);
+        assert_eq!(clip_line("\x1b[1{hello", 0, 5), "\x1b[1{hello");
     }
 }
