@@ -1475,8 +1475,9 @@ fn render_rolling_text(text: &str, frame: usize) -> String {
     let offset = frame % THINKING_SHADE_LEVELS.len();
 
     for (index, ch) in text.chars().enumerate() {
-        let shade_index =
-            (index + THINKING_SHADE_LEVELS.len() - offset) % THINKING_SHADE_LEVELS.len();
+        let shade_index = (index + THINKING_SHADE_LEVELS.len()
+            - (offset % THINKING_SHADE_LEVELS.len()))
+            % THINKING_SHADE_LEVELS.len();
         let shade = THINKING_SHADE_LEVELS[shade_index];
         rendered.push_str(&format!("\x1b[38;2;{shade};{shade};{shade}m{ch}"));
     }
