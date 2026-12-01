@@ -34,6 +34,7 @@ public sealed class AnsiFilter
     {
         Text,
         Escape,
+        Intermediate,
         Csi,
         Osc,
         OscEscape,
@@ -60,14 +61,25 @@ public sealed class AnsiFilter
                     break;
                 case State.Escape:
                     // ESC [ starts a control sequence, ESC ] an operating
-                    // system command (a title, a link); anything else is a
-                    // two-character sequence.
+                    // system command (a title, a link), and an intermediate
+                    // byte (' ' to '/') a sequence like ESC ( B; anything
+                    // else is a two-character sequence.
                     this.state = c switch
                     {
                         '[' => State.Csi,
                         ']' => State.Osc,
+                        >= ' ' and <= '/' => State.Intermediate,
                         _ => State.Text,
                     };
+                    break;
+                case State.Intermediate:
+                    // More intermediates, then a final byte between '0' and
+                    // '~'.
+                    if (c >= '0' && c <= '~')
+                    {
+                        this.state = State.Text;
+                    }
+
                     break;
                 case State.Csi:
                     // Parameters and intermediates run up to a final byte

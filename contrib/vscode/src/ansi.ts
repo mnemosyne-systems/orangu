@@ -16,7 +16,7 @@
 const ESCAPE = '\u001b';
 const BELL = '\u0007';
 
-type State = 'text' | 'escape' | 'csi' | 'osc' | 'oscEscape';
+type State = 'text' | 'escape' | 'intermediate' | 'csi' | 'osc' | 'oscEscape';
 
 /**
  * Removes terminal escape sequences from streamed text. orangu's own output
@@ -41,9 +41,25 @@ export class AnsiFilter {
                     break;
                 case 'escape':
                     // ESC [ starts a control sequence, ESC ] an operating
-                    // system command (a title, a link); anything else is a
-                    // two-character sequence.
-                    this.state = c === '[' ? 'csi' : c === ']' ? 'osc' : 'text';
+                    // system command (a title, a link), and an intermediate
+                    // byte (' ' to '/') a sequence like ESC ( B; anything
+                    // else is a two-character sequence.
+                    if (c === '[') {
+                        this.state = 'csi';
+                    } else if (c === ']') {
+                        this.state = 'osc';
+                    } else if (c >= ' ' && c <= '/') {
+                        this.state = 'intermediate';
+                    } else {
+                        this.state = 'text';
+                    }
+                    break;
+                case 'intermediate':
+                    // More intermediates, then a final byte between '0' and
+                    // '~'.
+                    if (c >= '0' && c <= '~') {
+                        this.state = 'text';
+                    }
                     break;
                 case 'csi':
                     // Parameters and intermediates run up to a final byte

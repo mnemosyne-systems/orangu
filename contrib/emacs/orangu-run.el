@@ -47,7 +47,10 @@ still use colour.  A sequence cut between two pieces is held back."
             (pcase state
               ('text (cond ((eq c ?\e) (setq state 'escape))
                            ((not (eq c ?\r)) (push c kept))))
-              ('escape (setq state (pcase c (?\[ 'csi) (?\] 'osc) (_ 'text))))
+              ;; An intermediate byte (space to /) starts a sequence like ESC ( B.
+              ('escape (setq state (cond ((eq c ?\[) 'csi) ((eq c ?\]) 'osc)
+                                         ((<= ?\s c ?/) 'intermediate) (t 'text))))
+              ('intermediate (when (<= ?0 c ?~) (setq state 'text)))
               ('csi (when (<= ?@ c ?~) (setq state 'text)))
               ('osc (pcase c (?\a (setq state 'text)) (?\e (setq state 'osc-escape))))
               ('osc-escape (setq state (if (eq c ?\\) 'text 'osc)))))
