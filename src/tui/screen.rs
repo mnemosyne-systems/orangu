@@ -1363,7 +1363,8 @@ pub fn input_scroll_row(cursor_row: usize, total: usize, visible: usize) -> usiz
     if visible == 0 || total <= visible {
         return 0;
     }
-    (cursor_row + 1)
+    cursor_row
+        .saturating_add(1)
         .saturating_sub(visible)
         .min(total - visible)
 }
@@ -1873,5 +1874,10 @@ mod tests {
         // "café" has 'é' at bytes 3..5; byte 4 is mid-character.
         assert_eq!(cursor_position("café", 4, 20, "> "), (0, 3));
         assert_eq!(cursor_position("a\ncafé", 6, 20, "> "), (1, 3));
+    }
+
+    #[test]
+    fn input_scroll_row_clamps_max_cursor_row() {
+        assert_eq!(input_scroll_row(usize::MAX, 20, 5), 15);
     }
 }
