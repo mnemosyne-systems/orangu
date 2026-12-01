@@ -49,6 +49,16 @@ class AnsiFilterTest {
     fun `a two-character sequence is dropped whole`() {
         assertEquals("abc", AnsiFilter().push("a\u001b7b\u001b8c"))
     }
+
+    // tput sgr0 on xterm is ESC ( B ESC [ m; ESC ( 0 switches to line drawing.
+    @Test
+    fun `a sequence with intermediate bytes is dropped up to its final byte`() {
+        assertEquals("red done", AnsiFilter().push("\u001b[31mred\u001b(B\u001b[m done"))
+        assertEquals("lqk", AnsiFilter().push("\u001b(0lqk\u001b(B"))
+        val filter = AnsiFilter()
+        assertEquals("a", filter.push("a\u001b("))
+        assertEquals("b", filter.push("Bb"))
+    }
 }
 
 class LocatorTest {

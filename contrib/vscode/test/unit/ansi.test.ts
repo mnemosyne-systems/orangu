@@ -41,3 +41,12 @@ test('titles and links end at a bell or at ESC backslash', () => {
 test('a two-character sequence is dropped whole', () => {
     assert.equal(new AnsiFilter().push('a\u001b7b\u001b8c'), 'abc');
 });
+
+// tput sgr0 on xterm is ESC ( B ESC [ m; ESC ( 0 switches to line drawing.
+test('a sequence with intermediate bytes is dropped up to its final byte', () => {
+    assert.equal(new AnsiFilter().push('\u001b[31mred\u001b(B\u001b[m done'), 'red done');
+    assert.equal(new AnsiFilter().push('\u001b(0lqk\u001b(B'), 'lqk');
+    const filter = new AnsiFilter();
+    assert.equal(filter.push('a\u001b('), 'a');
+    assert.equal(filter.push('Bb'), 'b');
+});

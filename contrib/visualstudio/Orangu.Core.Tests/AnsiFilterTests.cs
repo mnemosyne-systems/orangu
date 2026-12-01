@@ -55,6 +55,25 @@ public class AnsiFilterTests
     }
 
     [Fact]
+    public void A_two_character_sequence_is_removed_whole()
+    {
+        Assert.Equal("abc", new AnsiFilter().Push("a\u001b7b\u001b8c"));
+    }
+
+    // tput sgr0 on xterm is ESC ( B ESC [ m; ESC ( 0 switches to line drawing.
+    [Fact]
+    public void A_sequence_with_intermediate_bytes_is_removed_up_to_its_final_byte()
+    {
+        Assert.Equal("red done", new AnsiFilter().Push("\u001b[31mred\u001b(B\u001b[m done"));
+        Assert.Equal("lqk", new AnsiFilter().Push("\u001b(0lqk\u001b(B"));
+
+        var filter = new AnsiFilter();
+
+        Assert.Equal("a", filter.Push("a\u001b("));
+        Assert.Equal("b", filter.Push("Bb"));
+    }
+
+    [Fact]
     public void Carriage_returns_are_dropped()
     {
         Assert.Equal("one\ntwo\n", new AnsiFilter().Push("one\r\ntwo\r\n"));

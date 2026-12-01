@@ -22,7 +22,7 @@ package ai.mnemosyne_systems.orangu.core
  * sequence cut between two pieces is held back until the rest of it comes.
  */
 class AnsiFilter {
-    private enum class State { TEXT, ESCAPE, CSI, OSC, OSC_ESCAPE }
+    private enum class State { TEXT, ESCAPE, INTERMEDIATE, CSI, OSC, OSC_ESCAPE }
 
     private var state = State.TEXT
 
@@ -38,13 +38,17 @@ class AnsiFilter {
                         text.append(c)
                     }
                 // ESC [ starts a control sequence, ESC ] an operating system
-                // command (a title, a link); anything else is a two-character
-                // sequence.
+                // command (a title, a link), and an intermediate byte (' ' to
+                // '/') a sequence like ESC ( B; anything else is a
+                // two-character sequence.
                 State.ESCAPE -> state = when (c) {
                     '[' -> State.CSI
                     ']' -> State.OSC
+                    in ' '..'/' -> State.INTERMEDIATE
                     else -> State.TEXT
                 }
+                // More intermediates, then a final byte between '0' and '~'.
+                State.INTERMEDIATE -> if (c in '0'..'~') state = State.TEXT
                 // Parameters and intermediates run up to a final byte between
                 // '@' and '~'.
                 State.CSI -> if (c in '@'..'~') state = State.TEXT

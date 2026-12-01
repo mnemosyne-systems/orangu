@@ -67,6 +67,15 @@
   "A two-character sequence is dropped whole."
   (should (equal (funcall (orangu-run-make-filter) "a\e7b\e8c") "abc")))
 
+(ert-deftest orangu-test-filter-intermediates ()
+  "A sequence with intermediate bytes is dropped up to its final byte.
+tput sgr0 on xterm is ESC ( B ESC [ m; ESC ( 0 switches to line drawing."
+  (should (equal (funcall (orangu-run-make-filter) "\e[31mred\e(B\e[m done") "red done"))
+  (should (equal (funcall (orangu-run-make-filter) "\e(0lqk\e(B") "lqk"))
+  (let ((filter (orangu-run-make-filter)))
+    (should (equal (funcall filter "a\e(") "a"))
+    (should (equal (funcall filter "Bb") "b"))))
+
 ;;; Command lines
 
 (ert-deftest orangu-test-command-lines ()
