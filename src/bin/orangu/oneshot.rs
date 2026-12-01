@@ -761,7 +761,7 @@ fn terminal_only(command: &LocalCommand<'_>) -> bool {
             | LocalCommand::Review
             | LocalCommand::Manual
             | LocalCommand::Clear
-            | LocalCommand::Copy
+            | LocalCommand::Copy(_)
             | LocalCommand::Quit
             | LocalCommand::Session(Some(_))
             | LocalCommand::Workspace(Some(_))
@@ -869,7 +869,7 @@ async fn run_outcome(
         | CommandOutcome::AutoReview(_)
         | CommandOutcome::Manual
         | CommandOutcome::Cleared
-        | CommandOutcome::CopyLastResponse
+        | CommandOutcome::Copy(_)
         | CommandOutcome::Quit
         | CommandOutcome::Restart
         | CommandOutcome::SwitchSession(_)

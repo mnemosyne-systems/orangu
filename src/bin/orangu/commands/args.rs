@@ -16,6 +16,27 @@
 use super::*;
 use std::borrow::Cow;
 
+/// Parse the optional `/copy` argument: nothing copies the latest response,
+/// `all` the whole console, and `to <file>` writes the whole console to a
+/// file (quote a name that has spaces).
+pub fn parse_copy_target(arg: &str) -> Option<CopyTarget> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return Some(CopyTarget::LastResponse);
+    }
+    if arg.eq_ignore_ascii_case("all") {
+        return Some(CopyTarget::Console);
+    }
+    let (keyword, rest) = arg.split_once(char::is_whitespace)?;
+    if !keyword.eq_ignore_ascii_case("to") {
+        return None;
+    }
+    match shell_words(rest.trim()).ok()?.as_slice() {
+        [file] if !file.is_empty() => Some(CopyTarget::File(file.clone())),
+        _ => None,
+    }
+}
+
 /// Parse the optional `/export` argument. An empty argument defaults to the
 /// console; `console` and `review` select their buffers; anything else is
 /// rejected (returns `None`).

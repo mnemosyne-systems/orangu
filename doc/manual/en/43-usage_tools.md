@@ -121,6 +121,24 @@ Markdown source. This is useful when you want to paste a response into a pull
 request, issue, or document while retaining headings, task lists, tables, and
 other Markdown formatting.
 
+When no display server is reachable — a headless machine, or a session over
+SSH — the text is sent to the terminal emulator as an OSC 52 sequence instead,
+and the terminal puts it on the clipboard of the machine it runs on. The
+terminal must allow OSC 52 clipboard writes; inside tmux, `allow-passthrough`
+or `set-clipboard on` must be set.
+
+`/copy all` copies the whole console output window instead, as plain text with
+the terminal styling removed.
+
+`/copy to <file>` writes the whole console output window as plain text to a
+file. A relative name is resolved against the workspace root, `~/` against the
+home directory, and an absolute path is used as given; quote a name that
+contains spaces. An existing file is overwritten.
+
+On a remote machine, `/copy` and `/copy all` put the text on the clipboard of
+the machine your terminal runs on, through OSC 52; `/copy to <file>` writes
+the file on the remote machine.
+
 `/copy` is available only in the interactive terminal UI. It reports an error
 when the current conversation has no assistant response yet.
 
@@ -128,6 +146,8 @@ when the current conversation has no assistant response yet.
 
 ```text
 /copy
+/copy all
+/copy to console.txt
 ```
 
 \newpage

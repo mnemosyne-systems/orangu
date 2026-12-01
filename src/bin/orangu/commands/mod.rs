@@ -128,6 +128,17 @@ pub enum AfterTurn {
     ReportTestEdits,
 }
 
+/// What `/copy` copies, and where to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyTarget {
+    /// The latest assistant response as raw Markdown, to the clipboard.
+    LastResponse,
+    /// The whole console output window as plain text, to the clipboard.
+    Console,
+    /// The whole console output window as plain text, to this file.
+    File(String),
+}
+
 pub enum CommandOutcome {
     Unhandled,
     /// The input was intercepted locally and should be replaced with the
@@ -163,9 +174,9 @@ pub enum CommandOutcome {
     },
     /// Command failed — invalid usage, unknown command, or other error.
     OutputError(String),
-    /// Copy the active tab's latest assistant response in its original Markdown
-    /// form. The main loop owns that per-tab response state and the clipboard.
-    CopyLastResponse,
+    /// Copy the active tab's latest assistant response or its console. The main
+    /// loop owns that per-tab state and the clipboard.
+    Copy(CopyTarget),
     Cleared,
     Quit,
     Restart,
@@ -707,8 +718,8 @@ pub enum LocalCommand<'a> {
     /// `/rewind [<turn> [force]]`: list the turns with changes, or put the
     /// files back as they were before one.
     Rewind(RewindSubcommand),
-    /// `/copy`: copy the latest assistant response as raw Markdown.
-    Copy,
+    /// `/copy [all | to <file>]`: copy the latest response or the console.
+    Copy(CopyTarget),
     Quit,
     PendingList,
     PendingDelete(Option<usize>),

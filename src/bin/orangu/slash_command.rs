@@ -207,7 +207,9 @@ impl SlashCommand {
             SlashCommand::Permissions => "Lists and revokes the MCP tools allowed for this session",
             SlashCommand::Undo => "Puts back the files the agent's last turn changed",
             SlashCommand::Rewind => "Puts the files back as they were before an earlier turn",
-            SlashCommand::Copy => "Copies the latest assistant response as Markdown",
+            SlashCommand::Copy => {
+                "Copies the latest response as Markdown, `all` the console, `to <file>` to a file"
+            }
             SlashCommand::Theme => "Switches the active TUI theme",
             SlashCommand::License => "Chooses the licence generated code is written under",
             SlashCommand::Quit => "Exits the application",

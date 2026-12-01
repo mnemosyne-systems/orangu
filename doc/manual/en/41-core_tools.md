@@ -1259,7 +1259,7 @@ You can also add a **general note** about the patch: type `# <note>` in the inpu
 
 When you leave review mode (`Alt+x`), a **category-grouped report** is written to the output window, laid out like the `/auto_review` report. Each category — **Overall**, **Code**, **Security**, **Memory**, **Performance**, **Test Suite**, and **Documentation** — is a heading, under which its line comments appear as a bullet list (`<file>:<line>: <comment>`, ordered by file then line, with 1-based line numbers); a category with no comments reads `No issues found`. The general `# <note>` notes are whole-patch commentary, so they lead the **Overall** category. The report closes with a **Conclusion**: the bold verdict — `Patch approved` when every file is approved, otherwise `Patch rejected` — followed by any `Rejected:` or `Not reviewed:` files (approved files are implied by the verdict).
 
-The whole report's Markdown is copied to the system clipboard on exit. If the clipboard cannot be reached (for example on a headless machine), a short note is shown instead and the output-window report is unaffected.
+The whole report's Markdown is copied to the system clipboard on exit. On a machine without a display server the report is sent to the terminal's clipboard with OSC 52, as `/copy` does. If that fails, a short note is shown instead and the output-window report is unaffected.
 
 The same Markdown is also kept for the rest of the session, so `/comment <number> with review` can post it on a GitHub/GitLab issue (see the `/comment` tool in the Git tools chapter) and `/export review` can write it to a PDF (see the `/export` tool).
 

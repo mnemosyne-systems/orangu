@@ -25,7 +25,28 @@ fn leaves_regular_prompts_unhandled() {
 fn parses_copy_as_a_local_command() {
     assert!(matches!(
         parse_local_command("/copy"),
-        Some(LocalCommand::Copy)
+        Some(LocalCommand::Copy(CopyTarget::LastResponse))
+    ));
+}
+
+#[test]
+fn parses_copy_all_and_copy_to_a_file() {
+    assert_eq!(parse_copy_target("all"), Some(CopyTarget::Console));
+    assert_eq!(parse_copy_target("ALL"), Some(CopyTarget::Console));
+    assert_eq!(
+        parse_copy_target("to out.txt"),
+        Some(CopyTarget::File("out.txt".to_string()))
+    );
+    assert_eq!(
+        parse_copy_target("to \"my log.txt\""),
+        Some(CopyTarget::File("my log.txt".to_string()))
+    );
+    assert_eq!(parse_copy_target("to"), None);
+    assert_eq!(parse_copy_target("to a b"), None);
+    assert_eq!(parse_copy_target("sideways"), None);
+    assert!(matches!(
+        parse_local_command("/copy to session.log"),
+        Some(LocalCommand::Copy(CopyTarget::File(file))) if file == "session.log"
     ));
 }
 

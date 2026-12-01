@@ -137,7 +137,7 @@ pub fn parse_slash_command(input: &str) -> Option<LocalCommand<'_>> {
         "/undo" => Some(LocalCommand::Undo { force: false }),
         "/undo force" => Some(LocalCommand::Undo { force: true }),
         "/rewind" => Some(LocalCommand::Rewind(RewindSubcommand::List)),
-        "/copy" => Some(LocalCommand::Copy),
+        "/copy" => Some(LocalCommand::Copy(CopyTarget::LastResponse)),
         "/quit" => Some(LocalCommand::Quit),
         "/pending" => Some(LocalCommand::PendingList),
         "/skills" => Some(LocalCommand::Skills),
@@ -306,6 +306,9 @@ pub fn parse_slash_command(input: &str) -> Option<LocalCommand<'_>> {
             if let Some(args) = input.strip_prefix("/auto_review ") {
                 let (target, immediate, deep) = parse_auto_review_args(args.trim());
                 return Some(LocalCommand::AutoReview(target, immediate, deep));
+            }
+            if let Some(args) = input.strip_prefix("/copy ") {
+                return parse_copy_target(args).map(LocalCommand::Copy);
             }
             if let Some(args) = input.strip_prefix("/export ") {
                 return parse_export_target(args.trim()).map(LocalCommand::Export);

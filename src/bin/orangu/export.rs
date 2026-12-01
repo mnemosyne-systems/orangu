@@ -318,6 +318,45 @@ struct StyledChar {
     link: Option<usize>,
 }
 
+/// The console output window as plain text, one line per transcript line,
+/// with the terminal styling removed.
+pub fn console_text(transcript: &[TranscriptLine]) -> String {
+    let mut text = String::new();
+    for line in transcript {
+        text.push_str(&strip_ansi(line.as_str()));
+        text.push('\n');
+    }
+    text
+}
+
+/// Where `/copy to <file>` writes: `~/` is the home directory, an absolute
+/// path is kept, and a relative path is under the workspace root.
+pub fn copy_file_path(workspace: &Path, file: &str) -> PathBuf {
+    if let Some(rest) = file.strip_prefix("~/")
+        && let Some(home) = home::home_dir()
+    {
+        return home.join(rest);
+    }
+    let path = Path::new(file);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    }
+}
+
+/// Write the console output window as plain text to `file`.
+pub fn copy_console_to_file(
+    workspace: &Path,
+    transcript: &[TranscriptLine],
+    file: &str,
+) -> Result<PathBuf> {
+    let path = copy_file_path(workspace, file);
+    std::fs::write(&path, console_text(transcript))
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(path)
+}
+
 /// Export the console output window to a PDF in the workspace root.
 pub fn export_console(
     workspace: &Path,
@@ -4323,6 +4362,35 @@ mod tests {
             ])),
             Err(_) => Measurer::Approximate,
         }
+    }
+
+    #[test]
+    fn copy_console_to_file_writes_plain_text() {
+        let workspace = tempdir().expect("workspace");
+        let transcript = vec![
+            TranscriptLine::UserInput("> hello".to_string()),
+            TranscriptLine::Plain("\x1b[1mworld\x1b[22m".to_string()),
+        ];
+        let path = copy_console_to_file(workspace.path(), &transcript, "console.txt")
+            .expect("copy to file");
+        assert_eq!(path, workspace.path().join("console.txt"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "> hello\nworld\n"
+        );
+    }
+
+    #[test]
+    fn copy_file_path_keeps_absolute_and_resolves_relative() {
+        let workspace = Path::new("/work");
+        assert_eq!(
+            copy_file_path(workspace, "/tmp/a.txt"),
+            Path::new("/tmp/a.txt")
+        );
+        assert_eq!(
+            copy_file_path(workspace, "out/a.txt"),
+            Path::new("/work/out/a.txt")
+        );
     }
 
     #[test]

@@ -100,7 +100,7 @@ use anyhow::Error;
 use commands::ReviewLaunch;
 use commands::{
     AutoReviewTarget, BisectSubcommand, BranchSubcommand, CommandContext, CommandOutcome,
-    CommandState, ExportTarget, LocalCommand, LocalError, McpSubcommand, PruneTarget,
+    CommandState, CopyTarget, ExportTarget, LocalCommand, LocalError, McpSubcommand, PruneTarget,
     StashSubcommand, add_repository_usage_message, amend_usage_message, cherry_pick_usage_message,
     close_usage_message, comment_usage_message, commit_usage_message, convert_usage_message,
     create_file_usage_message, delete_file_usage_message, get_comments_usage_message,
@@ -2040,7 +2040,34 @@ async fn run() -> Result<()> {
                 last_assistant_response = None;
                 continue;
             }
-            CommandOutcome::CopyLastResponse => {
+            CommandOutcome::Copy(CopyTarget::Console) => {
+                let lines = output_state.lines().len();
+                match copy_to_clipboard(&export::console_text(output_state.lines())) {
+                    Ok(()) => output_state.push_text(&format!(
+                        "Copied the console ({lines} lines) to the clipboard."
+                    )),
+                    Err(err) => output_state.push_text(&format!(
+                        "Could not copy the console to the clipboard: {err}"
+                    )),
+                }
+                output_state.reset_scroll();
+                continue;
+            }
+            CommandOutcome::Copy(CopyTarget::File(file)) => {
+                let lines = output_state.lines().len();
+                match export::copy_console_to_file(&workspace, output_state.lines(), &file) {
+                    Ok(path) => output_state.push_text(&format!(
+                        "Copied the console ({lines} lines) to {}.",
+                        path.display()
+                    )),
+                    Err(err) => {
+                        output_state.push_text(&format!("Could not copy the console: {err:#}"))
+                    }
+                }
+                output_state.reset_scroll();
+                continue;
+            }
+            CommandOutcome::Copy(CopyTarget::LastResponse) => {
                 let markdown = last_assistant_response.as_deref().or_else(|| {
                     session
                         .messages()

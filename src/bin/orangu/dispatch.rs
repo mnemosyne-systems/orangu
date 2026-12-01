@@ -2934,7 +2934,7 @@ pub(crate) fn handle_command(
                 "Plan mode off: the model can change files again.".to_string()
             }))
         }
-        LocalCommand::Copy => Ok(CommandOutcome::CopyLastResponse),
+        LocalCommand::Copy(target) => Ok(CommandOutcome::Copy(target)),
         LocalCommand::Quit => Ok(CommandOutcome::Quit),
         LocalCommand::PendingList => Ok(CommandOutcome::PendingList),
         LocalCommand::PendingDelete(None) => Ok(CommandOutcome::Output(
