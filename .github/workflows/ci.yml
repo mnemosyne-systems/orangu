@@ -197,6 +197,94 @@ jobs:
         working-directory: contrib/emacs
         run: make test
 
+  # The VS Code, IntelliJ and Visual Studio plugins, tested and built the way
+  # their release jobs do it, minus the version, the packing and the upload.
+  # Otherwise a change or a dependency update that breaks one is first seen
+  # when it breaks a release. A plugin only takes a few minutes, but the
+  # IntelliJ build downloads the IDE, and a Rust-only change can't break any
+  # of them, so each runs only when its own folder or this workflow changes.
+  plugins:
+    name: which plugins changed
+    runs-on: ubuntu-latest
+    outputs:
+      vscode: ${{ steps.filter.outputs.vscode }}
+      intellij: ${{ steps.filter.outputs.intellij }}
+      visualstudio: ${{ steps.filter.outputs.visualstudio }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            vscode:
+              - 'contrib/vscode/**'
+              - '.github/workflows/ci.yml'
+            intellij:
+              - 'contrib/intellij/**'
+              - '.github/workflows/ci.yml'
+            visualstudio:
+              - 'contrib/visualstudio/**'
+              - '.github/workflows/ci.yml'
+
+  vscode:
+    name: VS Code extension
+    needs: plugins
+    if: needs.plugins.outputs.vscode == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: contrib/vscode/package-lock.json
+      # The integration tests start VS Code, which needs a display: xvfb-run
+      # gives it one.
+      - name: Test the extension
+        working-directory: contrib/vscode
+        run: |
+          npm ci
+          npm run compile
+          npm run test:unit
+          xvfb-run -a npm run test:vscode
+
+  intellij:
+    name: IntelliJ plugin
+    needs: plugins
+    if: needs.plugins.outputs.intellij == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      # The tests run inside the IDE the plugin is built against, which the
+      # build downloads; they need no display.
+      - name: Test and build the plugin
+        working-directory: contrib/intellij
+        run: ./gradlew --console=plain test buildPlugin
+
+  # On Windows, like the release job: the extension is built with the Visual
+  # Studio SDK, whose tools only run there.
+  visualstudio:
+    name: Visual Studio extension
+    needs: plugins
+    if: needs.plugins.outputs.visualstudio == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Test the extension
+        working-directory: contrib/visualstudio
+        run: dotnet test -c Release
+
   # `cargo audit` reads the committed `Cargo.lock` and `.cargo/audit.toml`, so
   # this job reaches exactly the verdict a local `cargo audit` does.
   #
