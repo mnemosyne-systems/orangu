@@ -736,14 +736,15 @@ impl Pipeline {
         let voices = load_voices(&companions.voices, width, groups)?;
         ensure!(
             !voices.is_empty(),
-            "none of the voice packs ({}) is for a {width}-wide talker; download the one made \
-             for this model from {VOICES_REPO}",
+            "none of the voice packs ({}) is for a {width}-wide talker; download {VOICES_REPO}'s \
+             {}",
             companions
                 .voices
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            crate::model_download::qwen3tts_voice_file(width).unwrap_or("the matching pack")
         );
         let pipeline = Self {
             backend,

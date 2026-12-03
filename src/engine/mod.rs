@@ -68,6 +68,7 @@ pub mod sampling;
 pub mod scheduler;
 pub mod schema_text;
 pub mod slot_store;
+pub mod speech;
 pub mod step_probe;
 pub mod teacher;
 pub mod tensor;
