@@ -1231,7 +1231,7 @@ pub(crate) fn select_files_to_download<'a>(
     let primary = match tag {
         Some(tag) => find_by_tag(&model_files, tag).ok_or_else(|| {
             anyhow!(
-                "no file matching quant '{tag}'; available: {}",
+                "no file matching quant '{tag}'; available:{}",
                 available_tags(&model_files)
             )
         })?,
@@ -1260,8 +1260,15 @@ pub(crate) fn select_files_to_download<'a>(
 /// followed by `.` or `-` (so `"Q4_K_M"` matches `"model-Q4_K_M.gguf"` and
 /// `"model-Q4_K_M-00001-of-00004.gguf"`, the same substring rule llama.cpp
 /// uses), and it's shard 1 (or unsharded) — never a later shard on its own.
+/// A trailing `.gguf` on the tag is ignored, so a filename copied from the
+/// Hub (`"UD-Q4_K_XL.gguf"`, or the whole `"flint-v1.1-UD-Q4_K_XL.gguf"`)
+/// names the file it was copied from.
 fn find_by_tag<'a>(model_files: &[&'a RepoFile], tag: &str) -> Option<&'a RepoFile> {
     let tag_lower = tag.to_lowercase();
+    let tag_lower = tag_lower.strip_suffix(".gguf").unwrap_or(&tag_lower);
+    if tag_lower.is_empty() {
+        return None;
+    }
     model_files
         .iter()
         .find(|f| {
@@ -1413,28 +1420,60 @@ pub fn is_mtp_head(path: &str) -> bool {
     filename.ends_with(".gguf") && filename.starts_with("mtp-")
 }
 
-/// Lists the quant tags found among `model_files`'s own filenames (via the
-/// same trailing-tag convention `models::hf_tag_from_label` extracts),
-/// shown in an error when a requested `:quant` doesn't exist.
+/// Lists the quant tags found among `model_files`'s own filenames, shown in
+/// an error when a requested `:quant` doesn't exist. A tag is what follows
+/// the name every model file shares (`"flint-v1.1-"` in
+/// `"flint-v1.1-UD-Q4_K_XL.gguf"` gives `"UD-Q4_K_XL"`), so each one listed
+/// can be passed back as `:quant` as is, one per line. With a single file there is no
+/// shared name to strip, and the last `-`/`.` segment is the tag.
 fn available_tags(model_files: &[&RepoFile]) -> String {
-    let mut tags: Vec<String> = model_files
+    let stems: Vec<String> = model_files
         .iter()
         .filter_map(|f| {
-            let stem = f.path.rsplit('/').next()?.strip_suffix(".gguf")?;
-            let stem = shard_info(&f.path)
-                .map(|(prefix, _, _)| prefix)
-                .unwrap_or_else(|| stem.to_string());
-            let separator = stem.rfind(['-', '.'])?;
-            Some(stem[separator + 1..].to_uppercase())
+            let name = f.path.rsplit('/').next()?;
+            Some(match shard_info(name) {
+                Some((prefix, _, _)) => prefix,
+                None => name.strip_suffix(".gguf")?.to_string(),
+            })
+        })
+        .collect();
+    let shared = shared_name_len(&stems);
+    let mut tags: Vec<String> = stems
+        .iter()
+        .filter_map(|stem| {
+            let tag = match shared {
+                Some(len) if len < stem.len() => &stem[len..],
+                _ => &stem[stem.rfind(['-', '.'])? + 1..],
+            };
+            Some(tag.to_uppercase())
         })
         .collect();
     tags.sort();
     tags.dedup();
     if tags.is_empty() {
-        "(none found)".to_string()
+        " (none found)".to_string()
     } else {
-        tags.join(", ")
+        tags.iter().map(|tag| format!("\n  {tag}")).collect()
     }
+}
+
+/// The length of the name `stems` all begin with, ending just after a `-`
+/// or `.` — `None` when there are fewer than two distinct stems or they
+/// share no such name.
+fn shared_name_len(stems: &[String]) -> Option<usize> {
+    let first = stems.first()?;
+    if stems.iter().all(|s| s == first) {
+        return None;
+    }
+    let common = stems.iter().skip(1).fold(first.len(), |len, stem| {
+        first
+            .bytes()
+            .zip(stem.bytes())
+            .take(len)
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count()
+    });
+    first[..common].rfind(['-', '.']).map(|index| index + 1)
 }
 
 /// Percent-encodes a repo-relative path for use in a URL, leaving `/`
@@ -4151,6 +4190,45 @@ mod tests {
         let files = vec![file("model-Q4_K_M.gguf", "a", 1)];
         let err = select_files_to_download(&files, Some("Q8_0")).unwrap_err();
         assert!(err.to_string().contains("Q4_K_M"), "{err}");
+    }
+
+    fn flint_files() -> Vec<RepoFile> {
+        vec![
+            file("BF16/flint-v1.1-BF16-00001-of-00003.gguf", "a", 1),
+            file("BF16/flint-v1.1-BF16-00002-of-00003.gguf", "b", 1),
+            file("flint-v1.1-Q8_0.gguf", "c", 1),
+            file("flint-v1.1-UD-IQ1_M.gguf", "d", 1),
+            file("flint-v1.1-UD-Q4_K_XL.gguf", "e", 1),
+            file("imatrix_unsloth.gguf_file", "f", 1),
+        ]
+    }
+
+    #[test]
+    fn select_files_to_download_accepts_a_tag_ending_in_gguf() {
+        let files = flint_files();
+        for tag in [
+            "UD-Q4_K_XL.gguf",
+            "UD-Q4_K_XL",
+            "Q4_K_XL",
+            "flint-v1.1-UD-Q4_K_XL.gguf",
+        ] {
+            let selected = select_files_to_download(&files, Some(tag)).unwrap();
+            assert_eq!(selected[0].path, "flint-v1.1-UD-Q4_K_XL.gguf", "{tag}");
+        }
+        assert!(select_files_to_download(&files, Some(".gguf")).is_err());
+    }
+
+    #[test]
+    fn available_tags_keeps_everything_after_the_shared_name() {
+        let files = flint_files();
+        let model_files: Vec<&RepoFile> = files.iter().filter(|f| is_model_gguf(&f.path)).collect();
+        assert_eq!(
+            available_tags(&model_files),
+            "\n  BF16\n  Q8_0\n  UD-IQ1_M\n  UD-Q4_K_XL"
+        );
+        let single = [file("model-Q4_K_M.gguf", "a", 1)];
+        let single: Vec<&RepoFile> = single.iter().collect();
+        assert_eq!(available_tags(&single), "\n  Q4_K_M");
     }
 
     #[test]
