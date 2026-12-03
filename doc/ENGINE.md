@@ -244,6 +244,7 @@ Architectures, by what they are rather than by name:
 | `glm`, `mistral_large4` | thin loaders onto that trunk — GLM-5 as declared, and Mistral Large 4 with SSMax, NoPE layers, shared key/value rows, learned rotary frequencies and a logit softcap |
 | `ffn` | shared FFN: dense SwiGLU for the leading layers, routed + shared-expert SwiGLU after (or `swiglu_oai` on all three, with per-expert scales) |
 | `minimax_m3` | grouped attention with half-rotated heads, block-sparse past the first `top_k` blocks via a per-group indexer, on that FFN |
+| `flint` | grouped attention with a learned sink per head, rotated sliding-window layers beside unrotated full-attention ones, on that FFN |
 | `position` | shared positional terms: YaRN as a file declares it, the log-position attention temperature, SSMax |
 | `kda` | shared half-layers: Kimi Delta Attention, and absorbed latent attention with an optional rotation and output gate |
 | `kimi3`, `bailingmoe` | thin modules over that pair — cross-layer residuals with latent experts, and Ling 3.0's rotated latent attention with group-limited experts |

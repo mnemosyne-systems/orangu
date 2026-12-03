@@ -106,6 +106,10 @@ pub fn model(loaded: &LoadedModel, backend: &Arc<dyn Backend>) -> Result<Arc<dyn
             )
             .context("building model")?,
         ),
+        ArchFamily::Flint => Arc::new(
+            crate::engine::arch::flint::FlintModel::load_with_backend(loaded, backend.clone())
+                .context("building model")?,
+        ),
         ArchFamily::Glm5Next => Arc::new(
             Glm5Model::load_with_backend(loaded, backend.clone()).context("building model")?,
         ),

@@ -2379,7 +2379,7 @@ that disagree about what an id means produce wrong or needlessly slow output
 with nothing to see — and both must be an architecture with a multi-position
 forward (the Llama family — `llama`, `qwen2`, `qwen3`, `qwen3moe`, `mistral`,
 `granite`, `qwen2vl`, `qwen3vl` — and `gemma4`, `deepseek4`, `deepseek41`, `glm-dsa`, `mistral-large4`, `minimax-m3`,
-`muse-glimmer` today). Either
+`flint`, `muse-glimmer` today). Either
 failure stops the server with a message naming what is wrong.
 
 **Speculation runs for greedy, sampled and constrained requests alike.** A drafted token is
@@ -5373,7 +5373,11 @@ rotary frequencies and a final logit softcap), and MiniMax-M3
 (`minimax-m3`, e.g. `unsloth/MiniMax-M3.1-Flash-GGUF` — grouped-query
 attention with per-head query/key norms and half-rotated heads, block-sparse
 attention chosen per key/value group by a small indexer, and a shared-expert
-mixture with the `swiglu_oai` activation and NVFP4 experts), and Muse-Glimmer
+mixture with the `swiglu_oai` activation and NVFP4 experts), and Flint
+(`flint`, e.g. `unsloth/flint-v1.1-GGUF` — grouped-query attention with
+per-head query/key norms and a learned attention sink per head, rotated
+sliding-window layers beside unrotated full-attention ones, and a dense
+lead before sigmoid-routed experts with a shared expert), and Muse-Glimmer
 (`muse-glimmer`, e.g. `unsloth/Muse-Glimmer-30B-GGUF` — a dense GQA block
 with a norm on both sides of each sub-layer, per-head query/key norms, a
 sigmoid gate on the attention output, three rotated sliding-window layers
@@ -5669,6 +5673,25 @@ prefills `</mm:think>` alone, which is what the model's own template writes for
 a turn without it. Tool calls are read from its `<invoke name="…">` blocks,
 with one element per argument. The vision tower shipped beside it is a
 separate file and is not loaded.
+
+Flint (`flint`) is a pre-norm stack whose attention is grouped (32 query
+heads over 4 key/value heads of 128 in flint-v1.1) with an RMSNorm on each
+query and key head. `attention.sliding_window_pattern` names, per layer,
+whether attention sees the last `attention.sliding_window` positions (the
+query's own included) or the whole prefix, and `attention.rope_pattern`
+whether the layer rotates; in flint-v1.1 the two agree, so the
+sliding-window layers rotate the whole head and the full-attention layers
+carry no position at all. Each query head has a learned sink: one more
+logit in its softmax, which takes a share of the attention and contributes
+no value. Attention runs on the host, on every processor configuration. The
+feed-forward is dense on the first `leading_dense_block_count` layers and
+then sigmoid-routed experts, renormalized and scaled, beside an always-on
+shared expert (the file's `expert_shared_count` shared experts stored as one
+wider network). A turn ends at the next turn's role marker — `<|user|>`,
+`<|observation|>` or `<|developer|>` — which the file lists in
+`tokenizer.ggml.eog_token_ids`, and generation stops on every token that
+list names. Reasoning is framed by `<think>`/`</think>`, and tool calls are
+read from `<tool_call>` blocks with `<arg_key>`/`<arg_value>` pairs.
 
 GLM-5.3-Flash (`glm5-next`) runs on the CPU path only, and is the model in
 this server assembled most nearly out of parts other models here already

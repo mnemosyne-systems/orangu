@@ -58,6 +58,7 @@ pub mod deepseek41;
 pub mod dflash;
 pub mod dsa;
 pub mod ffn;
+pub mod flint;
 pub mod gemma;
 pub mod gemma4_assistant;
 pub mod glm;

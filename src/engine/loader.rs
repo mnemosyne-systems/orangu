@@ -178,6 +178,11 @@ pub enum ArchFamily {
     /// group by a small indexer, and the DeepSeek-V3 shared-expert MoE with
     /// `swiglu_oai` and per-expert scales. See `engine::arch::minimax_m3`.
     MinimaxM3,
+    /// Flint (`flint`) — GQA with per-head QK-norm and a learned attention
+    /// sink per head, sliding-window layers that rotate beside NoPE
+    /// full-attention ones, and the DeepSeek-V3 shared-expert MoE behind a
+    /// dense lead. See `engine::arch::flint`.
+    Flint,
     /// Muse-Glimmer (`muse-glimmer`) — a dense GQA decoder with gemma-style
     /// sandwich norms around both sub-layers, per-head QK-norm, a sigmoid
     /// output gate on attention (`attn_gate`), an alternating pattern of
@@ -305,6 +310,8 @@ const MISTRAL_LARGE4_ARCHITECTURES: &[&str] = &["mistral-large4"];
 /// [`ArchFamily::MinimaxM3`]. The `mmproj-*.gguf` shipped alongside is a
 /// separate vision model and is not this.
 const MINIMAX_M3_ARCHITECTURES: &[&str] = &["minimax-m3"];
+/// `flint` (e.g. `unsloth/flint-v1.1-GGUF`) — see [`ArchFamily::Flint`].
+const FLINT_ARCHITECTURES: &[&str] = &["flint"];
 
 /// [`ArchFamily::Granite`] and `engine::arch::granite`.
 ///
@@ -528,6 +535,9 @@ pub fn resolve_arch_family(architecture: &str) -> Result<ArchFamily> {
     if MINIMAX_M3_ARCHITECTURES.contains(&architecture) {
         return Ok(ArchFamily::MinimaxM3);
     }
+    if FLINT_ARCHITECTURES.contains(&architecture) {
+        return Ok(ArchFamily::Flint);
+    }
     if GRANITE_ARCHITECTURES.contains(&architecture) {
         return Ok(ArchFamily::Granite);
     }
@@ -611,6 +621,7 @@ fn supported_architecture_names() -> Vec<&'static str> {
         .chain(MISTRAL_ARCHITECTURES)
         .chain(MISTRAL_LARGE4_ARCHITECTURES)
         .chain(MINIMAX_M3_ARCHITECTURES)
+        .chain(FLINT_ARCHITECTURES)
         .chain(MUSE_ARCHITECTURES)
         .chain(MUSE_SPARK_ARCHITECTURES)
         .chain(INKLING_ARCHITECTURES)
@@ -3183,6 +3194,7 @@ mod tests {
             (ArchFamily::Mistral3, "mistral3"),
             (ArchFamily::MistralLarge4, "mistral-large4"),
             (ArchFamily::MinimaxM3, "minimax-m3"),
+            (ArchFamily::Flint, "flint"),
             (ArchFamily::Muse, "muse-glimmer"),
             (ArchFamily::MuseSpark, "muse-spark"),
             (ArchFamily::Inkling, "inkling"),
@@ -3213,6 +3225,7 @@ mod tests {
                 ArchFamily::Mistral3 => "Mistral3",
                 ArchFamily::MistralLarge4 => "MistralLarge4",
                 ArchFamily::MinimaxM3 => "MinimaxM3",
+                ArchFamily::Flint => "Flint",
                 ArchFamily::Granite => "Granite",
                 ArchFamily::Muse => "Muse",
                 ArchFamily::MuseSpark => "MuseSpark",

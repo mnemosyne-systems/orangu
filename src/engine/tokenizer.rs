@@ -178,6 +178,13 @@ const SPLIT_PATTERN_DEEPSEEK3: &str = r"[!-/:-@\[-`{-~][A-Za-z]+|[^\r\n\p{L}\p{P
 /// then CJK runs.
 const DEEPSEEK3_STAGES: &[&str] = &[r"\p{N}{1,3}", r"[一-龥぀-ゟ゠-ヿ]+"];
 
+/// The Flint pre-tokenizer (`tokenizer.ggml.pre = "flint"`). It runs after [`DEEPSEEK3_STAGES`] —
+/// the same digit and CJK runs — and then splits letters on case
+/// boundaries as [`SPLIT_PATTERN_GPT4O`] does, but with no digit
+/// alternative of its own and with punctuation and symbols (`\p{P}\p{S}`)
+/// rather than "anything else" making the punctuation run.
+const SPLIT_PATTERN_FLINT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+";
+
 /// The Qwen2 pre-tokenizer (`tokenizer.ggml.pre` = `qwen2`, which Qwen2.5 and
 /// Qwen3 ship), from upstream's `LLAMA_VOCAB_PRE_TYPE_QWEN2` arm: digits **one
 /// at a time**, and a line break stays on the punctuation before it.
@@ -329,12 +336,15 @@ fn split_pattern_for_pre(pre: &str) -> (&'static str, bool) {
     if pre == "qwen35" {
         return (SPLIT_PATTERN_QWEN35, false);
     }
+    if pre == "flint" {
+        return (SPLIT_PATTERN_FLINT, false);
+    }
     (SPLIT_PATTERN, false)
 }
 
 /// What a `tokenizer.ggml.pre` value runs before its split pattern.
 fn split_stages_for_pre(pre: &str) -> &'static [&'static str] {
-    if DEEPSEEK3_PRE_TYPES.contains(&pre) {
+    if DEEPSEEK3_PRE_TYPES.contains(&pre) || pre == "flint" {
         DEEPSEEK3_STAGES
     } else if DIGIT_AT_A_TIME_PRE_TYPES.contains(&pre) {
         DIGIT_AT_A_TIME_STAGES
@@ -537,6 +547,12 @@ pub struct Tokenizer {
     /// assistant turn with `<turn|>` = 106, while `<eos>` = 1). Generation
     /// must stop on it too; see [`Tokenizer::stop_token_ids`].
     pub eot_token: Option<u32>,
+    /// `tokenizer.ggml.eog_token_ids` — every token that ends generation,
+    /// for a chat format with more than one way to end a turn. Flint names
+    /// `<|user|>`, `<|observation|>` and `<|developer|>` here: its template
+    /// closes an assistant turn with nothing but the next turn's role
+    /// marker. Empty when the file does not carry the key.
+    eog_tokens: Vec<u32>,
     /// `tokenizer.ggml.add_eos_token` — sentence-embedding models (e.g.
     /// `gemma-embedding`) set this to mark a trailing sentence-boundary
     /// token; causal decoder models generally don't. Only consulted by
@@ -790,6 +806,21 @@ impl Tokenizer {
             .flatten();
         let eos_token = metadata_u32(gguf, "tokenizer.ggml.eos_token_id");
         let eot_token = metadata_u32(gguf, "tokenizer.ggml.eot_token_id");
+        let eog_tokens = gguf
+            .metadata
+            .iter()
+            .find(|(k, _)| k == "tokenizer.ggml.eog_token_ids")
+            .and_then(|(_, v)| match v {
+                GgufValue::Array(ids) => Some(
+                    ids.iter()
+                        .filter_map(GgufValue::as_u64)
+                        .filter(|&id| (id as usize) < tokens.len())
+                        .map(|id| id as u32)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
         let fim = |keys: &[&str], spellings: &[&str]| {
             keys.iter()
                 .find_map(|key| metadata_u32(gguf, &format!("tokenizer.ggml.{key}")))
@@ -925,6 +956,7 @@ impl Tokenizer {
             fim_repo,
             fim_separator,
             eot_token,
+            eog_tokens,
             add_eos_token,
             add_bos_token,
             vocab_kind,
@@ -1302,6 +1334,11 @@ impl Tokenizer {
             && Some(eot) != self.eos_token
         {
             ids.push(eot);
+        }
+        for &id in &self.eog_tokens {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
         }
         for name in Self::NAMED_END_TOKENS {
             if let Some(&id) = self.token_to_id.get(name)
@@ -2367,6 +2404,17 @@ mod tests {
         assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 
+    #[test]
+    fn the_flint_split_runs_digits_and_cjk_first_and_splits_on_case() {
+        assert_eq!(words_for_pre("flint", "x12345"), ["x", "123", "45"]);
+        assert_eq!(words_for_pre("flint", "a中文b"), ["a", "中文", "b"]);
+        assert_eq!(words_for_pre("flint", "camelCase"), ["camel", "Case"]);
+        assert_eq!(words_for_pre("flint", "don't"), ["don't"]);
+        assert_eq!(words_for_pre("flint", "a, b"), ["a", ",", " b"]);
+        assert_eq!(words_for_pre("flint", "x\n\ny"), ["x", "\n\n", "y"]);
+        assert_eq!(words_for_pre("flint", "a   b"), ["a", "  ", " b"]);
+    }
+
     fn words_for_pre(pre: &str, text: &str) -> Vec<String> {
         let (pattern, _) = super::split_pattern_for_pre(pre);
         let splitter = super::WordSplitter::new(super::split_stages_for_pre(pre), pattern)
@@ -2473,6 +2521,22 @@ mod tests {
         assert!(stops.contains(&2) && stops.contains(&1) && stops.contains(&3));
         let plain = Tokenizer::from_gguf(&build_gguf(&["a", "b"], &[], 0, 1)).unwrap();
         assert_eq!(plain.stop_token_ids(), vec![1]);
+    }
+
+    #[test]
+    fn every_declared_end_of_generation_token_stops() {
+        let mut gguf = build_gguf(&["a", "<|end|>", "<|user|>", "<|obs|>"], &[], 0, 1);
+        gguf.metadata.push((
+            "tokenizer.ggml.eog_token_ids".to_string(),
+            GgufValue::Array(vec![
+                GgufValue::U32(1),
+                GgufValue::U32(2),
+                GgufValue::U32(3),
+                GgufValue::U32(99),
+            ]),
+        ));
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        assert_eq!(tok.stop_token_ids(), vec![1, 2, 3]);
     }
 
     #[test]
