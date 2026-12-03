@@ -2658,6 +2658,18 @@ pub fn reserve_expert_region(
         return;
     }
     let region = vulkan.expert_region_bytes_for(largest);
+    if region > vulkan.stream_region_limit() {
+        // Uploaded whole, a stack this large cannot be one device buffer;
+        // `VulkanBackend::serves_experts` declines it, so the routed
+        // experts run on the host and no region is held for them.
+        log::info!(
+            "orangu-server: [vulkan] expert stacks of up to {} exceed the largest buffer the \
+             device binds ({}); routed experts run on the host",
+            crate::format::format_bytes(largest),
+            crate::format::format_bytes(vulkan.stream_region_limit())
+        );
+        return;
+    }
     log::info!(
         "orangu-server: [vulkan] expert streaming region {} for stacks of up to {}",
         crate::format::format_bytes(region),

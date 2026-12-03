@@ -4382,6 +4382,19 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         self.device.limits().max_buffer_size
     }
 
+    /// The most the streaming region may be: one buffer that an expert
+    /// GEMM binds whole, so no larger than the device creates a buffer or
+    /// binds one for storage. A Mali reports 2 GiB for both, below a large
+    /// mixture's gate+up stack.
+    pub fn stream_region_limit(&self) -> u64 {
+        let limits = self.device.limits();
+        let align = (limits.min_storage_buffer_offset_alignment as u64).max(16);
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        limit - limit % align
+    }
+
     pub fn kv_storage(&self) -> vulkan_shaders::KvStorage {
         self.kv_storage
     }
@@ -12739,6 +12752,24 @@ impl VulkanBackend {
     /// 704-wide down projection is 22 of them); the `Q4_K`/`Q6_K` kernels
     /// walk whole super-blocks, and their weights come in them anyway.
     pub fn serves_experts(&self, ops: &[ExpertOp<'_>]) -> bool {
+        // Uploaded whole, the call's distinct stacks share the region, which
+        // is one buffer (`stream_region_limit`).
+        if !self.packs_experts() {
+            let align = (self.device.limits().min_storage_buffer_offset_alignment as u64).max(16);
+            let mut seen = HashSet::new();
+            let whole: u64 = ops
+                .iter()
+                .filter(|op| seen.insert(op.stack.cache_key()))
+                .map(|op| {
+                    (op.stack.raw_bytes().len() as u64)
+                        .next_multiple_of(16)
+                        .next_multiple_of(align)
+                })
+                .sum();
+            if whole > self.stream_region_limit() {
+                return false;
+            }
+        }
         ops.iter().all(|op| {
             let Some(kernel) = self.mmq_indexed_kernel_for(op.stack.ggml_type(), op.n_rows) else {
                 return false;

@@ -167,10 +167,13 @@ debug = 1
 opt-level = 3
 debug = 0
 
+# Incremental, with parallel codegen; cross-crate LTO is off because
+# incremental compilation cannot be combined with it.
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = false
+codegen-units = 256
+incremental = true
 strip = "debuginfo"
 
 [profile.release-with-debug]
