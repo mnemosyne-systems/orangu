@@ -29,11 +29,13 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
     );
     let mut fmt: Option<(u16, u16, u32, u16)> = None;
     let mut data: Option<&[u8]> = None;
-    let mut at = 12;
-    while at + 8 <= bytes.len() {
+    let mut at = 12usize;
+    while bytes.len().saturating_sub(at) >= 8 {
         let id = &bytes[at..at + 4];
         let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into()?) as usize;
-        let body = &bytes[at + 8..(at + 8 + len).min(bytes.len())];
+        let start = at + 8;
+        let end = start.saturating_add(len).min(bytes.len());
+        let body = &bytes[start..end];
         match id {
             b"fmt " => {
                 ensure!(body.len() >= 16, "the fmt chunk is too short");
@@ -48,7 +50,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
             b"data" => data = Some(body),
             _ => {}
         }
-        at += 8 + len + (len & 1);
+        at = start.saturating_add(len).saturating_add(len & 1);
     }
     let Some((format, channels, rate, bits)) = fmt else {
         bail!("the WAV file has no fmt chunk");
@@ -59,6 +61,10 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
     ensure!(
         channels > 0 && rate > 0 && bits > 0,
         "the WAV file has no channels, rate or sample size"
+    );
+    ensure!(
+        matches!((format, bits), (1, 8 | 16 | 24 | 32) | (3, 32 | 64)),
+        "WAV format {format} at {bits} bits is not read"
     );
     let width = (bits as usize).div_ceil(8);
     let sample = |b: &[u8]| -> Result<f32> {
@@ -94,7 +100,10 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || x.is_empty() {
         return x.to_vec();
     }
-    let n = (x.len() as u64 * to as u64 / from as u64) as usize;
+    if from == 0 || to == 0 {
+        return Vec::new();
+    }
+    let n = ((x.len() as u128 * to as u128) / from as u128) as usize;
     let step = from as f64 / to as f64;
     let cut = (to as f64 / from as f64).min(1.0);
     let reach = HALF / cut;
@@ -112,7 +121,11 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
                 sum += v as f64 * h;
                 norm += h;
             }
-            (sum / norm) as f32
+            if norm == 0.0 {
+                0.0
+            } else {
+                (sum / norm) as f32
+            }
         })
         .collect()
 }
@@ -171,6 +184,28 @@ mod tests {
     fn zero_bits_is_an_error() {
         let mut wav = wav16(16_000, 1, &[0; 4]);
         wav[34..36].copy_from_slice(&0u16.to_le_bytes());
+        assert!(decode(&wav).is_err());
+    }
+
+    #[test]
+    fn unsupported_format_fails_even_with_empty_data() {
+        let mut wav = wav16(16_000, 1, &[]);
+        wav[20..22].copy_from_slice(&2u16.to_le_bytes());
+        assert!(decode(&wav).is_err());
+    }
+
+    #[test]
+    fn resample_handles_zero_sample_rates() {
+        assert!(resample(&[0.5, -0.5], 0, 16_000).is_empty());
+        assert!(resample(&[0.5, -0.5], 16_000, 0).is_empty());
+    }
+
+    #[test]
+    fn oversized_chunk_length_does_not_panic() {
+        let mut wav = wav16(16_000, 1, &[]);
+        wav.truncate(36);
+        wav.extend_from_slice(b"JUNK");
+        wav.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&wav).is_err());
     }
 }
