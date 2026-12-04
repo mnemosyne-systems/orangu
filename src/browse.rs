@@ -101,39 +101,31 @@ pub fn render_html(html: &str, url: &str) -> Result<Page> {
         .iter()
         .rposition(|line| line.starts_with("[1]: "))
         .unwrap_or(lines.len());
-    let mut raw: Vec<(usize, String)> = Vec::new();
+    let mut raw: Vec<String> = Vec::new();
     for line in &lines[body_end..] {
         match footnote(line) {
-            Some(link) => raw.push(link),
-            None => {
-                if let Some((_, target)) = raw.last_mut() {
+            Some((number, target)) if number == raw.len() + 1 => raw.push(target),
+            _ => {
+                if let Some(target) = raw.last_mut() {
                     target.push_str(line.trim());
                 }
             }
         }
     }
-    let links: Vec<(usize, String)> = raw
+    let links: Vec<String> = raw
         .into_iter()
-        .map(|(number, target)| {
-            let absolute = base
-                .as_ref()
+        .map(|target| {
+            base.as_ref()
                 .and_then(|base| base.join(&target).ok())
                 .map(|url| url.to_string())
-                .unwrap_or(target);
-            (number, absolute)
+                .unwrap_or(target)
         })
         .collect();
-    let mut numbered = vec![String::new(); links.iter().map(|(n, _)| *n).max().unwrap_or(0)];
-    for (number, target) in links {
-        if number > 0 {
-            numbered[number - 1] = target;
-        }
-    }
     Ok(Page {
         url: url.to_string(),
         title: title_of(html),
         parts: split_parts(&lines[..body_end].join("\n"), PART_CHARS),
-        links: numbered,
+        links,
     })
 }
 
@@ -520,5 +512,12 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn render_html_ignores_out_of_sequence_huge_footnote_number() {
+        let html = "<p>[1]: https://a.example</p><p>[18446744073709551615]: https://b.example</p>";
+        let page = render_html(html, "https://example.com/").unwrap();
+        assert_eq!(page.links.len(), 1);
     }
 }
