@@ -132,11 +132,35 @@ impl HcMixer {
                 .matrix(&name)
                 .with_context(|| format!("loading {name}"))
         };
+        let up = matrix("up")?;
+        // `down` and `inject` read the same input, so a file may store
+        // them as one `down_inject` tensor: every `down` row, then every
+        // `inject` row. Both halves are views of it.
+        let (down, inject) = if with_inject
+            && loaded.has_tensor(&format!("{prefix}_down_inject.weight"))
+        {
+            let merged = matrix("down_inject")?;
+            let low_rank = up.in_dim;
+            anyhow::ensure!(
+                merged.out_dim > low_rank,
+                "{prefix}_down_inject.weight has out_dim {}, expected more than the low rank {low_rank}",
+                merged.out_dim,
+            );
+            (
+                merged.rows(0, low_rank),
+                Some(merged.rows(low_rank, merged.out_dim - low_rank)),
+            )
+        } else {
+            (
+                matrix("down")?,
+                with_inject.then(|| matrix("inject")).transpose()?,
+            )
+        };
         Ok(Self {
             norm: get("norm")?,
-            down: matrix("down")?,
-            up: matrix("up")?,
-            inject: with_inject.then(|| matrix("inject")).transpose()?,
+            down,
+            up,
+            inject,
         })
     }
 }

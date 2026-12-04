@@ -59,12 +59,14 @@
 //! carries rather than making each architecture module decide:
 //!
 //! - Recurrent QKV and the output gate `z` are either the split
-//!   `attn_qkv.weight` + `attn_gate.weight`, or one fused `ssm_in.weight`
-//!   sliced into the two.
+//!   `attn_qkv.weight` + `attn_gate.weight`, the same pair concatenated
+//!   into one `attn_qkv_gate.weight`, or one fused `ssm_in.weight` whose
+//!   rows interleave the two per key head.
 //! - Beta and alpha are either the split `ssm_beta.weight` +
-//!   `ssm_alpha.weight`, or one `ssm_ba.weight` (`ssm_beta_alpha.weight` in
-//!   older conversions) whose rows interleave the two per K/V group — see
-//!   [`split_beta_alpha`].
+//!   `ssm_alpha.weight`, or one packed `ssm_ba.weight` /
+//!   `ssm_beta_alpha.weight`. On `qwen3next` the packed rows interleave
+//!   the two per K/V group (see [`split_beta_alpha`]); elsewhere they are
+//!   all beta rows then all alpha rows, regrouped at load.
 //!
 //! ## Hadamard-folded releases
 //!
@@ -673,6 +675,23 @@ impl Recurrent {
                 t.matrix("attn_gate.weight")?,
                 qkv_in,
             )
+        } else if t.has("attn_qkv_gate.weight") {
+            // The split pair stored as one tensor: every `attn_qkv` row,
+            // then every `attn_gate` row. Both halves are views of it.
+            let merged = t.matrix("attn_qkv_gate.weight")?;
+            anyhow::ensure!(
+                merged.out_dim == qkv_out_dim + value_dim,
+                "blk.{}.attn_qkv_gate.weight has out_dim {}, expected {}",
+                t.i,
+                merged.out_dim,
+                qkv_out_dim + value_dim,
+            );
+            let qkv_in = fold.input(&t.name("attn_qkv_gate.weight"), n_embd, None)?;
+            (
+                merged.rows(0, qkv_out_dim),
+                merged.rows(qkv_out_dim, value_dim),
+                qkv_in,
+            )
         } else {
             // One fused projection carrying the QKV mix and the output gate
             // `z`, packed per key head — `[q, k, v, z]` for each, `v` and `z`
@@ -732,6 +751,21 @@ impl Recurrent {
                 packed.out_dim,
                 2 * dims.ssm_dt_rank,
             );
+            // `qwen3next` interleaves the two per K/V group, the layout
+            // [`split_beta_alpha`] reads. Every other architecture stores
+            // all beta rows, then all alpha rows; regroup those rows into
+            // the interleaved order once here so the forward pass has one
+            // layout to split.
+            let packed = if dims.grouped_v_heads {
+                packed
+            } else {
+                let n_v = dims.ssm_dt_rank;
+                let group = n_v / dims.ssm_n_group;
+                let runs: Vec<(usize, usize)> = (0..dims.ssm_n_group)
+                    .flat_map(|kh| [(kh * group, group), (n_v + kh * group, group)])
+                    .collect();
+                packed.gather_rows(&runs)
+            };
             (BetaAlpha::Packed(packed), ba_in)
         };
 
