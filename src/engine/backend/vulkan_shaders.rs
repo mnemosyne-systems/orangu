@@ -14676,7 +14676,8 @@ const SPLIT_RANGE: &str = "    let n_blocks = (we_max - pb) / BC + 1u;\n    let 
 ///
 /// Every row derives its own window from `start_pos + t` (the same four cases
 /// as [`ATTENTION_MULTI_QUERY_SETUP`]); a position outside a row's window
-/// scores `-inf`, which the softmax turns into exactly zero, and the block
+/// scores the finite sentinel from `neg_mask()`; on the non-split path the
+/// softmax turns that into exactly zero, and the block
 /// loop runs from the tile's earliest window start to its latest end. Rows
 /// past `n_query` in a partial last tile compute on a clamped token and are
 /// not written.
@@ -14694,7 +14695,10 @@ const SPLIT_RANGE: &str = "    let n_blocks = (we_max - pb) / BC + 1u;\n    let 
 /// before normalising: each row's merged `(m, l)` goes to binding 3 and
 /// its unnormalised accumulator to binding 4, in the layout of the decode
 /// split's partials, `((t * n_head + h) * runs + run)`, which the split
-/// reduce merges into the output.
+/// reduce merges into the output. A fully masked row reaches that reduce with
+/// `l == 0`; the reduce does not guard it yet, so that path can produce
+/// `NaN` (see [`shader_source_attention_split_reduce`], a pre-existing issue
+/// not fixed by #459).
 pub fn shader_source_attention_prefill_tiled(
     kv_storage: KvStorage,
     head_dim: u32,
@@ -14827,7 +14831,7 @@ pub fn shader_source_attention_prefill_tiled(
                 step /= 2;
             }
             s += &format!(
-                "        s{r}_{c} = select(neg_inf(), s{r}_{c}, pb + {}u + col_tid >= ws{r} && pb + {}u + col_tid <= we{r});\n",
+                "        s{r}_{c} = select(neg_mask(), s{r}_{c}, pb + {}u + col_tid >= ws{r} && pb + {}u + col_tid <= we{r});\n",
                 col_lanes * c,
                 col_lanes * c
             );
@@ -15004,10 +15008,14 @@ const LANES: u32 = {lanes}u;
 const DL: u32 = {dl}u;
 const QSTRIDE: u32 = {qstride}u;
 const XROW: u32 = {xrow}u;
-// `-inf` and `-FLT_MAX / 2`: a masked score and the running maximum's
-// start — far enough apart from anything finite that `exp(a - b)` is 0 or
-// 1 exactly, never a NaN.
-fn neg_inf() -> f32 {{ return bitcast<f32>(0xFF800000u); }}
+// A masked score and the running maximum's start. The sentinel is the most
+// negative finite `f32` (`-FLT_MAX`), not `-inf`: NVIDIA driver 620.73.04
+// miscomputes this kernel when the mask is `-inf`. It stays strictly below
+// `NEG_HALF_MAX`, so an all-masked row keeps `m == NEG_HALF_MAX` and
+// `exp(s - m)` still underflows to exactly zero. Here
+// `s - m == (-FLT_MAX) - NEG_HALF_MAX == -FLT_MAX / 2`: finite and negative,
+// so `exp` underflows.
+fn neg_mask() -> f32 {{ return -3.4028235e38; }}
 fn fadd(a: f32, b: f32) -> f32 {{ return a + b; }}
 fn vadd(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{ return a + b; }}
 const NEG_HALF_MAX: f32 = -1.7014117e38;
@@ -15866,6 +15874,11 @@ fn main(
 }
 "#;
 
+/// Merges the tiled split form's per-run `(m, l)` partials and accumulators.
+///
+/// Both reduce variants divide by `l` without an `l == 0` guard, so a fully
+/// masked split row (`l == 0`) currently produces `NaN`. That is a
+/// pre-existing issue and is not fixed by #459.
 pub fn shader_source_attention_split_reduce() -> String {
     if crate::engine::env::flag_on("ORANGU_ATTN_REDUCE_NARROW") {
         return ATTENTION_SPLIT_REDUCE_SHADER.to_string();

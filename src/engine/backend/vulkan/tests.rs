@@ -11408,6 +11408,140 @@ fn gpu_attention_prefill_tiled_deep_causal_narrow_head() {
     cross_check_gpu_attention_prefill_sized(40, false, 0, 4, 2, 128, 77);
 }
 
+/// The tiled kernel's WGSL for one canonical shape (`head_dim` 256). A fixed
+/// tile keeps the test independent of the `ORANGU_FA_*` measurement pins.
+fn tiled_prefill_wgsl() -> String {
+    vulkan_shaders::shader_source_attention_prefill_tiled(
+        vulkan_shaders::KvStorage::F32,
+        256,
+        vulkan_shaders::KvPaging::Contiguous,
+        vulkan_shaders::FaPrefillTile {
+            rows: 2,
+            cols: 8,
+            lanes: 32,
+            dlanes: 8,
+        },
+        false,
+    )
+}
+
+/// The `f32` literal following `marker` up to the next `;`.
+fn wgsl_f32_after(src: &str, marker: &str) -> f32 {
+    let start = src
+        .find(marker)
+        .unwrap_or_else(|| panic!("{marker:?} not emitted"))
+        + marker.len();
+    let tail = &src[start..];
+    let end = tail.find(';').expect("literal terminator");
+    tail[..end]
+        .trim()
+        .trim_end_matches('u')
+        .parse()
+        .expect("f32 literal")
+}
+
+/// The emitted mask sentinel and the running maximum's start. Every masked
+/// score of the canonical tile (`rows: 2`, `cols: 8`) has to call
+/// `neg_mask()`, so an inlined different value at any call site cannot pass
+/// while the helper keeps its own copy.
+fn tiled_prefill_mask_bounds(src: &str) -> (f32, f32) {
+    for r in 0..2 {
+        for c in 0..8 {
+            let call = format!("select(neg_mask(), s{r}_{c},");
+            assert!(
+                src.contains(&call),
+                "score s{r}_{c} does not mask with neg_mask()"
+            );
+        }
+    }
+    (
+        wgsl_f32_after(src, "fn neg_mask() -> f32 { return "),
+        wgsl_f32_after(src, "const NEG_HALF_MAX: f32 = "),
+    )
+}
+
+/// NVIDIA driver 620.73.04 miscomputes this kernel when the out-of-window
+/// score is `-inf`, so the emitted mask must be a finite sentinel. The
+/// generated WGSL/SPIR-V were already valid; only the value the driver is
+/// given has to change.
+#[test]
+fn tiled_prefill_attention_emits_a_finite_mask_sentinel() {
+    let src = tiled_prefill_wgsl();
+    assert!(
+        !src.contains("0xFF800000"),
+        "the `-inf` mask sentinel is still emitted"
+    );
+    assert!(
+        !src.contains("fn neg_inf("),
+        "the `-inf` mask helper is still emitted"
+    );
+    let (sentinel, _) = tiled_prefill_mask_bounds(&src);
+    assert_eq!(sentinel, f32::MIN, "the mask sentinel is not -FLT_MAX");
+}
+
+/// The mask sentinel has to stay strictly below the running maximum's start
+/// (`NEG_HALF_MAX`): otherwise a fully masked row raises the maximum and its
+/// masked entries stop underflowing to zero.
+#[test]
+fn tiled_prefill_attention_mask_sentinel_stays_below_neg_half_max() {
+    let src = tiled_prefill_wgsl();
+    let (sentinel, floor) = tiled_prefill_mask_bounds(&src);
+    assert!(
+        sentinel.is_finite(),
+        "mask sentinel {sentinel} is not finite"
+    );
+    assert!(
+        sentinel < floor,
+        "mask sentinel {sentinel} must stay below NEG_HALF_MAX {floor}"
+    );
+}
+
+/// A mathematical invariant of the emitted non-split softmax, not an
+/// execution of it: a fully masked row's scores must underflow to a zero
+/// softmax weight, keep the running maximum at `NEG_HALF_MAX`, and leave the
+/// final `l == 0` guard writing `0` rather than `NaN`. The host-side
+/// arithmetic below re-derives that result from the emitted constants; the
+/// shader-text assertion only confirms the non-split guard is emitted.
+///
+/// The split form is not covered; see the doc on
+/// `shader_source_attention_split_reduce` for its `l == 0` limitation.
+#[test]
+fn tiled_prefill_attention_fully_masked_score_invariant_is_zero_not_nan() {
+    let src = tiled_prefill_wgsl();
+    let (sentinel, neg_half_max) = tiled_prefill_mask_bounds(&src);
+    assert!(
+        sentinel.is_finite(),
+        "mask sentinel {sentinel} is not finite"
+    );
+    // The canonical tile emits both query rows' guards; pin both.
+    for r in 0..2 {
+        let guard = format!("let inv{r} = select(1.0 / gl{r}, 0.0, gl{r} == 0.0);");
+        assert!(
+            src.contains(&guard),
+            "the emitted shader has no non-split zero-sum guard for row {r}"
+        );
+    }
+
+    let scores = [sentinel; 8];
+    let m = scores.iter().copied().fold(neg_half_max, f32::max);
+    assert_eq!(m, neg_half_max, "a fully masked row raised the running max");
+
+    let (mut l, mut o) = (0.0f32, 0.0f32);
+    for &s in &scores {
+        let pw = (s - m).exp();
+        assert_eq!(pw, 0.0, "a masked score kept a non-zero softmax weight");
+        assert!(pw.is_finite(), "a masked score produced {pw}");
+        l += pw;
+        o += pw * 123.0;
+    }
+    assert_eq!(l, 0.0, "a fully masked row accumulated weight");
+    assert!(o.is_finite(), "a fully masked row accumulated {o}");
+
+    let inv = if l == 0.0 { 0.0 } else { 1.0 / l };
+    let out = o * inv;
+    assert_eq!(out, 0.0, "a fully masked row wrote {out}");
+}
+
 /// A narrow pass deep in its window splits the window over positions
 /// (`VulkanBackend::attn_prefill_split_form`): a few queries are a few
 /// tiles, and the runs' partials meet in the decode step's reduce. Both
