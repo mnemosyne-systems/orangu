@@ -1473,6 +1473,7 @@ fn shared_name_len(stems: &[String]) -> Option<usize> {
             .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
             .count()
     });
+    let common = first.floor_char_boundary(common);
     first[..common].rfind(['-', '.']).map(|index| index + 1)
 }
 
@@ -4229,6 +4230,24 @@ mod tests {
         let single = [file("model-Q4_K_M.gguf", "a", 1)];
         let single: Vec<&RepoFile> = single.iter().collect();
         assert_eq!(available_tags(&single), "\n  Q4_K_M");
+    }
+
+    #[test]
+    fn available_tags_clamps_shared_prefix_to_char_boundary() {
+        let leading = vec![file("α-Q4_K_M.gguf", "a", 1), file("β-Q8_0.gguf", "b", 2)];
+        let leading_refs: Vec<&RepoFile> = leading.iter().collect();
+        assert_eq!(available_tags(&leading_refs), "\n  Q4_K_M\n  Q8_0");
+        assert!(select_files_to_download(&leading, Some("missing")).is_err());
+
+        let after_sep = [
+            file("model-é-Q4_K_M.gguf", "a", 1),
+            file("model-ê-Q8_0.gguf", "b", 2),
+        ];
+        let after_sep_refs: Vec<&RepoFile> = after_sep.iter().collect();
+        assert_eq!(
+            available_tags(&after_sep_refs),
+            "\n  \u{00c9}-Q4_K_M\n  \u{00ca}-Q8_0"
+        );
     }
 
     #[test]
