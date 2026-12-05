@@ -929,6 +929,7 @@ mod tests {
             code_max_tokens: 0,
             system_prompt: "".to_string(),
             model_verbosity: None,
+            speech: None,
         };
         let slots = orangu::llm::SlotRegistry::default();
         let client = reqwest::Client::new();

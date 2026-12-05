@@ -2833,6 +2833,15 @@ against `Pipeline::defaults()`; `http::audio::props_json` is the `audio`
 object of `/props` and `/api/props`, and `apply_settings` its `POST`.
 `http::audio::log_speech` writes the `[audio] … of speech` line.
 
+`http::transcriptions` is `/v1/audio/transcriptions`: the multipart form
+read into a `Form`, checked into a request (`check`), transcribed by
+`engine::speech::Served` on a blocking thread, one at a time, and
+answered as `json`, `text` or `verbose_json` (`render`). The speech
+model is `Engine::speech`, the served model when it hears or
+`[orangu-server].speech` beside it, as `Engine::audio` is the served
+`qwen3tts` model or `[orangu-server].tts`. Text endpoints are refused
+by the `audio` role, not by either being loaded.
+
 **What is verified, and what is not.** The unit tests pin the pieces: the
 rotary embedding, the codec transformer's sliding window and causal
 attention, the causal, dilated and transposed convolutions, greedy and

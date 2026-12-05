@@ -42,21 +42,26 @@ pub fn pipeline_or_reject(
         Some(pipeline) => Ok(pipeline.clone()),
         None => Err(Box::new(error(
             StatusCode::NOT_IMPLEMENTED,
-            "this server is not serving a speech model (a qwen3tts GGUF); /v1/audio/speech \
-             needs one",
+            "this server has no text-to-speech model (a qwen3tts GGUF, or [orangu-server].tts); \
+             /v1/audio/speech needs one",
         ))),
     }
+}
+
+/// Whether the served model is a speech model, with no language model.
+pub fn speech_only(state: &AppState) -> bool {
+    state.engine.role == crate::config::Role::Audio
 }
 
 /// The answer a text endpoint gives on a speech model, which has no text
 /// to generate or embed: `None` on any other model.
 pub fn reject_text_endpoint(state: &AppState, endpoint: &str) -> Option<axum::response::Response> {
-    state.engine.audio.is_some().then(|| {
+    speech_only(state).then(|| {
         error(
             StatusCode::NOT_IMPLEMENTED,
             &format!(
-                "this server is serving a speech model (qwen3tts); {endpoint} needs a language \
-                 model — use /v1/audio/speech, or /v1/chat/completions for a spoken reply"
+                "this server is serving a speech model; {endpoint} needs a language model — use \
+                 /v1/audio/speech or /v1/audio/transcriptions"
             ),
         )
     })

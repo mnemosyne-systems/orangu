@@ -2071,6 +2071,8 @@ shown.
 | `fetch_private`         | `no`                                       | let the URLs a request makes the server fetch (pictures, documents, `web_fetch`) reach private and local addresses |
 | `draft_model`           | —                                          | a second, smaller model whose guesses the served model verifies                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `draft_tokens`          | `4`                                        | tokens the draft proposes per verification                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `speech`                | —                                          | a speech-to-text model loaded beside the served one, for `/v1/audio/transcriptions` (see _Speech recognition_)                                                                                                                                                                                                                                                                                                                                                                                       |
+| `tts`                   | —                                          | a `qwen3tts` model loaded beside the served one, for `/v1/audio/speech`; `codec` and `voices` apply to it                                                                                                                                                                                                                                                                                                                                                                                            |
 | `backend`               | `auto`                                     | `auto`, `cpu`, `vulkan`, `metal`, `dx12`, `cuda`, `opencl`, `rocm`, `npu`                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `device`                | `auto`                                     | which card: an index, part of a name, or `auto`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `device_split`          | `off`                                      | spread one model across several devices: `off`, `auto`, `all`, or a ratio list such as `3,1`                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -3319,7 +3321,9 @@ suppress. The header cannot move a request off it or onto it either.
 `audio` is what a `qwen3tts` model is served as: every chat turn and
 `/v1/audio/speech` speak their text, one clip at a time (a single slot),
 with the speech model's own sampling and no reasoning to suppress. The
-header cannot move a request off it or onto it either.
+header cannot move a request off it or onto it either. A speech-to-text
+model (`whisper`) served alone is `audio` too, answering
+`/v1/audio/transcriptions` only.
 
 The role in effect is, in order: the model's own, when it has one (a
 `qwen_image` file is always `image`, an `ltxv` file always `video`, a
@@ -5098,6 +5102,14 @@ the frame count, the sample rate and whether the model ended the clip.
 message and answers in OpenAI's audio-output shape: the message's
 `audio` holds the clip as base64 with its transcript. Both are
 documented field by field in the _HTTP endpoints_ chapter.
+
+### Beside a language model
+
+`tts = cstr/qwen3-tts-1.7b-base-GGUF:Q8_0` loads the speech model next
+to a chat model, and `speech` a speech-to-text model (see _Speech
+recognition_). `/v1/audio/speech`, `/v1/audio/voices` and
+`/v1/audio/transcriptions` then work on the chat server; chat turns stay
+text.
 
 ### What it does not do
 

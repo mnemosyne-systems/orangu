@@ -199,8 +199,9 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 | `POST /v1/videos`, `GET /v1/videos` | OpenAI's Videos API, on an `ltxv` model: start a clip as a job, or list the jobs; `501` on any other model |
 | `GET /v1/videos/{id}`, `DELETE /v1/videos/{id}` | one job's status and progress; cancel or drop it |
 | `GET /v1/videos/{id}/content` | the finished clip as `video/mp4`, with `Range` |
-| `POST /v1/audio/speech` | OpenAI's speech API, on a `qwen3tts` model: the text spoken, as WAV, FLAC or PCM; `501` on any other model |
+| `POST /v1/audio/speech` | OpenAI's speech API, on a `qwen3tts` model or with `tts` set: the text spoken, as WAV, FLAC or PCM; `501` otherwise |
 | `GET /v1/audio/voices` | the voices, languages and formats a `qwen3tts` model offers |
+| `POST /v1/audio/transcriptions` | OpenAI's transcription API, on a speech-to-text model or with `speech` set: a WAV's text and language; `501` otherwise |
 | `GET /health` | liveness: is this process up. Stays `200` while the server is merely busy |
 | `GET /ready` | readiness: would a request sent now be served |
 | `GET /v1/workers` | this node's place in its `[workers]` tree: role, layers, plan, workers, the channel's unserved `demand` |
@@ -249,8 +250,9 @@ Each entry also carries Anthropic's `max_input_tokens` and `max_tokens` — the
 model's context, or the device's room when that is smaller — and
 `capabilities`: `batch`, `citations`, `pdf_input` and `structured_outputs`
 as supported, `thinking` as this model has it (whether the vocabulary marks
-reasoning off from the answer), and `image_input` as supported when the
-model has a vision tower (see **Pictures**).
+reasoning off from the answer), `image_input` as supported when the
+model has a vision tower (see **Pictures**), and `speech` and `tts` as
+supported when the server has a speech-to-text or a text-to-speech model.
 
 `GET /v1/models/{id}` returns the same entry when `id` is the served model's
 id, and `404` otherwise.
@@ -1025,8 +1027,32 @@ honoured; every other knob is the server's `audio_*` default. With
 
 `/v1/completions`, `/completion` and `/v1/embeddings` answer `501` on a
 speech model: there is no text to generate or embed, and the message says
-to use `/v1/audio/speech`, or `/v1/chat/completions` for a spoken reply.
+to use `/v1/audio/speech` or `/v1/audio/transcriptions`.
 `/v1/messages` answers `501` too, naming the `--audio` mode.
+
+#### `POST /v1/audio/transcriptions`
+
+OpenAI's transcription API, a `multipart/form-data` upload of at most
+25 MB:
+
+| Field | |
+|---|---|
+| `file` | the recording, a WAV (any rate, depth and channel count) |
+| `model` | taken whatever it says: a server has one speech model |
+| `language` | the spoken language's code (`en`, `ar`, ...); detected when absent, `400` when the model does not know it |
+| `response_format` | `json` (default), `text` or `verbose_json`; `srt` and `vtt` are `400` |
+
+Other fields (`prompt`, `temperature`, ...) change nothing.
+
+```json
+{"text":"Write a hello world example in Python","language":"en"}
+```
+
+`text` is the text alone, as `text/plain`. `verbose_json` adds `task`,
+`duration` and `segments`, one per thirty-second window, each with
+`start`, `end`, `text` and `no_speech_prob`; a window above 0.6 is
+silent and has no text. `501` when the server has no speech-to-text
+model.
 
 #### Citations
 
