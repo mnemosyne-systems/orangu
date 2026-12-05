@@ -328,7 +328,7 @@ pub fn server_usage_message() -> &'static str {
 }
 
 pub fn mcp_usage_message() -> &'static str {
-    "Usage: /mcp [refresh|add <name> <endpoint>|modify <name> <endpoint>]"
+    "Usage: /mcp [refresh|add <name> <endpoint|command [args…]>|modify <name> <endpoint|command [args…]>]"
 }
 
 pub fn pull_usage_message() -> &'static str {

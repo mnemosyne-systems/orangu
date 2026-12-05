@@ -304,6 +304,7 @@ impl ServerTools {
                 .and_then(Value::as_str)
                 .ok_or("an mcp_servers entry needs a `name`")?
                 .to_string();
+            super::agents::stdio_refused(&name, server)?;
             let url = server
                 .get("url")
                 .and_then(Value::as_str)

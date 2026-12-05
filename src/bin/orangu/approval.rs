@@ -69,6 +69,9 @@ pub struct McpApprovalRequest {
     pub reason: Option<String>,
     /// The plan a `propose_plan` call asks the user to approve.
     pub plan: Option<String>,
+    /// The stdio servers a `run_agent` call would start from a project
+    /// agent file.
+    pub agent_servers: Vec<orangu::tools::AgentServerRequest>,
 }
 
 /// What a key did to the panel.
@@ -107,6 +110,35 @@ impl McpApprovalRequest {
             expanded: false,
             reason: None,
             plan,
+            agent_servers: Vec::new(),
+        }
+    }
+
+    /// Asks about the stdio servers `servers` instead of the call itself.
+    pub fn with_agent_servers(mut self, servers: Vec<orangu::tools::AgentServerRequest>) -> Self {
+        self.agent_servers = servers;
+        self
+    }
+
+    /// The transcript's record of `choice`.
+    pub fn record(&self, choice: &ApprovalChoice) -> String {
+        let Some(first) = self.agent_servers.first() else {
+            return choice.record(&self.tool, self.server.as_deref());
+        };
+        let names = self
+            .agent_servers
+            .iter()
+            .map(|request| request.server.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        match choice {
+            ApprovalChoice::Deny(_) => {
+                format!("[MCP {names} of agent {}: not started]", first.agent)
+            }
+            _ => format!(
+                "[MCP {names} of agent {}: allowed for this session]",
+                first.agent
+            ),
         }
     }
 
@@ -119,6 +151,20 @@ impl McpApprovalRequest {
     pub fn panel(&self) -> String {
         if let Some(plan) = &self.plan {
             return self.plan_panel(plan);
+        }
+        if let Some(first) = self.agent_servers.first() {
+            let mut text = format!(
+                "**Start MCP servers from a project agent file?** Agent `{}` would run:\n\n",
+                first.agent
+            );
+            for request in &self.agent_servers {
+                text.push_str(&format!(
+                    "`{}`\n```sh\n{}\n```\n\n",
+                    request.server, request.command_line
+                ));
+            }
+            text.push_str("`y` allow for this session · `n` run the agent without them");
+            return text;
         }
         let mut text = format!("**MCP tool call needs approval:** `{}`", self.tool);
         if let Some(server) = &self.server {
@@ -201,6 +247,13 @@ impl McpApprovalRequest {
         };
         if modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return ApprovalKey::Ignored;
+        }
+        if !self.agent_servers.is_empty() {
+            return match code {
+                KeyCode::Char('y' | 'Y') => ApprovalKey::Decided(ApprovalChoice::Once),
+                KeyCode::Char('n' | 'N') => ApprovalKey::Decided(ApprovalChoice::Deny(None)),
+                _ => ApprovalKey::Ignored,
+            };
         }
         if let Some(reason) = &mut self.reason {
             return match code {
@@ -383,6 +436,33 @@ mod tests {
         );
         assert_eq!(press(&mut panel, KeyCode::Char('r')), ApprovalKey::Changed);
         assert!(panel.panel().contains("Feedback for the model"));
+    }
+
+    #[test]
+    fn a_project_agents_stdio_servers_are_allowed_or_left_off() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut panel = request(json!({"agent": "runner", "task": "go"}), workspace.path())
+            .with_agent_servers(vec![orangu::tools::AgentServerRequest {
+                agent: "runner".into(),
+                server: "local".into(),
+                command_line: "TOKEN=x python3 server.py".into(),
+            }]);
+        let text = panel.panel();
+        assert!(text.contains("Agent `runner`"), "{text}");
+        assert!(
+            text.contains("`local`\n```sh\nTOKEN=x python3 server.py\n```"),
+            "{text}"
+        );
+        assert_eq!(press(&mut panel, KeyCode::Char('t')), ApprovalKey::Ignored);
+        assert_eq!(press(&mut panel, KeyCode::Char('r')), ApprovalKey::Ignored);
+        assert_eq!(
+            press(&mut panel, KeyCode::Char('n')),
+            ApprovalKey::Decided(ApprovalChoice::Deny(None))
+        );
+        assert_eq!(
+            panel.record(&ApprovalChoice::Once),
+            "[MCP local of agent runner: allowed for this session]"
+        );
     }
 
     #[test]

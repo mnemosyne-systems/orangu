@@ -184,7 +184,7 @@ pub fn help_text() -> &'static str {
 /reload                                         Restore the configured model and server
 /restart                                        Restart orangu, resuming the same workspace and session
 /tools                                          List tools
-/mcp [refresh|add <name> <command>…|remove <name>] Show MCP server status and discovered tools, or reconnect/add/remove a server
+/mcp [refresh|add|modify <name> <url|cmd…>]     Show MCP server status and discovered tools, or reconnect/add/change a server
 /model [name]                                   List the server's models (active green), or switch to a specific one
 /information                                    Report which OpenAI/orangu-server capabilities are available and enabled
 /prune [<uuid>|-w <path>|-o <days>|all]         Remove sessions

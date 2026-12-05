@@ -14,13 +14,13 @@ uses it by itself — `orangu -i` reports each as `No`, `Yes (Used)` or
 
 ## MCP servers
 
-Tools from an already-running Streamable HTTP MCP service, offered to the model
-beside the built-in ones. orangu connects; it does not launch them.
+Tools from an MCP server, offered to the model beside the built-in ones:
+a running Streamable HTTP service, or a stdio server orangu starts.
 
 | Command | What it does |
 | --- | --- |
-| `[mcp.<name>]` | A configured Streamable HTTP service; URL, filters and approval are in `orangu.conf`. |
-| `/mcp` `/mcp refresh` | Show and reconnect; `/mcp add` / `remove` manage one. `/tools` lists `mcp__<server>__<tool>`. |
+| `[mcp.<name>]` | A configured server: `endpoint` (HTTP) or `command`/`args` (stdio), filters and approval in `orangu.conf`. |
+| `/mcp` `/mcp refresh` | Show and reconnect; `/mcp add` / `modify` manage one. `/tools` lists `mcp__<server>__<tool>`. |
 
 ## Workflow files
 

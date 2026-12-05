@@ -4566,6 +4566,7 @@ dependencies = [
  "petgraph",
  "pollster",
  "printpdf",
+ "process-wrap",
  "quick-xml",
  "rand 0.10.4",
  "ratatui",
@@ -5441,6 +5442,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-wrap"
+version = "10.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89291549ac1d51b93677833a3de18d4ad0bc97b25cbea8a7b3dc5377c3990dab"
+dependencies = [
+ "futures",
+ "indexmap",
+ "nix 0.31.3",
+ "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6065,6 +6080,7 @@ dependencies = [
  "indexmap",
  "libc",
  "pin-project-lite",
+ "process-wrap",
  "reqwest",
  "serde",
  "serde_json",
@@ -6075,6 +6091,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
+ "which",
 ]
 
 [[package]]
@@ -7610,6 +7627,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]
@@ -8596,6 +8614,15 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "which"
+version = "8.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

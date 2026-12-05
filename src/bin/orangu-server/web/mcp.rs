@@ -40,6 +40,11 @@ struct McpView {
     enabled: bool,
     #[serde(default = "approval_default")]
     approval_mode: String,
+    // Only so a stdio entry is refused rather than silently dropped.
+    #[serde(default, skip_serializing)]
+    command: Option<serde_json::Value>,
+    #[serde(default, skip_serializing)]
+    args: Option<serde_json::Value>,
 }
 
 fn enabled_default() -> bool {
@@ -56,6 +61,8 @@ fn view(mcp: &McpConfiguration) -> McpView {
         endpoint: mcp.endpoint.clone(),
         enabled: mcp.enabled,
         approval_mode: mcp.approval_mode.clone(),
+        command: None,
+        args: None,
     }
 }
 
@@ -114,6 +121,20 @@ async fn replace(
         )
             .into_response();
     };
+    if let Some(stdio) = wanted
+        .iter()
+        .find(|v| v.command.is_some() || v.args.is_some())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "[{}]: {}",
+                stdio.name.trim(),
+                crate::config::STDIO_MCP_UNSUPPORTED
+            ),
+        )
+            .into_response();
+    }
     let wanted: Vec<McpConfiguration> = wanted
         .into_iter()
         .map(|v| McpConfiguration {

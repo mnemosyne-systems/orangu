@@ -391,7 +391,11 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
-    let result = runtime.block_on(run());
+    let result = runtime.block_on(async {
+        let result = run().await;
+        orangu::mcp::shutdown_all().await;
+        result
+    });
 
     // Background `spawn_blocking` work — the startup knowledge-graph scan,
     // git sync/PR/issue-metadata fetches — may still be running when `run()`
@@ -3020,6 +3024,8 @@ async fn run() -> Result<()> {
     drop(_terminal_ui_guard);
 
     if restart_requested {
+        // The restarted process would otherwise leave the old MCP servers running.
+        orangu::mcp::shutdown_all().await;
         let exe = restart_executable_path()?;
         let mut command = std::process::Command::new(&exe);
         command.arg("--config").arg(&config_path);

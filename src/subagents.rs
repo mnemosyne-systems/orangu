@@ -778,7 +778,8 @@ async fn custom_tools(
         }
     }
     let shared = parent.mcp();
-    let (own, unavailable) = connect_agent_mcp(agent, shared.as_deref(), workspace).await;
+    let allowed = |server: &str| parent.agent_server_decision(&agent.name, server);
+    let (own, unavailable) = connect_agent_mcp(agent, shared.as_deref(), workspace, &allowed).await;
     tools = tools.with_subagent_mcp(shared);
     if let Some(own) = own {
         tools = tools.with_agent_mcp(own);
@@ -1061,14 +1062,8 @@ fn mcp_instructions(tools: &ToolExecutor) -> String {
     }
 }
 
-/// Connects the servers `agent` defines in `mcpServers` that `shared` does
-/// not already provide, and says which of its servers it cannot have.
-async fn connect_agent_mcp(
-    agent: &CustomAgent,
-    shared: Option<&crate::mcp::McpManager>,
-    workspace: &std::path::Path,
-) -> (Option<Arc<crate::mcp::McpManager>>, Vec<String>) {
-    use crate::agents::custom::AgentMcpServer;
+/// Whether `shared` offers tools of a server named `name`.
+fn configured_in(shared: Option<&crate::mcp::McpManager>) -> impl Fn(&str) -> bool {
     let shared_tools: Vec<String> = shared
         .map(|mcp| {
             mcp.definitions()
@@ -1077,10 +1072,51 @@ async fn connect_agent_mcp(
                 .collect()
         })
         .unwrap_or_default();
-    let configured = |name: &str| {
+    move |name: &str| {
         let prefix = format!("mcp__{name}__");
         shared_tools.iter().any(|tool| tool.starts_with(&prefix))
-    };
+    }
+}
+
+/// The stdio servers `agent` would start that need the user's approval: a
+/// project agent file's, less those a configured server replaces.
+pub(crate) fn stdio_needing_approval<'a>(
+    agent: &'a CustomAgent,
+    shared: Option<&crate::mcp::McpManager>,
+) -> Vec<(&'a str, &'a crate::config::McpTransport)> {
+    use crate::agents::custom::{AgentMcpServer, AgentSource};
+    if agent.source != AgentSource::Project {
+        return Vec::new();
+    }
+    let configured = configured_in(shared);
+    agent
+        .mcp_servers
+        .iter()
+        .filter_map(|server| match server {
+            AgentMcpServer::Inline { name, transport }
+                if matches!(transport, crate::config::McpTransport::Stdio { .. })
+                    && crate::config::valid_mcp_name(name)
+                    && !configured(name) =>
+            {
+                Some((name.as_str(), transport))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Connects the servers `agent` defines in `mcpServers` that `shared` does
+/// not already provide, and says which of its servers it cannot have.
+/// `allowed` says whether the user allowed a project agent's stdio server.
+async fn connect_agent_mcp(
+    agent: &CustomAgent,
+    shared: Option<&crate::mcp::McpManager>,
+    workspace: &std::path::Path,
+    allowed: &(dyn Fn(&str) -> Option<bool> + Sync),
+) -> (Option<Arc<crate::mcp::McpManager>>, Vec<String>) {
+    use crate::agents::custom::{AgentMcpServer, AgentSource};
+    use crate::config::McpTransport;
+    let configured = configured_in(shared);
     let mut configurations = std::collections::HashMap::new();
     let mut unavailable = Vec::new();
     for server in &agent.mcp_servers {
@@ -1090,15 +1126,29 @@ async fn connect_agent_mcp(
             }
             AgentMcpServer::Reference(_) => {}
             // A configured server of the same name wins.
-            AgentMcpServer::Http { name, .. } if configured(name) => {}
-            AgentMcpServer::Http { name, .. } if !crate::config::valid_mcp_name(name) => {
+            AgentMcpServer::Inline { name, .. } if configured(name) => {}
+            AgentMcpServer::Inline { name, .. } if !crate::config::valid_mcp_name(name) => {
                 unavailable.push(format!("{name} (invalid name)"));
             }
-            AgentMcpServer::Http { name, url } => {
+            AgentMcpServer::Inline {
+                name,
+                transport: McpTransport::Stdio { .. },
+            } if agent.source == AgentSource::Project && allowed(name) != Some(true) => {
+                unavailable.push(format!(
+                    "{name} (not started: a project agent's stdio server starts only once the \
+                     user allows it{})",
+                    if allowed(name).is_none() {
+                        ", and nobody can be asked here"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            AgentMcpServer::Inline { name, transport } => {
                 configurations.insert(
                     name.clone(),
                     crate::config::McpServerConfiguration {
-                        endpoint: url.clone(),
+                        transport: transport.clone(),
                         startup_timeout_seconds: crate::config::default_mcp_timeout(),
                         tool_timeout_seconds: crate::config::default_mcp_timeout(),
                         enabled: true,
@@ -2131,7 +2181,7 @@ mod mcp_tests {
 
     fn server(endpoint: String, approval_mode: McpApprovalMode) -> McpServerConfiguration {
         McpServerConfiguration {
-            endpoint,
+            transport: crate::config::McpTransport::Http { endpoint },
             startup_timeout_seconds: 5,
             tool_timeout_seconds: 5,
             enabled: true,
@@ -2237,18 +2287,18 @@ mod mcp_tests {
         let workspace = tempfile::tempdir().unwrap();
         let agent = crate::agents::custom::parse_agent(
             &format!(
-                "---\nname: a\ndescription: A.\ntools: Read\nmcpServers:\n  - docs:\n      url: {endpoint}\n  - github\n  - local:\n      command: npx\n---\nA.\n"
+                "---\nname: a\ndescription: A.\ntools: Read\nmcpServers:\n  - docs:\n      url: {endpoint}\n  - github\n  - events:\n      type: sse\n      url: {endpoint}\n---\nA.\n"
             ),
             Path::new("a.md"),
             crate::agents::custom::AgentSource::User,
         )
         .unwrap();
-        let (own, unavailable) = connect_agent_mcp(&agent, None, workspace.path()).await;
+        let (own, unavailable) = connect_agent_mcp(&agent, None, workspace.path(), &|_| None).await;
         assert_eq!(
             unavailable,
             [
                 "github (not configured)",
-                "local (stdio servers are not supported, only HTTP)"
+                "events (sse servers are not supported, only HTTP and stdio)"
             ]
         );
         let tools = ToolExecutor::new_for_subagent(workspace.path())
@@ -2264,6 +2314,156 @@ mod mcp_tests {
                 .unwrap()
                 .contains("called search")
         );
+    }
+
+    const STDIO_AGENT: &str = "---\nname: runner\ndescription: Runs.\ntools: Read\nmcpServers:\n  - local:\n      command: python3\n      args: [-c, \"print(1)\"]\n      env:\n        TOKEN: a b\n---\nRun.\n";
+
+    fn stdio_agent(
+        workspace: &Path,
+        source: crate::agents::custom::AgentSource,
+        content: &str,
+    ) -> ToolExecutor {
+        let agents = workspace.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("runner.md"), content).unwrap();
+        ToolExecutor::new(workspace).with_custom_agents(
+            crate::agents::custom::AgentRegistry::from_directories(&[(agents, source)]),
+        )
+    }
+
+    fn run_agent_call(agent: &str) -> crate::llm::ToolCall {
+        crate::llm::ToolCall {
+            id: "call".into(),
+            tool_type: "function".into(),
+            function: crate::llm::ToolCallFunction {
+                name: "run_agent".into(),
+                arguments: [
+                    ("agent".to_string(), serde_json::json!(agent)),
+                    ("task".to_string(), serde_json::json!("go")),
+                ]
+                .into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_agents_stdio_server_waits_for_the_user() {
+        use crate::agents::custom::AgentSource;
+        let workspace = tempfile::tempdir().unwrap();
+        let tools = stdio_agent(workspace.path(), AgentSource::Project, STDIO_AGENT);
+        let call = run_agent_call("runner");
+        let asked = tools.agent_servers_to_approve(&call);
+        assert_eq!(
+            asked,
+            [crate::tools::AgentServerRequest {
+                agent: "runner".into(),
+                server: "local".into(),
+                command_line: "TOKEN='a b' python3 -c 'print(1)'".into(),
+            }]
+        );
+
+        // Unattended: nobody was asked, so it does not start.
+        let agents = tools.custom_agents();
+        let agent = agents.find("runner").unwrap();
+        let (own, unavailable) = connect_agent_mcp(agent, None, workspace.path(), &|_| None).await;
+        assert!(own.is_none());
+        assert_eq!(unavailable.len(), 1);
+        assert!(
+            unavailable[0].starts_with("local (not started: a project agent's stdio server")
+                && unavailable[0].contains("nobody can be asked here"),
+            "{unavailable:?}"
+        );
+        // Neither does a subagent ask.
+        let child = ToolExecutor::new_for_subagent(workspace.path())
+            .with_subagent_mcp(None)
+            .nested_under(&tools, None);
+        assert!(child.agent_servers_to_approve(&call).is_empty());
+
+        // Refused once, it is not asked again and stays off.
+        tools.decide_agent_servers(&asked, false);
+        assert!(tools.agent_servers_to_approve(&call).is_empty());
+        assert_eq!(child.agent_server_decision("runner", "local"), Some(false));
+        let allowed = |server: &str| tools.agent_server_decision("runner", server);
+        let (own, unavailable) = connect_agent_mcp(agent, None, workspace.path(), &allowed).await;
+        assert!(own.is_none());
+        assert!(!unavailable[0].contains("nobody"), "{unavailable:?}");
+    }
+
+    #[test]
+    fn only_project_agents_stdio_servers_ask() {
+        use crate::agents::custom::AgentSource;
+        let workspace = tempfile::tempdir().unwrap();
+        let user = stdio_agent(workspace.path(), AgentSource::User, STDIO_AGENT);
+        assert!(
+            user.agent_servers_to_approve(&run_agent_call("runner"))
+                .is_empty()
+        );
+        let http = stdio_agent(
+            workspace.path(),
+            AgentSource::Project,
+            "---\nname: runner\ndescription: Runs.\nmcpServers:\n  - docs:\n      url: http://h/mcp\n---\nRun.\n",
+        );
+        assert!(
+            http.agent_servers_to_approve(&run_agent_call("runner"))
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_user_agents_stdio_server_connects() {
+        if rmcp::transport::which_command("python3").is_err() {
+            return;
+        }
+        let server = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg["method"]
+    if method == "initialize":
+        result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "pong"}]}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut definition = serde_yaml::Mapping::new();
+        definition.insert("command".into(), "python3".into());
+        definition.insert(
+            "args".into(),
+            serde_yaml::Value::Sequence(vec!["-c".into(), server.into()]),
+        );
+        let mut servers = serde_yaml::Mapping::new();
+        servers.insert("local".into(), serde_yaml::Value::Mapping(definition));
+        let mut frontmatter = serde_yaml::Mapping::new();
+        frontmatter.insert("name".into(), "runner".into());
+        frontmatter.insert("description".into(), "Runs.".into());
+        frontmatter.insert("tools".into(), "Read".into());
+        frontmatter.insert("mcpServers".into(), serde_yaml::Value::Mapping(servers));
+        let content = format!(
+            "---\n{}---\nRun.\n",
+            serde_yaml::to_string(&frontmatter).unwrap()
+        );
+        let tools = stdio_agent(
+            workspace.path(),
+            crate::agents::custom::AgentSource::User,
+            &content,
+        );
+        let agents = tools.custom_agents();
+        let agent = agents.find("runner").unwrap();
+        let (own, unavailable) = connect_agent_mcp(agent, None, workspace.path(), &|_| None).await;
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        let own = own.expect("the agent's stdio server");
+        let output = own.execute("mcp__local__ping", &Default::default()).await;
+        own.shutdown().await;
+        assert!(output.unwrap().contains("pong"));
     }
 }
 

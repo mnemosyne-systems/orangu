@@ -36,6 +36,15 @@ struct McpGrants {
     servers: std::collections::BTreeSet<String>,
 }
 
+/// A stdio server a project agent file defines, which starts only once the
+/// user allows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentServerRequest {
+    pub agent: String,
+    pub server: String,
+    pub command_line: String,
+}
+
 /// The tool that ends plan mode once the user approves its plan.
 pub const PROPOSE_PLAN: &str = "propose_plan";
 
@@ -149,6 +158,9 @@ pub struct ToolExecutor {
     /// MCP tools and servers the user allowed for the rest of the session
     /// at an approval prompt: their calls no longer ask.
     mcp_grants: Arc<Mutex<McpGrants>>,
+    /// Whether the user allowed a project agent's stdio server, by agent and
+    /// server: asked once a session.
+    agent_servers: Arc<Mutex<std::collections::HashMap<(String, String), bool>>>,
     /// The files the agent's turns changed, for `/undo` and `/rewind`.
     checkpoints: crate::checkpoints::Checkpoints,
     /// How many subagents deep this executor runs: 0 for the main
@@ -314,6 +326,7 @@ impl ToolExecutor {
             agent_mcp: None,
             mcp_unattended: false,
             mcp_grants: Arc::default(),
+            agent_servers: Arc::default(),
             checkpoints,
             agent_hooks: None,
             skills: None,
@@ -386,6 +399,7 @@ impl ToolExecutor {
         self.llms = parent.llms.clone();
         self.web_engines = parent.web_engines.clone();
         self.tasks = parent.tasks.clone();
+        self.agent_servers = parent.agent_servers.clone();
         self.startable_agents = startable.map(Arc::new);
         self
     }
@@ -1307,6 +1321,57 @@ impl ToolExecutor {
                 count
             })
             .unwrap_or_default()
+    }
+
+    /// The stdio servers the `run_agent` call `call` would start that the
+    /// user has yet to allow or refuse: those a project agent file defines.
+    /// None where nobody can be asked (a subagent).
+    pub fn agent_servers_to_approve(&self, call: &crate::llm::ToolCall) -> Vec<AgentServerRequest> {
+        if call.function.name != "run_agent"
+            || self.read_only
+            || !self.subagents
+            || self.mcp_unattended
+        {
+            return Vec::new();
+        }
+        let Some(name) = call.function.arguments.get("agent").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let agents = self.custom_agents();
+        let Some(agent) = agents
+            .find(name.trim())
+            .filter(|agent| self.may_start(&agent.name))
+        else {
+            return Vec::new();
+        };
+        crate::subagents::stdio_needing_approval(agent, self.mcp.as_deref())
+            .into_iter()
+            .filter(|(server, _)| self.agent_server_decision(&agent.name, server).is_none())
+            .map(|(server, transport)| AgentServerRequest {
+                agent: agent.name.clone(),
+                server: server.to_string(),
+                command_line: transport.command_line().unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Records the user's answer for `requests`, for the rest of the session.
+    pub fn decide_agent_servers(&self, requests: &[AgentServerRequest], allowed: bool) {
+        if let Ok(mut decisions) = self.agent_servers.lock() {
+            for request in requests {
+                decisions.insert((request.agent.clone(), request.server.clone()), allowed);
+            }
+        }
+    }
+
+    /// Whether the user allowed agent `agent`'s stdio server `server`; `None`
+    /// when they were not asked.
+    pub fn agent_server_decision(&self, agent: &str, server: &str) -> Option<bool> {
+        self.agent_servers
+            .lock()
+            .ok()?
+            .get(&(agent.to_string(), server.to_string()))
+            .copied()
     }
 
     /// The checkpoints of the files this session's turns changed.
