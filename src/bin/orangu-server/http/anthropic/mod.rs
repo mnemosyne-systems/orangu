@@ -443,6 +443,66 @@ fn client_tool_schema(kind: &str) -> Option<(&'static str, Value)> {
     None
 }
 
+/// `tool_choice` is one of the four forms Anthropic defines. Checked before
+/// anything is done for the request: a form this server doesn't know, such as
+/// OpenAI's `required` or `function`, would otherwise be read as `auto`.
+fn check_tool_choice_shape(choice: Option<&Value>) -> Result<(), String> {
+    let Some(choice) = choice.filter(|c| !c.is_null()) else {
+        return Ok(());
+    };
+    match choice.get("type").and_then(Value::as_str) {
+        Some("auto" | "any" | "none") => Ok(()),
+        Some("tool") => match choice.get("name") {
+            Some(Value::String(_)) => Ok(()),
+            _ => Err("tool_choice `tool` needs the tool's `name`".into()),
+        },
+        Some(other) => Err(format!(
+            "tool_choice type `{other}` is not one of auto, any, tool or none"
+        )),
+        None => Err(format!(
+            "tool_choice {choice} is not an object with a `type` of auto, any, tool or none"
+        )),
+    }
+}
+
+/// `tool_choice` can be honoured: the tool it names is one the model is shown
+/// (`tool_names`), there is a tool to call at all, and the reply can be made
+/// to begin with a call (`can_force`). Answering as if a requirement had been
+/// met when it could not be would be worse than saying so.
+fn check_tool_choice(
+    choice: Option<&Value>,
+    tool_names: &[String],
+    can_force: bool,
+) -> Result<(), String> {
+    match choice.and_then(|c| c.get("type")).and_then(Value::as_str) {
+        Some("any") if tool_names.is_empty() => {
+            return Err("tool_choice `any` needs at least one tool in `tools`".into());
+        }
+        Some("tool") => {
+            let name = choice
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !tool_names.iter().any(|n| n == name) {
+                return Err(format!(
+                    "tool_choice names `{name}`, which is not in `tools`"
+                ));
+            }
+        }
+        Some("any") => {}
+        _ => return Ok(()),
+    }
+    if can_force {
+        Ok(())
+    } else {
+        Err(
+            "this model's chat template renders no tool call this server can read, so a call \
+             cannot be required of it"
+                .into(),
+        )
+    }
+}
+
 /// Anthropic's tool array in the OpenAI shape the chat template is handed.
 /// Custom tools carry their own schema; Anthropic-defined client tools
 /// (`bash_…`, `text_editor_…`, `memory_…`, `computer_…`) get theirs from
@@ -986,6 +1046,8 @@ async fn prepare(
             ),
         )));
     }
+    check_tool_choice_shape(fields.tool_choice.as_ref())
+        .map_err(|message| Box::new(error_response(StatusCode::BAD_REQUEST, message)))?;
     files::resolve_sources(state, &mut fields.messages).await?;
     files::resolve_document_urls(&mut fields.messages).await?;
     let resumed = resume_code(&mut fields.messages).await?;
@@ -1169,6 +1231,14 @@ async fn prepare(
         },
         _ => None,
     };
+    // A continued reply has already begun, so `any` and `tool` ask nothing of
+    // it that could go unmet.
+    check_tool_choice(
+        choice,
+        &tool_names,
+        prefix.is_some() || continue_from.is_some(),
+    )
+    .map_err(bad_request)?;
     // What holds a call to the tools declared, except beside an output format.
     let calls = tools
         .as_ref()
@@ -2433,6 +2503,81 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(m[1].content.as_array().unwrap().len(), 1);
         assert_eq!(m[1].content[0]["type"], "server_tool_use");
+    }
+
+    #[test]
+    fn tool_choice_reads_every_form_anthropic_defines() {
+        assert_eq!(check_tool_choice_shape(None), Ok(()));
+        assert_eq!(check_tool_choice_shape(Some(&json!(null))), Ok(()));
+        for choice in [
+            json!({"type": "auto"}),
+            json!({"type": "any"}),
+            json!({"type": "none"}),
+            json!({"type": "tool", "name": "get_weather"}),
+            json!({"type": "any", "disable_parallel_tool_use": true}),
+        ] {
+            assert_eq!(check_tool_choice_shape(Some(&choice)), Ok(()), "{choice}");
+        }
+        let weather = ["get_weather".to_string()];
+        let check = |choice: Value| check_tool_choice(Some(&choice), &weather, true);
+        assert_eq!(check(json!({"type": "any"})), Ok(()));
+        assert_eq!(
+            check(json!({"type": "tool", "name": "get_weather"})),
+            Ok(())
+        );
+        // Withholding the tools, or leaving it to the model, needs no tool.
+        assert_eq!(
+            check_tool_choice(Some(&json!({"type": "none"})), &[], false),
+            Ok(())
+        );
+        assert_eq!(
+            check_tool_choice(Some(&json!({"type": "auto"})), &[], false),
+            Ok(())
+        );
+        assert_eq!(check_tool_choice(None, &[], false), Ok(()));
+    }
+
+    /// A requirement that cannot be met is refused, not quietly read as
+    /// `auto` or answered by forcing a call to a tool that isn't there.
+    #[test]
+    fn a_tool_choice_that_cannot_be_met_is_refused() {
+        let shape = |choice: Value| check_tool_choice_shape(Some(&choice)).unwrap_err();
+        // OpenAI's names, from a client used to them.
+        assert!(shape(json!({"type": "required"})).contains("`required`"));
+        assert!(
+            shape(json!({"type": "function", "function": {"name": "x"}})).contains("`function`")
+        );
+        assert!(shape(json!("auto")).contains("not an object"));
+        assert!(shape(json!({"type": "tool"})).contains("`name`"));
+        assert!(shape(json!({"type": "tool", "name": 7})).contains("`name`"));
+
+        let weather = ["get_weather".to_string()];
+        assert!(
+            check_tool_choice(
+                Some(&json!({"type": "tool", "name": "get_time"})),
+                &weather,
+                true
+            )
+            .unwrap_err()
+            .contains("`get_time`, which is not in `tools`")
+        );
+        assert!(
+            check_tool_choice(Some(&json!({"type": "any"})), &[], true)
+                .unwrap_err()
+                .contains("at least one tool")
+        );
+        // A template that renders no call this server can read.
+        for choice in [
+            json!({"type": "any"}),
+            json!({"type": "tool", "name": "get_weather"}),
+        ] {
+            assert!(
+                check_tool_choice(Some(&choice), &weather, false)
+                    .unwrap_err()
+                    .contains("renders no tool call"),
+                "{choice}"
+            );
+        }
     }
 
     #[test]
