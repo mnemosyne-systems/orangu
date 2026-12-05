@@ -23,7 +23,10 @@
 //! one, or to another part of it, costs no request.
 
 use anyhow::{Context, Result, anyhow};
+use html2text::render::{PlainDecorator, TaggedLine, TextDecorator};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// About how much text one part of a page holds.
@@ -83,57 +86,127 @@ fn title_of(html: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
+/// `html2text`'s plain text, with the link targets handed to `targets`
+/// rather than listed after the text as `[n]: target` lines, which a line of
+/// the page's own text can look exactly like.
+#[derive(Clone)]
+struct TargetsAside {
+    plain: PlainDecorator,
+    targets: Rc<RefCell<Vec<String>>>,
+}
+
+impl TextDecorator for TargetsAside {
+    type Annotation = ();
+
+    fn decorate_link_start(&mut self, url: &str) -> (String, ()) {
+        self.plain.decorate_link_start(url)
+    }
+
+    fn decorate_link_end(&mut self) -> String {
+        self.plain.decorate_link_end()
+    }
+
+    fn decorate_em_start(&self) -> (String, ()) {
+        self.plain.decorate_em_start()
+    }
+
+    fn decorate_em_end(&self) -> String {
+        self.plain.decorate_em_end()
+    }
+
+    fn decorate_strong_start(&self) -> (String, ()) {
+        self.plain.decorate_strong_start()
+    }
+
+    fn decorate_strong_end(&self) -> String {
+        self.plain.decorate_strong_end()
+    }
+
+    fn decorate_strikeout_start(&self) -> (String, ()) {
+        self.plain.decorate_strikeout_start()
+    }
+
+    fn decorate_strikeout_end(&self) -> String {
+        self.plain.decorate_strikeout_end()
+    }
+
+    fn decorate_code_start(&self) -> (String, ()) {
+        self.plain.decorate_code_start()
+    }
+
+    fn decorate_code_end(&self) -> String {
+        self.plain.decorate_code_end()
+    }
+
+    fn decorate_preformat_first(&self) {
+        self.plain.decorate_preformat_first()
+    }
+
+    fn decorate_preformat_cont(&self) {
+        self.plain.decorate_preformat_cont()
+    }
+
+    fn decorate_image(&mut self, src: &str, title: &str) -> (String, ()) {
+        self.plain.decorate_image(src, title)
+    }
+
+    fn header_prefix(&self, level: usize) -> String {
+        self.plain.header_prefix(level)
+    }
+
+    fn quote_prefix(&self) -> String {
+        self.plain.quote_prefix()
+    }
+
+    fn unordered_item_prefix(&self) -> String {
+        self.plain.unordered_item_prefix()
+    }
+
+    fn ordered_item_prefix(&self, i: i64) -> String {
+        self.plain.ordered_item_prefix(i)
+    }
+
+    fn make_subblock_decorator(&self) -> Self {
+        self.clone()
+    }
+
+    /// `targets` are in the order the `[text][n]` references number them.
+    fn finalise(&mut self, targets: Vec<String>) -> Vec<TaggedLine<()>> {
+        *self.targets.borrow_mut() = targets;
+        Vec::new()
+    }
+}
+
 /// Renders an HTML page found at `url`: its text with `[text][n]` link
 /// references, and its links, numbered as the references number them and
 /// resolved against `url`.
 pub fn render_html(html: &str, url: &str) -> Result<Page> {
-    let rendered = html2text::from_read(html.as_bytes(), 100)?;
-    let base = reqwest::Url::parse(url).ok();
-
-    // `html2text` lists the links as `[n]: target` lines at the end, from
-    // `[1]: ` on, wrapping a long target onto the following lines.
-    let lines: Vec<&str> = rendered.lines().collect();
-    let footnote = |line: &str| -> Option<(usize, String)> {
-        let (number, target) = line.strip_prefix('[')?.split_once("]: ")?;
-        Some((number.parse().ok()?, target.trim().to_string()))
+    let targets = Rc::new(RefCell::new(Vec::new()));
+    let decorator = TargetsAside {
+        plain: PlainDecorator::new(),
+        targets: targets.clone(),
     };
-    let body_end = lines
-        .iter()
-        .rposition(|line| line.starts_with("[1]: "))
-        .unwrap_or(lines.len());
-    let mut raw: Vec<(usize, String)> = Vec::new();
-    for line in &lines[body_end..] {
-        match footnote(line) {
-            Some(link) => raw.push(link),
-            None => {
-                if let Some((_, target)) = raw.last_mut() {
-                    target.push_str(line.trim());
-                }
-            }
-        }
-    }
-    let links: Vec<(usize, String)> = raw
+    // The settings of `html2text::from_read`, which number the references.
+    let text = html2text::config::with_decorator(decorator)
+        .do_decorate()
+        .link_footnotes(true)
+        .string_from_read(html.as_bytes(), 100)?;
+    let base = reqwest::Url::parse(url).ok();
+    let links = targets
+        .take()
         .into_iter()
-        .map(|(number, target)| {
-            let absolute = base
-                .as_ref()
+        .map(|target| {
+            base.as_ref()
                 .and_then(|base| base.join(&target).ok())
                 .map(|url| url.to_string())
-                .unwrap_or(target);
-            (number, absolute)
+                .unwrap_or(target)
         })
         .collect();
-    let mut numbered = vec![String::new(); links.iter().map(|(n, _)| *n).max().unwrap_or(0)];
-    for (number, target) in links {
-        if number > 0 {
-            numbered[number - 1] = target;
-        }
-    }
     Ok(Page {
         url: url.to_string(),
         title: title_of(html),
-        parts: split_parts(&lines[..body_end].join("\n"), PART_CHARS),
-        links: numbered,
+        parts: split_parts(&text, PART_CHARS),
+        links,
     })
 }
 
@@ -370,7 +443,7 @@ mod tests {
         );
     }
 
-    /// Long targets wrap in `html2text`'s footnotes; they come back whole.
+    /// Long targets come back whole, and none of them is left in the text.
     #[test]
     fn wrapped_link_targets_are_joined() {
         let long = format!("https://docs.example/{}/page.html#section", "a".repeat(150));
@@ -379,6 +452,32 @@ mod tests {
         let page = render_html(&html, "https://docs.example/").unwrap();
         assert_eq!(page.links, [long.as_str(), "https://docs.example/b"]);
         assert!(!page.parts[0].contains("aaaa"), "{:?}", page.parts);
+    }
+
+    /// A line of the page that reads like `[1]: target` is text, wherever it
+    /// stands and whether or not the page has links.
+    #[test]
+    fn a_line_like_a_link_target_stays_text() {
+        let page =
+            render_html("<p>intro</p><p>[1]: x</p><p>rest</p>", "https://a.example/").unwrap();
+        assert_eq!(page.parts, ["intro\n\n[1]: x\n\nrest\n"]);
+        assert!(page.links.is_empty(), "{:?}", page.links);
+
+        let page = render_html(
+            "<p>intro</p><pre>[1]: x\n[2]: y</pre>",
+            "https://a.example/",
+        )
+        .unwrap();
+        assert_eq!(page.parts, ["intro\n\n[1]: x\n[2]: y\n"]);
+        assert!(page.links.is_empty(), "{:?}", page.links);
+
+        let page = render_html(
+            "<p>[1]: x</p><p>See <a href=\"/b\">B</a>.</p><pre>[1]: y</pre>",
+            "https://a.example/",
+        )
+        .unwrap();
+        assert_eq!(page.parts, ["[1]: x\n\nSee [B][1].\n\n[1]: y\n"]);
+        assert_eq!(page.links, ["https://a.example/b"]);
     }
 
     #[test]
