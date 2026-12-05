@@ -223,3 +223,221 @@ mod tests {
         assert!(super::super::dsa::validate_plans(&plans, 2).is_err());
     }
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::*;
+    use crate::engine::arch::ModelForward;
+    use crate::gguf::GgufValue;
+    use crate::gguf_write::TensorPlan;
+
+    const VOCAB: u64 = 320;
+    const EMBD: u64 = 32;
+    const HEADS: u64 = 4;
+    const HEAD_K: u64 = 16;
+    const HEAD_V: u64 = 8;
+    const ROPE: u64 = 8;
+    const KV_LORA: u64 = 16;
+    const IDX_HEADS: u64 = 2;
+    const IDX_DIM: u64 = 16;
+    const EXPERTS: u64 = 4;
+    const FF: u64 = 24;
+    const FF_EXP: u64 = 16;
+    /// Layers 1 and 5 reuse a selection; layers 3 and 5 read rows layers 2
+    /// and 4 write.
+    const SCORES: [u32; 6] = [1, 0, 1, 1, 1, 0];
+    const KV_SOURCES: [u32; 6] = [0, 1, 2, 2, 4, 4];
+
+    /// Deterministic weights in `[-scale, scale]`, different per tensor.
+    fn weights(name: &str, n: usize, scale: f32) -> Vec<f32> {
+        let mut h: u64 = name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        (0..n)
+            .map(|_| {
+                h ^= h << 13;
+                h ^= h >> 7;
+                h ^= h << 17;
+                ((h >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    /// A six-layer file whose indexer keeps 4 positions, so a prompt of
+    /// more than that attends sparsely.
+    fn synthetic_model() -> DsaModel {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "orangu-mistral-large4-synthetic-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let p = |s: &str| format!("mistral-large4.{s}");
+        let u32s = |v: &[u32]| GgufValue::Array(v.iter().map(|&x| GgufValue::U32(x)).collect());
+        let bytes = crate::engine::tokenizer::byte_to_unicode_table();
+        let tokens: Vec<GgufValue> = (0..VOCAB as usize)
+            .map(|i| {
+                GgufValue::String(match i {
+                    0..256 => bytes[i].to_string(),
+                    _ => format!("<|filler_{i}|>"),
+                })
+            })
+            .collect();
+        let metadata: Vec<(String, GgufValue)> = vec![
+            (
+                "tokenizer.ggml.model".into(),
+                GgufValue::String("gpt2".into()),
+            ),
+            ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
+            ("tokenizer.ggml.merges".into(), GgufValue::Array(vec![])),
+            ("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(256)),
+            (
+                "general.architecture".into(),
+                GgufValue::String("mistral-large4".into()),
+            ),
+            (p("vocab_size"), GgufValue::U32(VOCAB as u32)),
+            (p("block_count"), GgufValue::U32(SCORES.len() as u32)),
+            (p("context_length"), GgufValue::U32(256)),
+            (p("embedding_length"), GgufValue::U32(EMBD as u32)),
+            (p("feed_forward_length"), GgufValue::U32(FF as u32)),
+            (p("attention.head_count"), GgufValue::U32(HEADS as u32)),
+            (p("attention.head_count_kv"), GgufValue::U32(1)),
+            (p("attention.key_length"), GgufValue::U32(HEAD_K as u32)),
+            (p("attention.value_length"), GgufValue::U32(HEAD_V as u32)),
+            (p("attention.kv_lora_rank"), GgufValue::U32(KV_LORA as u32)),
+            (p("attention.key_length_mla"), GgufValue::U32(HEAD_K as u32)),
+            (
+                p("attention.value_length_mla"),
+                GgufValue::U32(HEAD_V as u32),
+            ),
+            (p("rope.dimension_count"), GgufValue::U32(ROPE as u32)),
+            (p("rope.freq_base"), GgufValue::F32(10000.0)),
+            (p("attention.layer_norm_rms_epsilon"), GgufValue::F32(1e-6)),
+            (p("attention.layer_norm_epsilon"), GgufValue::F32(1e-6)),
+            (p("expert_count"), GgufValue::U32(EXPERTS as u32)),
+            (p("expert_used_count"), GgufValue::U32(2)),
+            (p("expert_gating_func"), GgufValue::U32(2)),
+            (
+                p("expert_feed_forward_length"),
+                GgufValue::U32(FF_EXP as u32),
+            ),
+            (p("expert_shared_count"), GgufValue::U32(1)),
+            (p("expert_weights_scale"), GgufValue::F32(2.0)),
+            (p("expert_weights_norm"), GgufValue::Bool(true)),
+            (p("leading_dense_block_count"), GgufValue::U32(1)),
+            (
+                p("attention.indexer.head_count"),
+                GgufValue::U32(IDX_HEADS as u32),
+            ),
+            (
+                p("attention.indexer.key_length"),
+                GgufValue::U32(IDX_DIM as u32),
+            ),
+            (p("attention.indexer.top_k"), GgufValue::U32(4)),
+            (p("attention.indexer.types"), u32s(&SCORES)),
+            (p("attention.kv_source_map"), u32s(&KV_SOURCES)),
+        ];
+
+        let mut plans: Vec<(TensorPlan, f32)> = Vec::new();
+        let mut add = |name: String, dims: &[u64], scale: f32| {
+            plans.push((
+                TensorPlan {
+                    name,
+                    dims: dims.to_vec(),
+                    ggml_type: crate::engine::quant::GGML_TYPE_F32,
+                },
+                scale,
+            ));
+        };
+        // A scale of 0 marks a norm weight, written as ones.
+        add("token_embd.weight".into(), &[EMBD, VOCAB], 1.0);
+        add("output_norm.weight".into(), &[EMBD], 0.0);
+        add("output.weight".into(), &[EMBD, VOCAB], 0.3);
+        add("rope_freqs.weight".into(), &[ROPE / 2], 0.0);
+        for i in 0..SCORES.len() {
+            let mut layer = |s: &str, dims: &[u64], scale: f32| {
+                add(format!("blk.{i}.{s}"), dims, scale);
+            };
+            layer("attn_norm.weight", &[EMBD], 0.0);
+            layer("attn_q.weight", &[EMBD, HEADS * HEAD_K], 0.3);
+            if KV_SOURCES[i] as usize == i {
+                layer("attn_kv_a_mqa.weight", &[EMBD, KV_LORA + ROPE], 0.3);
+                layer("attn_kv_a_norm.weight", &[KV_LORA], 0.0);
+            }
+            layer("attn_k_b.weight", &[HEAD_K - ROPE, KV_LORA, HEADS], 0.3);
+            layer("attn_v_b.weight", &[KV_LORA, HEAD_V, HEADS], 0.3);
+            layer("attn_output.weight", &[HEADS * HEAD_V, EMBD], 0.3);
+            if SCORES[i] != 0 {
+                layer("indexer.q_norm.weight", &[EMBD], 0.0);
+                layer("indexer.q_norm.bias", &[EMBD], 0.1);
+                layer("indexer.attn_q_b.weight", &[EMBD, IDX_HEADS * IDX_DIM], 0.5);
+                layer("indexer.attn_k.weight", &[EMBD, IDX_DIM], 0.5);
+                layer("indexer.k_norm.weight", &[IDX_DIM], 0.0);
+                layer("indexer.k_norm.bias", &[IDX_DIM], 0.1);
+                layer("indexer.proj.weight", &[EMBD, IDX_HEADS], 0.5);
+            }
+            layer("ffn_norm.weight", &[EMBD], 0.0);
+            if i == 0 {
+                layer("ffn_gate.weight", &[EMBD, FF], 0.3);
+                layer("ffn_up.weight", &[EMBD, FF], 0.3);
+                layer("ffn_down.weight", &[FF, EMBD], 0.3);
+            } else {
+                layer("ffn_gate_inp.weight", &[EMBD, EXPERTS], 0.5);
+                layer("exp_probs_b.bias", &[EXPERTS], 0.1);
+                layer("ffn_gate_exps.weight", &[EMBD, FF_EXP, EXPERTS], 0.3);
+                layer("ffn_up_exps.weight", &[EMBD, FF_EXP, EXPERTS], 0.3);
+                layer("ffn_down_exps.weight", &[FF_EXP, EMBD, EXPERTS], 0.3);
+                layer("ffn_gate_shexp.weight", &[EMBD, FF_EXP], 0.3);
+                layer("ffn_up_shexp.weight", &[EMBD, FF_EXP], 0.3);
+                layer("ffn_down_shexp.weight", &[FF_EXP, EMBD], 0.3);
+            }
+        }
+
+        let scales: std::collections::HashMap<String, f32> =
+            plans.iter().map(|(t, s)| (t.name.clone(), *s)).collect();
+        let tensors: Vec<TensorPlan> = plans.into_iter().map(|(t, _)| t).collect();
+        crate::gguf_write::write(
+            &path,
+            &metadata,
+            &tensors,
+            |t| {
+                let scale = scales[&t.name];
+                Ok(if scale == 0.0 {
+                    vec![1.0; t.elements()]
+                } else {
+                    weights(&t.name, t.elements(), scale)
+                })
+            },
+            &|_, _, _| {},
+        )
+        .expect("write the synthetic model");
+        let loaded = LoadedModel::open(&path).expect("open the synthetic model");
+        std::fs::remove_file(&path).ok();
+        load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+            .expect("build the synthetic model")
+    }
+
+    /// A cut lands only on a scoring layer that no later layer reads rows
+    /// from behind, and every such cut gives the whole model's logits.
+    #[test]
+    fn the_pieces_compute_what_one_pass_does_at_every_allowed_split() {
+        let model = synthetic_model();
+        let tokens: Vec<u32> = (0..12).map(|i| 97 + i * 7 % 26).collect();
+        let cuts = crate::engine::arch::split_checks::check_every_split(&model, &tokens, 7);
+        assert_eq!(cuts, vec![2, 4]);
+    }
+
+    /// A range that starts on a layer reusing a selection has none to reuse.
+    #[test]
+    fn a_range_cannot_start_on_a_reusing_layer() {
+        let model = synthetic_model();
+        let tokens = [97u32, 98, 99];
+        let mut cache = model.new_kv_cache_for_layers(1..6, 8);
+        let x = model.embed(&tokens).unwrap();
+        assert!(
+            model
+                .forward_layers(&mut cache, x, &tokens, 1..6, 0)
+                .is_err()
+        );
+    }
+}

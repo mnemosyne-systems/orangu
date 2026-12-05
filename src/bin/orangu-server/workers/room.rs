@@ -26,6 +26,7 @@
 //! processes use it too. Only the promises are kept here.
 
 use crate::engine::arch::ModelForward;
+use crate::engine::kv_cache::CacheSlot;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -185,22 +186,21 @@ impl KvRoom {
 
 /// What a position costs on `layers`: its rows on the host, and their copy on
 /// the device, which on a board that shares its memory comes out of the same
-/// RAM. A recurrent layer's state does not grow with the sequence.
+/// RAM. A recurrent layer's state does not grow with the sequence. Every
+/// slot of the slice's cache counts, since a layer may keep more than one
+/// (a sparse layer's indexer keys) and the others are empty.
 fn per_position(model: &dyn ModelForward, layers: &Range<usize>) -> u64 {
     if layers.is_empty() {
         return 0;
     }
     let probe = model.new_kv_cache_for_layers(layers.clone(), 1);
-    let rows: u64 = layers
-        .clone()
-        .map(|layer| probe.hold_bytes(model.cache_slot(layer)).0)
+    let rows: u64 = (0..probe.layers.len())
+        .map(|slot| probe.hold_bytes(CacheSlot::Rows(slot)).0)
         .sum();
     let mirror = model.vulkan_backend().map_or(0, |backend| {
         const STEP: usize = 1024;
         let n_head = model.config().n_head;
-        probe.gpu_mirror_bytes_where(STEP, n_head, backend.kv_storage(), |layer| {
-            layers.contains(&layer)
-        }) / STEP as u64
+        probe.gpu_mirror_bytes(STEP, n_head, backend.kv_storage()) / STEP as u64
     });
     rows + mirror
 }

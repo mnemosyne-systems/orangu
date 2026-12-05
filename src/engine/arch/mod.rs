@@ -4070,17 +4070,13 @@ pub trait ModelForward: Send + Sync {
     /// Whether the model may be cut before layer `at` — whether a node can
     /// run the layers up to `at` and another the layers from it. Always,
     /// unless a layer after the cut reads state a layer before it owns:
-    /// Gemma 4's layers that share another layer's KV cache.
+    /// Gemma 4's layers that share another layer's KV cache, a sparse layer
+    /// reusing an earlier layer's selection.
     fn split_allowed(&self, at: usize) -> bool {
         let _ = at;
         true
     }
 
-    /// A KV cache for `capacity` positions that holds rows only for
-    /// `layers` — what a node running a slice of the model allocates. Layer
-    /// indices stay global; the layers outside the range are present but
-    /// hold nothing. The default is the whole model's cache, which is
-    /// correct and merely larger than it has to be.
     /// Asks for the memory `cache`'s sequence needs to reach `positions`,
     /// before a prompt that long starts. A model whose layers are on other
     /// machines, which cannot be seen running out from here, is the one that
@@ -4105,15 +4101,15 @@ pub trait ModelForward: Send + Sync {
         Ok(None)
     }
 
+    /// A KV cache for `capacity` positions that holds rows only for
+    /// `layers` — what a node running a slice of the model allocates. The
+    /// slots of the layers outside the range are present but hold nothing,
+    /// so a slot's index is the same as in the whole model's cache. The
+    /// default is the whole model's cache, which is correct and merely
+    /// larger than it has to be.
     fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
         let _ = layers;
         self.new_kv_cache(capacity)
-    }
-
-    /// Where layer `il` keeps a sequence in a cache this model made. The
-    /// default is rows at `il`: every layer an attention layer.
-    fn cache_slot(&self, il: usize) -> crate::engine::kv_cache::CacheSlot {
-        crate::engine::kv_cache::CacheSlot::Rows(il)
     }
 
     /// The residual stream entering layer 0 for `tokens`: `[n_tokens,
@@ -6401,5 +6397,63 @@ pub mod batch_checks {
             compare(&format!("sequence {i} after the batch"), &b, &s, tolerance);
             assert_eq!(batched[i].committed_len(), solo[i].committed_len());
         }
+    }
+}
+
+/// Checks any architecture's layer split against its own whole pass: cut at
+/// every layer [`ModelForward::split_allowed`] permits, `embed`, the two
+/// halves over caches of their own and `head` must give the logits
+/// `forward` does, bit for bit, for a prompt and the decode steps after it.
+#[cfg(test)]
+pub mod split_checks {
+    use super::ModelForward;
+
+    /// Runs `tokens[..prompt]` as one chunk, then the rest one at a time,
+    /// whole and at every allowed cut, and returns the cuts it checked.
+    pub fn check_every_split(
+        model: &dyn ModelForward,
+        tokens: &[u32],
+        prompt: usize,
+    ) -> Vec<usize> {
+        assert!(model.supports_layer_split());
+        let n = model.config().n_layer;
+        let n_embd = model.config().n_embd;
+        let capacity = tokens.len();
+        let chunks =
+            || std::iter::once((0, prompt)).chain((prompt..tokens.len()).map(|pos| (pos, pos + 1)));
+
+        let mut cache = model.new_kv_cache(capacity);
+        let whole: Vec<Vec<f32>> = chunks()
+            .map(|(from, to)| {
+                model
+                    .forward(&mut cache, &tokens[from..to], from, 0)
+                    .unwrap()
+            })
+            .collect();
+
+        let cuts: Vec<usize> = (1..n).filter(|&at| model.split_allowed(at)).collect();
+        for &at in &cuts {
+            let mut first = model.new_kv_cache_for_layers(0..at, capacity);
+            let mut second = model.new_kv_cache_for_layers(at..n, capacity);
+            let pieces: Vec<Vec<f32>> = chunks()
+                .map(|(from, to)| {
+                    let chunk = &tokens[from..to];
+                    let x = model.embed(chunk).unwrap();
+                    let x = model
+                        .forward_layers(&mut first, x, chunk, 0..at, from)
+                        .unwrap();
+                    let x = model
+                        .forward_layers(&mut second, x, chunk, at..n, from)
+                        .unwrap();
+                    model
+                        .head(&x[(chunk.len() - 1) * n_embd..], 1)
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(pieces, whole, "split at layer {at}");
+        }
+        cuts
     }
 }

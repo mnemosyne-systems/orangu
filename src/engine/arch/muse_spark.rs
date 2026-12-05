@@ -234,6 +234,21 @@ impl MuseSparkModel {
         }
     }
 
+    /// The residual stream entering the first layer: `[n_tokens, n_embd]`.
+    fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let cfg = &self.config;
+        let n_embd = cfg.n_embd;
+        let mut x = vec![0f32; tokens.len() * n_embd];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let tok = tok as usize;
+            anyhow::ensure!(tok < cfg.n_vocab, "token id {tok} is out of vocab range");
+            x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
+        }
+        // The same weightless embedding norm `muse-glimmer` has.
+        super::rms_norm_rows(&mut x, n_embd, cfg.rms_eps);
+        Ok(x)
+    }
+
     /// Every layer, from the token embeddings to the last residual —
     /// `[n_tokens, n_embd]`.
     fn run_layers(
@@ -242,28 +257,38 @@ impl MuseSparkModel {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Vec<f32>> {
+        let x = self.token_embeddings(tokens)?;
+        self.run_range(cache, x, tokens.len(), start_pos, 0..self.layers.len())
+    }
+
+    /// Layers `layers` over `x`, the residual stream of `n_tokens` rows
+    /// entering the first of them.
+    fn run_range(
+        &self,
+        cache: &mut KvCache,
+        mut x: Vec<f32>,
+        n_tokens: usize,
+        start_pos: usize,
+        layers: std::ops::Range<usize>,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.config;
-        let n_tokens = tokens.len();
         let n_embd = cfg.n_embd;
         let eps = cfg.rms_eps;
+        anyhow::ensure!(
+            x.len() == n_tokens * n_embd,
+            "hidden state holds {} values, expected {n_tokens} rows of {n_embd}",
+            x.len()
+        );
         // Host-orchestrated with a few small device dispatches a token —
         // the shape `kimi3` holds the card's clock for. See there.
         let _clock = super::hold_clock_for_step(self.backend.as_ref(), n_tokens);
         let _ops = super::OpSpan::open(self.backend.as_ref(), start_pos);
 
-        let mut x = vec![0f32; n_tokens * n_embd];
-        for (t, &tok) in tokens.iter().enumerate() {
-            let tok = tok as usize;
-            anyhow::ensure!(tok < cfg.n_vocab, "token id {tok} is out of vocab range");
-            x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
-        }
-        // The same weightless embedding norm `muse-glimmer` has.
-        super::rms_norm_rows(&mut x, n_embd, eps);
-
         let shape = self.attention_shape();
         let mut normed: Vec<f32> = Vec::new();
         let mut attn_out: Vec<f32> = Vec::new();
-        for (il, layer) in self.layers.iter().enumerate() {
+        for il in layers.start..layers.end.min(self.layers.len()) {
+            let layer = &self.layers[il];
             tensor::rmsnorm_into(&mut normed, &x, &layer.attn_norm, n_tokens, n_embd, eps);
             let mut attn = layer.attn.forward_into(
                 self.backend.as_ref(),
@@ -378,6 +403,65 @@ impl ModelForward for MuseSparkModel {
         // *stores* every position, it just attends fewer of them.
         let kv_dim = self.config.n_head_kv * self.config.head_dim;
         KvCache::new(self.config.n_layer, capacity, kv_dim)
+    }
+
+    /// Each layer keeps its own rows and passes on only the residual
+    /// stream, so any cut is exact.
+    fn supports_layer_split(&self) -> bool {
+        true
+    }
+
+    fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
+        let kv_dim = self.config.n_head_kv * self.config.head_dim;
+        let dims: Vec<usize> = (0..self.config.n_layer)
+            .map(|il| if layers.contains(&il) { kv_dim } else { 0 })
+            .collect();
+        KvCache::new_with_dims(capacity, &dims)
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.token_embeddings(tokens)
+    }
+
+    fn forward_layers(
+        &self,
+        cache: &mut KvCache,
+        hidden: Vec<f32>,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        self.run_range(cache, hidden, tokens.len(), start_pos, layers)
+    }
+
+    fn final_norm(&self, hidden: &mut [f32], n_rows: usize) -> Result<()> {
+        let n_embd = self.config.n_embd;
+        anyhow::ensure!(
+            hidden.len() == n_rows * n_embd,
+            "hidden state holds {} values, expected {n_rows} rows of {n_embd}",
+            hidden.len()
+        );
+        tensor::rmsnorm_inplace(
+            hidden,
+            &self.output_norm,
+            n_rows,
+            n_embd,
+            self.config.rms_eps,
+        );
+        Ok(())
+    }
+
+    fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
+        let n_embd = self.config.n_embd;
+        anyhow::ensure!(
+            hidden.len() == n_rows * n_embd,
+            "hidden state holds {} values, expected {n_rows} rows of {n_embd}",
+            hidden.len()
+        );
+        Ok(hidden
+            .chunks_exact(n_embd)
+            .map(|row| self.project(&mut row.to_vec(), 1))
+            .collect())
     }
 
     fn forward(
@@ -550,5 +634,178 @@ mod real_model_tests {
             .map(|(pos, &tok)| argmax(&model.forward(&mut cache, &[tok], pos, 0).expect("forward")))
             .collect();
         assert_eq!(batched, stepped);
+    }
+}
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::*;
+    use crate::gguf::GgufValue;
+    use crate::gguf_write::TensorPlan;
+
+    const VOCAB: u64 = 320;
+    const EMBD: u64 = 32;
+    const HEADS: u64 = 4;
+    const KV_HEADS: u64 = 2;
+    const HEAD_DIM: u64 = 8;
+    const LATENT: u64 = 16;
+    const EXPERTS: u64 = 4;
+    const FF_EXP: u64 = 16;
+    /// Sliding-window layers, the third attending the whole prefix.
+    const SWA: [u32; 4] = [1, 1, 0, 1];
+
+    /// Deterministic weights in `[-scale, scale]`, different per tensor.
+    fn weights(name: &str, n: usize, scale: f32) -> Vec<f32> {
+        let mut h: u64 = name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        (0..n)
+            .map(|_| {
+                h ^= h << 13;
+                h ^= h >> 7;
+                h ^= h << 17;
+                ((h >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    /// A four-layer file with a 4-position window, so a prompt of more than
+    /// that reaches past it.
+    fn synthetic_model() -> MuseSparkModel {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "orangu-muse-spark-synthetic-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let p = |s: &str| format!("muse-spark.{s}");
+        let bytes = crate::engine::tokenizer::byte_to_unicode_table();
+        let tokens: Vec<GgufValue> = (0..VOCAB as usize)
+            .map(|i| {
+                GgufValue::String(match i {
+                    0..256 => bytes[i].to_string(),
+                    _ => format!("<|filler_{i}|>"),
+                })
+            })
+            .collect();
+        let metadata: Vec<(String, GgufValue)> = vec![
+            (
+                "tokenizer.ggml.model".into(),
+                GgufValue::String("gpt2".into()),
+            ),
+            ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
+            ("tokenizer.ggml.merges".into(), GgufValue::Array(vec![])),
+            ("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(256)),
+            (
+                "general.architecture".into(),
+                GgufValue::String("muse-spark".into()),
+            ),
+            (p("vocab_size"), GgufValue::U32(VOCAB as u32)),
+            (p("block_count"), GgufValue::U32(SWA.len() as u32)),
+            (p("context_length"), GgufValue::U32(256)),
+            (p("embedding_length"), GgufValue::U32(EMBD as u32)),
+            (p("feed_forward_length"), GgufValue::U32(FF_EXP as u32)),
+            (p("attention.head_count"), GgufValue::U32(HEADS as u32)),
+            (
+                p("attention.head_count_kv"),
+                GgufValue::U32(KV_HEADS as u32),
+            ),
+            (p("attention.key_length"), GgufValue::U32(HEAD_DIM as u32)),
+            (p("attention.value_length"), GgufValue::U32(HEAD_DIM as u32)),
+            (p("rope.dimension_count"), GgufValue::U32(HEAD_DIM as u32)),
+            (p("rope.freq_base"), GgufValue::F32(10000.0)),
+            (p("attention.layer_norm_rms_epsilon"), GgufValue::F32(1e-6)),
+            (p("attention.sliding_window"), GgufValue::U32(4)),
+            (
+                p("attention.sliding_window_pattern"),
+                GgufValue::Array(SWA.iter().map(|&x| GgufValue::U32(x)).collect()),
+            ),
+            (p("post_norm_epsilon"), GgufValue::F32(1e-6)),
+            (p("moe_latent_size"), GgufValue::U32(LATENT as u32)),
+            (p("expert_count"), GgufValue::U32(EXPERTS as u32)),
+            (p("expert_used_count"), GgufValue::U32(2)),
+            (p("expert_gating_func"), GgufValue::U32(2)),
+            (
+                p("expert_feed_forward_length"),
+                GgufValue::U32(FF_EXP as u32),
+            ),
+            (p("expert_weights_norm"), GgufValue::Bool(true)),
+            (p("final_logit_softcapping"), GgufValue::F32(30.0)),
+        ];
+
+        let mut plans: Vec<(TensorPlan, f32)> = Vec::new();
+        let mut add = |name: String, dims: &[u64], scale: f32| {
+            plans.push((
+                TensorPlan {
+                    name,
+                    dims: dims.to_vec(),
+                    ggml_type: crate::engine::quant::GGML_TYPE_F32,
+                },
+                scale,
+            ));
+        };
+        // A scale of 0 marks a norm weight, written as ones.
+        add("token_embd.weight".into(), &[EMBD, VOCAB], 1.0);
+        add("output_norm.weight".into(), &[EMBD], 0.0);
+        add("output.weight".into(), &[EMBD, VOCAB], 0.3);
+        for i in 0..SWA.len() {
+            let mut layer = |s: &str, dims: &[u64], scale: f32| {
+                add(format!("blk.{i}.{s}"), dims, scale);
+            };
+            layer("attn_norm.weight", &[EMBD], 0.0);
+            layer("attn_q.weight", &[EMBD, HEADS * HEAD_DIM], 0.3);
+            layer("attn_k.weight", &[EMBD, KV_HEADS * HEAD_DIM], 0.3);
+            layer("attn_v.weight", &[EMBD, KV_HEADS * HEAD_DIM], 0.3);
+            layer("attn_gate.weight", &[EMBD, HEADS * HEAD_DIM], 0.3);
+            layer("attn_output.weight", &[HEADS * HEAD_DIM, EMBD], 0.3);
+            layer("attn_q_norm.weight", &[HEAD_DIM], 0.0);
+            layer("attn_k_norm.weight", &[HEAD_DIM], 0.0);
+            layer("attn_resid_alpha.weight", &[EMBD], 0.8);
+            layer("attn_resid_beta.weight", &[EMBD], 0.6);
+            layer("ffn_norm.weight", &[EMBD], 0.0);
+            layer("ffn_gate_inp.weight", &[EMBD, EXPERTS], 0.5);
+            layer("exp_probs_b.bias", &[EXPERTS], 0.1);
+            layer("ffn_latent_down.weight", &[EMBD, LATENT], 0.3);
+            layer("ffn_latent_up.weight", &[LATENT, EMBD], 0.3);
+            layer("ffn_pre_exp_norm.weight", &[LATENT], 0.0);
+            layer("ffn_post_exp_norm.weight", &[LATENT], 0.0);
+            layer("ffn_gate_exps.weight", &[LATENT, FF_EXP, EXPERTS], 0.3);
+            layer("ffn_up_exps.weight", &[LATENT, FF_EXP, EXPERTS], 0.3);
+            layer("ffn_down_exps.weight", &[FF_EXP, LATENT, EXPERTS], 0.3);
+            layer("post_ffw_norm.weight", &[EMBD], 0.0);
+            layer("ffn_resid_alpha.weight", &[EMBD], 0.8);
+            layer("ffn_resid_beta.weight", &[EMBD], 0.6);
+        }
+
+        let scales: std::collections::HashMap<String, f32> =
+            plans.iter().map(|(t, s)| (t.name.clone(), *s)).collect();
+        let tensors: Vec<TensorPlan> = plans.into_iter().map(|(t, _)| t).collect();
+        crate::gguf_write::write(
+            &path,
+            &metadata,
+            &tensors,
+            |t| {
+                let scale = scales[&t.name];
+                Ok(if scale == 0.0 {
+                    vec![1.0; t.elements()]
+                } else {
+                    weights(&t.name, t.elements(), scale)
+                })
+            },
+            &|_, _, _| {},
+        )
+        .expect("write the synthetic model");
+        let loaded = LoadedModel::open(&path).expect("open the synthetic model");
+        std::fs::remove_file(&path).ok();
+        MuseSparkModel::load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+            .expect("build the synthetic model")
+    }
+
+    #[test]
+    fn the_pieces_compute_what_one_pass_does_at_every_split() {
+        let model = synthetic_model();
+        let tokens: Vec<u32> = (0..12).map(|i| 97 + i * 7 % 26).collect();
+        let cuts = crate::engine::arch::split_checks::check_every_split(&model, &tokens, 7);
+        assert_eq!(cuts, vec![1, 2, 3]);
     }
 }
