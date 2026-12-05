@@ -70,8 +70,9 @@ pub enum Role {
     /// Video generation — the role of an `ltxv` model, fixed by the model
     /// exactly as [`Role::Image`] is.
     Video,
-    /// Text to speech — the role of a `qwen3tts` model, fixed by the model
-    /// exactly as [`Role::Image`] is.
+    /// Text to speech or speech to text — the role of a `qwen3tts` or a
+    /// speech-to-text model served alone, fixed by the model exactly as
+    /// [`Role::Image`] is.
     Audio,
 }
 
@@ -125,7 +126,9 @@ impl Role {
             Some(Role::Image)
         } else if crate::model_spec::is_video_architecture(architecture) {
             Some(Role::Video)
-        } else if crate::model_spec::is_audio_architecture(architecture) {
+        } else if crate::model_spec::is_audio_architecture(architecture)
+            || crate::engine::speech::is_speech_architecture(architecture)
+        {
             Some(Role::Audio)
         } else {
             None

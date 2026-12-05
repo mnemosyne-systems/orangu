@@ -17,7 +17,7 @@
 //! that model's `orangu-server` is the active process, then forward the
 //! request through unchanged and stream the response back.
 
-use crate::process::Coordinator;
+use crate::process::{Coordinator, Requires};
 use axum::{
     Json,
     body::{Body, Bytes},
@@ -153,13 +153,21 @@ fn extract_model_field(body: &[u8]) -> Option<String> {
     value.get("model")?.as_str().map(str::to_string)
 }
 
-/// The role a request's own path implies, independent of whatever `model`
-/// it did or didn't name — currently just `/v1/embeddings`, the one
-/// endpoint that names a distinct capability rather than being usable by
+/// What a request's own path needs, independent of whatever `model` it did
+/// or didn't name — `/v1/embeddings` and the `/v1/audio/*` endpoints, the
+/// endpoints that name a distinct capability rather than being usable by
 /// any chat-capable role. Matched by suffix so a request through a mount
 /// point or reverse proxy prefix still resolves the same way.
-pub(crate) fn implied_role_for_path(path: &str) -> Option<&'static str> {
-    path.ends_with("/v1/embeddings").then_some("embeddings")
+pub(crate) fn need_for_path(path: &str) -> Option<Requires> {
+    if path.ends_with("/v1/embeddings") {
+        Some(Requires::Role("embeddings"))
+    } else if path.ends_with("/v1/audio/transcriptions") {
+        Some(Requires::Speech)
+    } else if path.ends_with("/v1/audio/speech") || path.ends_with("/v1/audio/voices") {
+        Some(Requires::Tts)
+    } else {
+        None
+    }
 }
 
 /// The header `orangu-server` reads a request's role from.
@@ -402,10 +410,8 @@ pub async fn proxy(
     body: Bytes,
 ) -> Response {
     let model_hint = extract_model_field(&body);
-    let implied_role = implied_role_for_path(uri.path());
-    let entry = coordinator
-        .resolve_entry(model_hint.as_deref(), implied_role)
-        .await;
+    let need = need_for_path(uri.path());
+    let entry = coordinator.resolve_entry(model_hint.as_deref(), need).await;
     let streaming = wants_stream(&body);
     let f = Forward {
         coordinator: coordinator.clone(),
@@ -928,20 +934,24 @@ mod tests {
     }
 
     #[test]
-    fn implied_role_for_path_recognizes_embeddings_requests() {
-        assert_eq!(implied_role_for_path("/v1/embeddings"), Some("embeddings"));
+    fn need_for_path_recognizes_embeddings_and_audio() {
+        let embeddings = Some(Requires::Role("embeddings"));
+        assert_eq!(need_for_path("/v1/embeddings"), embeddings);
+        assert_eq!(need_for_path("/some/prefix/v1/embeddings"), embeddings);
         assert_eq!(
-            implied_role_for_path("/some/prefix/v1/embeddings"),
-            Some("embeddings")
+            need_for_path("/v1/audio/transcriptions"),
+            Some(Requires::Speech)
         );
+        assert_eq!(need_for_path("/v1/audio/speech"), Some(Requires::Tts));
+        assert_eq!(need_for_path("/v1/audio/voices"), Some(Requires::Tts));
     }
 
     #[test]
-    fn implied_role_for_path_is_none_for_everything_else() {
-        assert_eq!(implied_role_for_path("/v1/chat/completions"), None);
-        assert_eq!(implied_role_for_path("/v1/models"), None);
-        assert_eq!(implied_role_for_path("/health"), None);
-        assert_eq!(implied_role_for_path("/v1/coordinator"), None);
+    fn need_for_path_is_none_for_everything_else() {
+        assert_eq!(need_for_path("/v1/chat/completions"), None);
+        assert_eq!(need_for_path("/v1/models"), None);
+        assert_eq!(need_for_path("/health"), None);
+        assert_eq!(need_for_path("/v1/coordinator"), None);
     }
 
     /// A profile whose server crashes as it starts is paused at the third

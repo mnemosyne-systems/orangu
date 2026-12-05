@@ -22,11 +22,12 @@
 //! frames; its output head is the token embedding. It writes greedily
 //! from `<|startoftranscript|> <|lang|> <|transcribe|> <|notimestamps|>`,
 //! the language detected from the first window unless one is given.
-//! Longer sound is cut into back-to-back thirty-second windows.
+//! Longer sound is cut into back-to-back thirty-second windows; a window
+//! the model calls silent (`<|nospeech|>`) is not decoded.
 
 use super::encoder::AudioEncoder;
 use super::nn::{self, Attn, Ffn, Norm};
-use super::{Options, Recognizer, Timings, Transcript, mel, wav};
+use super::{Options, Recognizer, Segment, Timings, Transcript, mel, wav};
 use crate::engine::audio::{meta, stack};
 use crate::engine::backend::{Backend, MatmulOp};
 use crate::engine::loader::{LoadedModel, QuantMatrix};
@@ -39,6 +40,9 @@ use std::time::Instant;
 
 pub const ARCH: &str = "whisper";
 
+/// A window whose no-speech probability is above this is silent.
+pub const NO_SPEECH_THRESHOLD: f32 = 0.6;
+
 struct Block {
     attn: Attn,
     cross: Attn,
@@ -50,6 +54,8 @@ struct Ids {
     eot: u32,
     transcribe: u32,
     no_timestamps: u32,
+    /// `<|nospeech|>`, `<|nocaptions|>` in older checkpoints.
+    no_speech: Option<u32>,
     /// `(code, id)` for every `<|xx|>` between `sot` and `<|translate|>`.
     languages: Vec<(String, u32)>,
 }
@@ -121,6 +127,9 @@ impl Whisper {
             eot: need("eos_token_id")? as u32,
             transcribe: find("<|transcribe|>")?,
             no_timestamps: find("<|notimestamps|>")?,
+            no_speech: find("<|nospeech|>")
+                .or_else(|_| find("<|nocaptions|>"))
+                .ok(),
             languages,
         };
         let list = |k: &str| {
@@ -205,14 +214,15 @@ impl Whisper {
             .expect("one op")
     }
 
-    /// Thirty seconds or less: the text, and the language it was heard in.
+    /// Thirty seconds or less: the text, the language it was heard in, and
+    /// how likely it is that nothing was said.
     fn window(
         &self,
         audio: &[f32],
         language: Option<&str>,
         full_windows: bool,
         timings: &mut Timings,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, f32)> {
         let backend = self.backend.as_ref();
         let n = self.encoder.positions_for(audio.len(), full_windows);
         let enc = self.encoder.encode(backend, audio, n, timings);
@@ -231,7 +241,12 @@ impl Whisper {
         timings.encode += started.elapsed();
 
         let started = Instant::now();
-        let fresh = || vec![(Vec::new(), Vec::new()); self.blocks.len()];
+        let mut kv = vec![(Vec::new(), Vec::new()); self.blocks.len()];
+        let first = self.step(&[self.ids.sot], &mut kv, &cross, 0);
+        let no_speech = self
+            .ids
+            .no_speech
+            .map_or(0.0, |id| probability(&first, id as usize));
         let lang = match language {
             Some(code) => self
                 .ids
@@ -240,25 +255,21 @@ impl Whisper {
                 .find(|(c, _)| c == code)
                 .cloned()
                 .ok_or_else(|| anyhow!("the model does not know the language {code:?}"))?,
-            None => {
-                let logits = self.step(&[self.ids.sot], &mut fresh(), &cross, 0);
-                self.ids
-                    .languages
-                    .iter()
-                    .max_by(|a, b| logits[a.1 as usize].total_cmp(&logits[b.1 as usize]))
-                    .cloned()
-                    .ok_or_else(|| anyhow!("the model has no languages"))?
-            }
+            None => self
+                .ids
+                .languages
+                .iter()
+                .max_by(|a, b| first[a.1 as usize].total_cmp(&first[b.1 as usize]))
+                .cloned()
+                .ok_or_else(|| anyhow!("the model has no languages"))?,
         };
-        let prompt = [
-            self.ids.sot,
-            lang.1,
-            self.ids.transcribe,
-            self.ids.no_timestamps,
-        ];
-        let mut kv = fresh();
-        let mut logits = self.step(&prompt, &mut kv, &cross, 0);
-        let mut pos = prompt.len();
+        if no_speech > NO_SPEECH_THRESHOLD {
+            timings.decode += started.elapsed();
+            return Ok((String::new(), lang.0, no_speech));
+        }
+        let prompt = [lang.1, self.ids.transcribe, self.ids.no_timestamps];
+        let mut logits = self.step(&prompt, &mut kv, &cross, 1);
+        let mut pos = 1 + prompt.len();
         let mut out: Vec<u32> = Vec::new();
         let limit = self.text_ctx / 2;
         while out.len() < limit && pos < self.text_ctx {
@@ -292,8 +303,19 @@ impl Whisper {
         }
         timings.decode += started.elapsed();
         timings.tokens += out.len();
-        Ok((self.tokenizer.decode(&out).trim().to_string(), lang.0))
+        Ok((
+            self.tokenizer.decode(&out).trim().to_string(),
+            lang.0,
+            no_speech,
+        ))
     }
+}
+
+/// `softmax(logits)[id]`.
+fn probability(logits: &[f32], id: usize) -> f32 {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f32 = logits.iter().map(|&v| (v - max).exp()).sum();
+    logits.get(id).map_or(0.0, |&v| (v - max).exp() / sum)
 }
 
 impl Recognizer for Whisper {
@@ -307,18 +329,31 @@ impl Recognizer for Whisper {
 
     fn transcribe(&self, audio: &[f32], options: &Options) -> Result<Transcript> {
         let mut timings = Timings::default();
-        let mut parts = Vec::new();
+        let mut segments = Vec::new();
         let mut heard = options.language.clone();
-        for chunk in audio.chunks(mel::CHUNK_SAMPLES) {
-            let (text, lang) =
+        let rate = wav::SAMPLE_RATE as f32;
+        for (i, chunk) in audio.chunks(mel::CHUNK_SAMPLES).enumerate() {
+            let (text, lang, no_speech) =
                 self.window(chunk, heard.as_deref(), options.full_windows, &mut timings)?;
-            heard.get_or_insert(lang);
-            if !text.is_empty() {
-                parts.push(text);
+            if no_speech <= NO_SPEECH_THRESHOLD {
+                heard.get_or_insert(lang);
             }
+            let start = (i * mel::CHUNK_SAMPLES) as f32 / rate;
+            segments.push(Segment {
+                start,
+                end: start + chunk.len() as f32 / rate,
+                text,
+                no_speech,
+            });
         }
         Ok(Transcript {
-            text: parts.join(" "),
+            text: segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            segments,
             language: heard.unwrap_or_default(),
             seconds: audio.len() as f32 / wav::SAMPLE_RATE as f32,
             timings,

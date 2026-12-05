@@ -486,7 +486,11 @@ async fn set_props(
     };
     if let Some(settings) = &audio {
         let Some(pipeline) = state.engine.audio.as_deref() else {
-            return (StatusCode::NOT_IMPLEMENTED, "not a speech model").into_response();
+            return (
+                StatusCode::NOT_IMPLEMENTED,
+                "this server has no text-to-speech model",
+            )
+                .into_response();
         };
         if let Err(err) = crate::http::audio::apply_settings(pipeline, settings) {
             return (StatusCode::BAD_REQUEST, err).into_response();
@@ -509,6 +513,12 @@ fn props_view(state: &WebState) -> serde_json::Value {
         "image": state.engine.image.as_deref().map(crate::http::images::props_json),
         "video": state.engine.video.as_deref().map(crate::http::videos::props_json),
         "audio": state.engine.audio.as_deref().map(crate::http::audio::props_json),
+        "speech": state
+            .engine
+            .speech
+            .as_deref()
+            .map(crate::http::transcriptions::props_json),
+        "tts": state.engine.audio.is_some(),
         // What a chat's own settings fall back to.
         "chat": chat_defaults(),
         // The context one request gets, for the console's context gauge.
@@ -1163,7 +1173,7 @@ async fn send_message(
     if state.engine.video.is_some() {
         return send_video_message(state, session, req.content, extracted).await;
     }
-    if state.engine.audio.is_some() {
+    if state.engine.role == crate::config::Role::Audio {
         return send_audio_message(state, session, req.content, extracted).await;
     }
 
@@ -1629,7 +1639,11 @@ async fn send_audio_message(
     user_attachments: Vec<Attachment>,
 ) -> axum::response::Response {
     let Some(pipeline) = state.engine.audio.clone() else {
-        return (StatusCode::NOT_IMPLEMENTED, "not a speech model").into_response();
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "this server has no text-to-speech model",
+        )
+            .into_response();
     };
     let defaults = pipeline.defaults();
     let request = match crate::http::audio::build_request(

@@ -199,6 +199,8 @@ fn model_json(state: &AppState) -> serde_json::Value {
             "pdf_input": {"supported": true},
             "structured_outputs": {"supported": true},
             "thinking": {"supported": reasons_apart(&state.engine.tokenizer)},
+            "speech": {"supported": state.engine.speech.is_some()},
+            "tts": {"supported": state.engine.audio.is_some()},
         },
     })
 }
@@ -1395,7 +1397,9 @@ pub async fn chat_completions(
     }
     // A model that answers with a picture, a clip or speech generates no
     // tokens for these to apply to.
-    if state.engine.image.is_some() || state.engine.video.is_some() || state.engine.audio.is_some()
+    if state.engine.image.is_some()
+        || state.engine.video.is_some()
+        || super::audio::speech_only(&state)
     {
         let needs_text = [
             ("n", req.n.is_some_and(|n| n != 1)),
@@ -1427,7 +1431,13 @@ pub async fn chat_completions(
         return video_chat(state, req).await;
     }
     // A speech model answers with the turn spoken — see `audio_chat`.
-    if state.engine.audio.is_some() {
+    if super::audio::speech_only(&state) {
+        if state.engine.audio.is_none()
+            && let Some(rejection) =
+                super::audio::reject_text_endpoint(&state, "/v1/chat/completions")
+        {
+            return rejection;
+        }
         return audio_chat(state, req).await;
     }
     if let Some(rejection) = reject_unknown_slot(&state, req.id_slot) {
