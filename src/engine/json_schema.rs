@@ -1154,4 +1154,15 @@ mod tests {
         let s = json!({"$defs": {"a": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"});
         assert!(!run(&s, "1").0);
     }
+
+    #[test]
+    fn control_char_class_in_pattern_does_not_match_empty() {
+        let s = json!({"type": "string", "pattern": "^[\\v]$"});
+        assert!(!run(&s, "\"\"").0);
+        assert!(run(&s, "\"\\u000b\"").0);
+
+        let range = json!({"type": "string", "pattern": "^[\\x01-\\x03]$"});
+        assert!(!run(&range, "\"\"").0);
+        assert!(run(&range, "\"\\u0002\"").0);
+    }
 }
