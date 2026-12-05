@@ -105,7 +105,8 @@ pub fn render_html(html: &str, url: &str) -> Result<Page> {
     for line in &lines[body_end..] {
         match footnote(line) {
             Some((number, target)) if number == raw.len() + 1 => raw.push(target),
-            _ => {
+            Some(_) => {}
+            None => {
                 if let Some(target) = raw.last_mut() {
                     target.push_str(line.trim());
                 }
@@ -518,6 +519,6 @@ mod tests {
     fn render_html_ignores_out_of_sequence_huge_footnote_number() {
         let html = "<p>[1]: https://a.example</p><p>[18446744073709551615]: https://b.example</p>";
         let page = render_html(html, "https://example.com/").unwrap();
-        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.links, vec!["https://a.example/".to_string()]);
     }
 }
