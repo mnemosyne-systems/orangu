@@ -259,6 +259,13 @@ impl Class {
                 alternatives.push(quoted(text));
             }
         }
+        if !self.negated {
+            for cp in 0x00..0x20u32 {
+                if !matches!(cp, 0x08 | 0x09 | 0x0A | 0x0C | 0x0D) && holds(cp) {
+                    alternatives.push(quoted(&format!("\\u{cp:04x}")));
+                }
+            }
+        }
         let mut class = String::from("[");
         if self.negated {
             class.push('^');
