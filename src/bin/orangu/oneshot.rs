@@ -246,6 +246,25 @@ fn ask_tool_approval(
     tools: &ToolExecutor,
 ) -> orangu::session::ToolApproval {
     use orangu::session::ToolApproval;
+    let servers = tools.agent_servers_to_approve(tool_call);
+    if let Some(first) = servers.first() {
+        eprintln!(
+            "\nThe project agent {} would start these MCP servers:",
+            first.agent
+        );
+        for request in &servers {
+            eprintln!("  {}: {}", request.server, request.command_line);
+        }
+        eprint!("Start them? y = yes, for this session; n = run the agent without them: ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        return if answer.trim().to_ascii_lowercase().starts_with('y') {
+            ToolApproval::Allow
+        } else {
+            ToolApproval::Deny(None)
+        };
+    }
     let name = &tool_call.function.name;
     let server = tools
         .mcp_route(name)

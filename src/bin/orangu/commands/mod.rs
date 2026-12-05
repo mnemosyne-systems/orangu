@@ -752,17 +752,17 @@ pub enum LocalCommand<'a> {
     GraphDiff,
 }
 
-/// `/mcp` manages running HTTP MCP endpoints in the active `orangu.conf`.
+/// `/mcp` manages the MCP servers in the active `orangu.conf`.
 pub enum McpSubcommand<'a> {
     Status,
     Refresh,
     Add {
         name: Cow<'a, str>,
-        endpoint: Cow<'a, str>,
+        transport: orangu::config::McpTransport,
     },
     Modify {
         name: Cow<'a, str>,
-        endpoint: Cow<'a, str>,
+        transport: orangu::config::McpTransport,
     },
     Usage,
 }

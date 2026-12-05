@@ -1876,8 +1876,8 @@ pub(crate) fn handle_command(
                     ))),
                 }
             }
-            McpSubcommand::Add { name, endpoint } => {
-                orangu::config::add_mcp_server(config_path, &name, &endpoint)
+            McpSubcommand::Add { name, transport } => {
+                orangu::config::add_mcp_server(config_path, &name, &transport)
                     .and_then(|_| orangu::config::load_client_configuration(config_path))
                     .map(|config| {
                         tools.refresh_mcp(&config.mcp_servers);
@@ -1891,8 +1891,8 @@ pub(crate) fn handle_command(
                         )))
                     })
             }
-            McpSubcommand::Modify { name, endpoint } => {
-                orangu::config::modify_mcp_server(config_path, &name, &endpoint)
+            McpSubcommand::Modify { name, transport } => {
+                orangu::config::modify_mcp_server(config_path, &name, &transport)
                     .and_then(|_| orangu::config::load_client_configuration(config_path))
                     .map(|config| {
                         tools.refresh_mcp(&config.mcp_servers);

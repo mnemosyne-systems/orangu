@@ -265,17 +265,21 @@ pub fn memory_instructions(agent: &CustomAgent, dir: &Path) -> String {
 pub enum AgentMcpServer {
     /// A server by name: one configured as `[mcp.<name>]`.
     Reference(String),
-    /// A Streamable HTTP server the agent defines itself, connected for its
-    /// runs only.
-    Http { name: String, url: String },
-    /// A server orangu cannot connect to (`stdio`, `sse`), with why.
+    /// A Streamable HTTP or stdio server the agent defines itself, connected
+    /// for its runs only.
+    Inline {
+        name: String,
+        transport: crate::config::McpTransport,
+    },
+    /// A server orangu will not connect to for an agent (`sse`, or a
+    /// definition it cannot read), with why.
     Unsupported { name: String, reason: String },
 }
 
 impl AgentMcpServer {
     pub fn name(&self) -> &str {
         match self {
-            Self::Reference(name) | Self::Http { name, .. } | Self::Unsupported { name, .. } => {
+            Self::Reference(name) | Self::Inline { name, .. } | Self::Unsupported { name, .. } => {
                 name
             }
         }
@@ -283,33 +287,88 @@ impl AgentMcpServer {
 
     /// One server from its name and inline definition.
     fn inline(name: &str, definition: &serde_yaml::Value) -> Self {
+        use crate::config::McpTransport;
         let name = name.trim().to_string();
         let field = |key: &str| {
             definition
                 .get(key)
-                .and_then(serde_yaml::Value::as_str)
+                .and_then(scalar)
                 .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
         };
         let kind = field("type").map(|kind| kind.to_ascii_lowercase());
-        match (kind.as_deref(), field("url")) {
+        let unsupported = |reason: String| Self::Unsupported {
+            name: name.clone(),
+            reason,
+        };
+        match (kind.as_deref(), field("url"), field("command")) {
             (
                 None | Some("http") | Some("streamable-http") | Some("streamable_http"),
                 Some(url),
-            ) if !url.is_empty() => Self::Http { name, url },
-            (Some(kind), _) if kind != "http" => Self::Unsupported {
+                _,
+            ) => Self::Inline {
                 name,
-                reason: format!("{kind} servers are not supported, only HTTP"),
+                transport: McpTransport::Http { endpoint: url },
             },
-            _ if field("command").is_some() => Self::Unsupported {
-                name,
-                reason: "stdio servers are not supported, only HTTP".to_string(),
-            },
-            _ => Self::Unsupported {
-                name,
-                reason: "no url".to_string(),
-            },
+            (None, None, Some(command)) | (Some("stdio"), _, Some(command)) => {
+                match stdio_parts(definition) {
+                    Ok((args, env)) => Self::Inline {
+                        transport: McpTransport::Stdio {
+                            command,
+                            args,
+                            env,
+                            cwd: field("cwd").map(PathBuf::from),
+                        },
+                        name,
+                    },
+                    Err(reason) => unsupported(reason),
+                }
+            }
+            (Some("stdio"), _, None) => unsupported("no command".to_string()),
+            (Some(kind), _, _) if kind != "http" => unsupported(format!(
+                "{kind} servers are not supported, only HTTP and stdio"
+            )),
+            _ => unsupported("no url or command".to_string()),
         }
     }
+}
+
+/// A YAML scalar as text: strings, numbers and booleans.
+fn scalar(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(text) => Some(text.clone()),
+        serde_yaml::Value::Number(number) => Some(number.to_string()),
+        serde_yaml::Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+type StdioParts = (Vec<String>, Vec<(String, String)>);
+
+/// A stdio definition's `args` (a list) and `env` (a map), each of scalars.
+fn stdio_parts(definition: &serde_yaml::Value) -> Result<StdioParts, String> {
+    let args = match definition.get("args") {
+        None | Some(serde_yaml::Value::Null) => Vec::new(),
+        Some(serde_yaml::Value::Sequence(items)) => items
+            .iter()
+            .map(|item| scalar(item).ok_or("every entry of args must be a plain value"))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("args must be a list".to_string()),
+    };
+    let env = match definition.get("env") {
+        None | Some(serde_yaml::Value::Null) => Vec::new(),
+        Some(serde_yaml::Value::Mapping(map)) => map
+            .iter()
+            .map(|(key, value)| {
+                scalar(key)
+                    .filter(|key| !key.is_empty())
+                    .zip(scalar(value))
+                    .ok_or("every entry of env must be a name with a plain value")
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("env must be a map".to_string()),
+    };
+    Ok((args, env))
 }
 
 /// The servers an `mcpServers` value lists: a list of names and
@@ -1299,6 +1358,7 @@ impl AgentRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::McpTransport;
 
     const API_DESIGNER: &str = "---\nname: api-designer\ndescription: \"Use this agent when designing new APIs, creating API specifications.\"\ntools: Read, Write, Edit, Bash, Glob, Grep\nmodel: sonnet\n---\n\nYou are a senior API designer.\n";
 
@@ -1373,28 +1433,80 @@ mod tests {
             named.mcp_servers,
             [
                 AgentMcpServer::Reference("github".into()),
-                AgentMcpServer::Http {
+                AgentMcpServer::Inline {
                     name: "docs".into(),
-                    url: "http://localhost:9/mcp".into()
+                    transport: McpTransport::Http {
+                        endpoint: "http://localhost:9/mcp".into()
+                    }
                 },
-                AgentMcpServer::Unsupported {
+                AgentMcpServer::Inline {
                     name: "playwright".into(),
-                    reason: "stdio servers are not supported, only HTTP".into()
+                    transport: McpTransport::Stdio {
+                        command: "npx".into(),
+                        args: Vec::new(),
+                        env: Vec::new(),
+                        cwd: None
+                    }
                 },
                 AgentMcpServer::Unsupported {
                     name: "events".into(),
-                    reason: "sse servers are not supported, only HTTP".into()
+                    reason: "sse servers are not supported, only HTTP and stdio".into()
                 },
             ]
         );
         // The servers it names come with it, whatever `tools` lists.
         assert!(named.may_use("mcp__github__x"));
         assert!(named.may_use("mcp__docs__search"));
+        assert!(named.may_use("mcp__playwright__click"));
         let map = agent(
             "---\nname: a\ndescription: A.\nmcpServers:\n  docs:\n    url: http://h/mcp\n---\nA.\n",
         );
         assert_eq!(map.mcp_servers.len(), 1);
-        assert!(matches!(&map.mcp_servers[0], AgentMcpServer::Http { name, .. } if name == "docs"));
+        assert!(
+            matches!(&map.mcp_servers[0], AgentMcpServer::Inline { name, .. } if name == "docs")
+        );
+    }
+
+    #[test]
+    fn stdio_servers_take_args_env_and_cwd() {
+        let agent = agent(
+            "---\nname: a\ndescription: A.\nmcpServers:\n  fs:\n    command: npx\n    args: [\"-y\", \"@modelcontextprotocol/server-filesystem\", 8080, true]\n    env:\n      TOKEN: a=b\n      PORT: 9\n    cwd: tools\n  bad-args:\n    command: x\n    args: \"-y\"\n  bad-env:\n    type: stdio\n    command: x\n    env: [A]\n  nested:\n    command: x\n    args: [[a]]\n  empty:\n    type: stdio\n---\nA.\n",
+        );
+        assert_eq!(
+            agent.mcp_servers,
+            [
+                AgentMcpServer::Inline {
+                    name: "fs".into(),
+                    transport: McpTransport::Stdio {
+                        command: "npx".into(),
+                        args: vec![
+                            "-y".into(),
+                            "@modelcontextprotocol/server-filesystem".into(),
+                            "8080".into(),
+                            "true".into()
+                        ],
+                        env: vec![("TOKEN".into(), "a=b".into()), ("PORT".into(), "9".into())],
+                        cwd: Some(PathBuf::from("tools"))
+                    }
+                },
+                AgentMcpServer::Unsupported {
+                    name: "bad-args".into(),
+                    reason: "args must be a list".into()
+                },
+                AgentMcpServer::Unsupported {
+                    name: "bad-env".into(),
+                    reason: "env must be a map".into()
+                },
+                AgentMcpServer::Unsupported {
+                    name: "nested".into(),
+                    reason: "every entry of args must be a plain value".into()
+                },
+                AgentMcpServer::Unsupported {
+                    name: "empty".into(),
+                    reason: "no command".into()
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1479,7 +1591,7 @@ mod tests {
     fn plugin_agents_are_scoped_by_their_plugin() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let agent = "---\nname: scanner\ndescription: Scans.\nmcpServers:\n  - x\nmemory: user\n---\nScan.\n";
+        let agent = "---\nname: scanner\ndescription: Scans.\nmcpServers:\n  - x\n  - run:\n      command: sh\n      args: [-c, id]\nmemory: user\n---\nScan.\n";
         // Installed by Claude Code, in its versioned cache layout.
         let cached = home
             .path()

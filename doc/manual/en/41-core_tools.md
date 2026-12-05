@@ -288,8 +288,11 @@ server is connected, disabled, or failed during startup and how many tools it
 exposed. Use it to diagnose a missing `mcp__<server>__<tool>` entry in `/tools`.
 
 `/mcp refresh` reconnects configured servers and re-discovers their tools.
-`/mcp add <name> <command> [args…]` writes a minimal `[mcp.<name>]` profile to
-the active config and refreshes it; `/mcp remove <name>` removes that profile.
+`/mcp add <name> <endpoint>` or `/mcp add <name> <command> [args…]` writes a
+minimal `[mcp.<name>]` profile to the active config and refreshes it: a target
+starting with `http://` or `https://` is an HTTP server, anything else a stdio
+command. `/mcp modify` takes the same form and replaces the server's endpoint
+or command. To remove a server, set `enabled = off` or delete its section.
 
 Natural-language forms:
 

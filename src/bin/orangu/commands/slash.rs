@@ -210,29 +210,23 @@ pub fn parse_slash_command(input: &str) -> Option<LocalCommand<'_>> {
                 if args.eq_ignore_ascii_case("refresh") {
                     return Some(LocalCommand::Mcp(McpSubcommand::Refresh));
                 }
+                let server = |rest: &str| {
+                    let words = shell_words(rest).ok()?;
+                    let (name, target) = words.split_first()?;
+                    let transport = orangu::config::McpTransport::from_words(target).ok()?;
+                    Some((Cow::Owned(name.clone()), transport))
+                };
                 if let Some(rest) = args.strip_prefix("add ") {
-                    let mut words = rest.split_whitespace();
-                    return Some(match (words.next(), words.next()) {
-                        (Some(name), Some(endpoint)) if words.next().is_none() => {
-                            LocalCommand::Mcp(McpSubcommand::Add {
-                                name: Cow::Borrowed(name),
-                                endpoint: Cow::Borrowed(endpoint),
-                            })
-                        }
-                        _ => LocalCommand::Mcp(McpSubcommand::Usage),
-                    });
+                    return Some(LocalCommand::Mcp(match server(rest) {
+                        Some((name, transport)) => McpSubcommand::Add { name, transport },
+                        None => McpSubcommand::Usage,
+                    }));
                 }
                 if let Some(rest) = args.strip_prefix("modify ") {
-                    let mut words = rest.split_whitespace();
-                    return Some(match (words.next(), words.next()) {
-                        (Some(name), Some(endpoint)) if words.next().is_none() => {
-                            LocalCommand::Mcp(McpSubcommand::Modify {
-                                name: Cow::Borrowed(name),
-                                endpoint: Cow::Borrowed(endpoint),
-                            })
-                        }
-                        _ => LocalCommand::Mcp(McpSubcommand::Usage),
-                    });
+                    return Some(LocalCommand::Mcp(match server(rest) {
+                        Some((name, transport)) => McpSubcommand::Modify { name, transport },
+                        None => McpSubcommand::Usage,
+                    }));
                 }
                 return Some(LocalCommand::Mcp(McpSubcommand::Usage));
             }

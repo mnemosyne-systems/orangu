@@ -378,20 +378,30 @@ It ships with `orangu-server` sections and a 30-minute timeout suitable for loca
 
 ## MCP servers
 
-Use a `[mcp.<name>]` section, or set `mcp = true` in a section, for an
-already-running Streamable HTTP MCP service. The endpoint normally ends in
-`/mcp`.
+Use a `[mcp.<name>]` section for an already-running Streamable HTTP MCP
+service (`endpoint`, which normally ends in `/mcp`) or for a stdio server that
+orangu starts itself (`command`). Setting `mcp = true` in a section is a
+shortcut for an HTTP service.
 
 ```ini
 [mcp.weather]
 endpoint = http://localhost:9000/mcp
 timeout = 30
 approval_mode = writes
+
+[mcp.files]
+command = npx
+args = -y @modelcontextprotocol/server-filesystem .
+approval_mode = writes
 ```
 
 | Key | Required | Description |
 | :-- | :-- | :-- |
-| `endpoint` | Yes | Streamable HTTP URL of the running service, normally ending in `/mcp` |
+| `endpoint` | One of `endpoint` or `command` | Streamable HTTP URL of the running service, normally ending in `/mcp` |
+| `command` | One of `endpoint` or `command` | Program to start as a stdio server, such as `npx`, `uvx` or `docker`. On Windows, `.cmd` shims such as `npx.cmd` are found on `PATH` |
+| `args` | No | Arguments for `command`, separated by spaces. `"…"` or `'…'` keeps spaces in one argument; a backslash is literal, so Windows paths need no escaping |
+| `env` | No | Variables for `command`, as `KEY=value` words added to orangu's own environment |
+| `cwd` | No | Directory to start `command` in, relative to the workspace. Defaults to the workspace |
 | `mcp` | Only for the shortcut form | Set to `on` in a section that is not named `mcp.<name>` to read that section as an MCP service too. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `timeout` | No | Seconds allowed for initialization, tool discovery, and tool calls alike. Defaults to `30`, and supplies the default for the two keys below |
 | `startup_timeout` | No | Seconds for connection and tool discovery alone. Defaults to `timeout`. Must be greater than zero |
@@ -406,6 +416,18 @@ The section name after `mcp.` is the service name used in the
 `mcp__<server>__<tool>` prefix, and it accepts ASCII letters, digits, `_` and
 `-`. Configuring the same name twice — once as `[mcp.<name>]` and once through
 the `mcp = on` shortcut — is a startup error.
+
+A stdio server is started when the workspace opens and runs in its own
+process group (Unix) or job object (Windows). orangu ends the whole process
+tree when it reconnects, refreshes, restarts or exits, and writes the server's
+stderr to its log. `args`, `env` and `cwd` are only valid with `command`, and
+the `mcp = on` shortcut is for HTTP servers only. `orangu-server` takes HTTP
+MCP servers only, and refuses stdio ones in its configuration, console and API.
+
+A custom agent can also define a stdio server of its own in its `mcpServers`
+(`command`, `args`, `env`, `cwd`), started only while it runs. orangu asks
+before starting one from an agent file in the workspace, and never starts it
+where nobody can be asked; see **Custom agents** in the Tools chapter.
 
 `approval_mode` controls MCP execution: `auto` runs tools directly, `prompt`
 asks for each call, `writes` asks unless the MCP tool declares `readOnlyHint`,
