@@ -254,6 +254,95 @@ struct ShellCommandResult {
     stderr: String,
 }
 
+/// A running shell command and everything it started. Killed when it is
+/// dropped before it finished, which is what happens on a timeout and when a
+/// turn is cancelled with the tool still running.
+struct ProcessTree(Option<u32>);
+
+impl ProcessTree {
+    /// The command finished on its own; leave it be.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_tree(pid: u32) {
+    // The command leads its own process group; take all of it.
+    // SAFETY: signalling a process group we created; no memory is shared
+    // with it.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Read a child's pipe into a buffer as it arrives, so what was printed is
+/// still there if the command has to be stopped.
+fn drain_pipe<R>(pipe: Option<R>) -> (Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&buf);
+    let task = tokio::spawn(async move {
+        let Some(mut pipe) = pipe else {
+            return;
+        };
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+        }
+    });
+    (buf, task)
+}
+
+/// The error for a command that ran out of time, with what it printed first.
+fn timed_out(timeout: Duration, stdout: &Mutex<Vec<u8>>, stderr: &Mutex<Vec<u8>>) -> anyhow::Error {
+    let mut message = format!(
+        "command timed out after {timeout:?}; it was stopped, along with everything it started"
+    );
+    for (name, buf) in [("stdout", stdout), ("stderr", stderr)] {
+        let bytes = buf.lock().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.trim().is_empty() {
+            message.push_str(&format!(
+                "\n{name} before the timeout:\n{}",
+                truncate_text(&text, 20_000)
+            ));
+        }
+    }
+    anyhow!(message)
+}
+
 impl ToolExecutor {
     pub fn new(workspace: &Path) -> Self {
         Self::with_config(workspace, true, 300, 20, None)
@@ -2317,18 +2406,56 @@ impl ToolExecutor {
         // `bash -lc` on Unix, PowerShell on Windows — see
         // `crate::shell::command_parts` for why each.
         let (program, shell_args) = crate::shell::command_parts();
-        let mut child = Command::new(program);
-        child
+        let mut command = Command::new(program);
+        command
             .args(shell_args)
             .arg(&args.command)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // Its own process group, so a timeout or a cancelled turn can stop
+        // everything the command started, not just the shell.
+        #[cfg(unix)]
+        command.process_group(0);
 
-        let output = tokio::time::timeout(timeout, child.output())
-            .await
-            .map_err(|_| anyhow!("command timed out after {:?}", timeout))??;
+        let mut child = command.spawn()?;
+        let mut tree = ProcessTree(child.id());
+        let (stdout_buf, mut stdout_task) = drain_pipe(child.stdout.take());
+        let (stderr_buf, mut stderr_task) = drain_pipe(child.stderr.take());
+
+        let finished = tokio::time::timeout(timeout, async {
+            let status = child.wait().await?;
+            let _ = (&mut stdout_task).await;
+            let _ = (&mut stderr_task).await;
+            Ok::<_, std::io::Error>(status)
+        })
+        .await;
+        let status = match finished {
+            Ok(status) => {
+                tree.disarm();
+                status?
+            }
+            Err(_) => {
+                tree.kill();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                // The pipes close once the tree is gone; give the readers a
+                // moment to hand over what was already written.
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                })
+                .await;
+                return Err(timed_out(timeout, &stdout_buf, &stderr_buf));
+            }
+        };
+        let output = std::process::Output {
+            status,
+            stdout: std::mem::take(&mut *stdout_buf.lock().unwrap()),
+            stderr: std::mem::take(&mut *stderr_buf.lock().unwrap()),
+        };
 
         let stdout_raw = String::from_utf8_lossy(&output.stdout);
         let stderr_raw = String::from_utf8_lossy(&output.stderr);
@@ -3197,6 +3324,56 @@ mod tests {
         assert!(rendered.contains("test a ... ok"));
         assert!(rendered.contains("test b ... ok"));
         assert!(!rendered.contains("tests passed"));
+    }
+
+    /// A command that writes `marker.txt` four seconds in, from a grandchild:
+    /// killing only the shell would leave it running.
+    fn late_marker_command() -> &'static str {
+        #[cfg(unix)]
+        {
+            "echo before; bash -c 'sleep 4; echo late > marker.txt'; true"
+        }
+        #[cfg(windows)]
+        {
+            "echo before; cmd /c \"ping -n 5 127.0.0.1 >nul & echo late> marker.txt\"; $null"
+        }
+    }
+
+    #[tokio::test]
+    async fn run_shell_command_timeout_stops_everything_the_command_started() {
+        let workspace = tempfile::tempdir().unwrap();
+        let executor = ToolExecutor::new(workspace.path());
+        let mut args = Map::new();
+        args.insert("command".into(), json!(late_marker_command()));
+        args.insert("timeout_seconds".into(), json!(2));
+
+        let err = executor
+            .run_shell_command(&args)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out after 2s"), "{err}");
+        // What it printed before the timeout comes back with the error.
+        assert!(err.contains("stdout before the timeout:\nbefore"), "{err}");
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!workspace.path().join("marker.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_shell_command_stops_everything_the_command_started() {
+        let workspace = tempfile::tempdir().unwrap();
+        let executor = ToolExecutor::new(workspace.path());
+        let mut args = Map::new();
+        args.insert("command".into(), json!(late_marker_command()));
+
+        // Esc Esc drops the tool future while the command is still running.
+        let cancelled =
+            tokio::time::timeout(Duration::from_secs(2), executor.run_shell_command(&args)).await;
+        assert!(cancelled.is_err());
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!workspace.path().join("marker.txt").exists());
     }
 
     #[test]
