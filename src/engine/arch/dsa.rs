@@ -102,6 +102,8 @@ struct DsaLayer {
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     shape: usize,
+    /// [`LayerPlan::kv_source`].
+    kv_source: usize,
     mla: MlaLayer,
     /// `Some` on a layer that scores positions itself.
     indexer: Option<Indexer>,
@@ -136,6 +138,8 @@ pub struct DsaModel {
     /// `final_logit_softcapping` — `x -> cap * tanh(x / cap)` on the logits.
     softcap: Option<f32>,
     kv_dims: Vec<(usize, usize)>,
+    /// The layer that writes each of [`Self::kv_dims`]' slots.
+    slot_owner: Vec<usize>,
     layers: Vec<DsaLayer>,
 }
 
@@ -196,6 +200,7 @@ impl DsaModel {
         let n_expert = loaded.metadata_u64("expert_count").map(|n| n as usize);
 
         let mut kv_dims: Vec<(usize, usize)> = Vec::new();
+        let mut slot_owner = Vec::new();
         // Each layer's own cache slot, so a reading layer can name its
         // source's.
         let mut own_slot = vec![usize::MAX; plans.len()];
@@ -211,6 +216,7 @@ impl DsaModel {
             };
             let mla = if plan.kv_source == i {
                 kv_dims.push((shape.mla.kv_row, 1));
+                slot_owner.push(i);
                 own_slot[i] = kv_dims.len() - 1;
                 MlaLayer::load(loaded, i, &shape.mla, own_slot[i])?
             } else {
@@ -218,6 +224,7 @@ impl DsaModel {
             };
             let indexer = if plan.scores {
                 kv_dims.push((shape.indexer.head_size, 1));
+                slot_owner.push(i);
                 let slot = kv_dims.len() - 1;
                 // Per token, not pooled: there is no pooled-key slot to
                 // name, so the argument is never read.
@@ -229,6 +236,7 @@ impl DsaModel {
                 attn_norm: get("attn_norm.weight")?,
                 ffn_norm: get("ffn_norm.weight")?,
                 shape: plan.shape,
+                kv_source: plan.kv_source,
                 mla,
                 indexer,
                 ffn: LayerFfn::load(loaded, i, plan.dense, n_expert)?,
@@ -247,8 +255,56 @@ impl DsaModel {
                 .metadata_f32("final_logit_softcapping")
                 .filter(|c| *c != 0.0),
             kv_dims,
+            slot_owner,
             layers,
         })
+    }
+
+    /// The residual stream entering the first layer: `[n_tokens, n_embd]`.
+    fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let n_embd = self.config.n_embd;
+        let mut x = vec![0f32; tokens.len() * n_embd];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let tok = tok as usize;
+            anyhow::ensure!(
+                tok < self.config.n_vocab,
+                "token id {tok} is out of vocab range"
+            );
+            x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
+        }
+        Ok(x)
+    }
+
+    /// Layers `layers` over `x`, the residual stream of `n_tokens` rows
+    /// entering the first of them. The range must start on a layer that
+    /// scores: the selection a later layer reuses is not carried in.
+    fn run_range(
+        &self,
+        cache: &mut KvCache,
+        mut x: Vec<f32>,
+        n_tokens: usize,
+        start_pos: usize,
+        layers: std::ops::Range<usize>,
+    ) -> Result<Vec<f32>> {
+        let n_embd = self.config.n_embd;
+        anyhow::ensure!(
+            x.len() == n_tokens * n_embd,
+            "hidden state holds {} values, expected {n_tokens} rows of {n_embd}",
+            x.len()
+        );
+        let mut seqs = Seqs::One { cache, start_pos };
+        let mut scratch = LayerScratch::default();
+        for il in layers.start..layers.end.min(self.layers.len()) {
+            self.forward_layer(
+                il,
+                &self.layers[il],
+                &mut seqs,
+                &mut x,
+                n_tokens,
+                &mut scratch,
+            )?;
+        }
+        Ok(x)
     }
 
     /// Runs `tokens` through every trunk layer and returns each one's final
@@ -260,30 +316,20 @@ impl DsaModel {
         start_pos: usize,
     ) -> Result<Vec<f32>> {
         let n_tokens = tokens.len();
-        let n_embd = self.config.n_embd;
-        let mut x = vec![0f32; n_tokens * n_embd];
-        for (t, &tok) in tokens.iter().enumerate() {
-            let tok = tok as usize;
-            anyhow::ensure!(
-                tok < self.config.n_vocab,
-                "token id {tok} is out of vocab range"
-            );
-            x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
-        }
+        let x = self.token_embeddings(tokens)?;
+        let mut x = self.run_range(cache, x, n_tokens, start_pos, 0..self.layers.len())?;
+        self.norm_rows(&mut x, n_tokens);
+        Ok(x)
+    }
 
-        let mut seqs = Seqs::One { cache, start_pos };
-        let mut scratch = LayerScratch::default();
-        for (il, layer) in self.layers.iter().enumerate() {
-            self.forward_layer(il, layer, &mut seqs, &mut x, n_tokens, &mut scratch)?;
-        }
+    fn norm_rows(&self, x: &mut [f32], n_rows: usize) {
         tensor::rmsnorm_inplace(
-            &mut x,
+            x,
             &self.output_norm,
-            n_tokens,
-            n_embd,
+            n_rows,
+            self.config.n_embd,
             self.config.rms_eps,
         );
-        Ok(x)
     }
 
     fn forward_layer(
@@ -383,6 +429,68 @@ impl ModelForward for DsaModel {
 
     fn new_kv_cache(&self, capacity: usize) -> KvCache {
         KvCache::new_with_strided_dims(capacity, &self.kv_dims)
+    }
+
+    /// Each layer keeps its own state — its latent rows if it writes them,
+    /// its indexer keys if it scores — and passes on only the residual
+    /// stream, so a cut is exact wherever [`Self::split_allowed`] permits
+    /// one.
+    fn supports_layer_split(&self) -> bool {
+        true
+    }
+
+    /// A node must start on a layer that scores, since the selection a
+    /// non-scoring layer reuses stays behind, and no layer from the cut on
+    /// may read latent rows a layer before it writes.
+    fn split_allowed(&self, at: usize) -> bool {
+        let Some(first) = self.layers.get(at) else {
+            return true;
+        };
+        first.indexer.is_some() && self.layers[at..].iter().all(|l| l.kv_source >= at)
+    }
+
+    fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
+        let dims: Vec<(usize, usize)> = self
+            .kv_dims
+            .iter()
+            .zip(&self.slot_owner)
+            .map(|(&(dim, stride), il)| (if layers.contains(il) { dim } else { 0 }, stride))
+            .collect();
+        KvCache::new_with_strided_dims(capacity, &dims)
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.token_embeddings(tokens)
+    }
+
+    fn forward_layers(
+        &self,
+        cache: &mut KvCache,
+        hidden: Vec<f32>,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        self.run_range(cache, hidden, tokens.len(), start_pos, layers)
+    }
+
+    fn final_norm(&self, hidden: &mut [f32], n_rows: usize) -> Result<()> {
+        anyhow::ensure!(
+            hidden.len() == n_rows * self.config.n_embd,
+            "hidden state holds {} values, expected {n_rows} rows of {}",
+            hidden.len(),
+            self.config.n_embd
+        );
+        self.norm_rows(hidden, n_rows);
+        Ok(())
+    }
+
+    fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
+        let mut x = hidden.to_vec();
+        self.final_norm(&mut x, n_rows)?;
+        Ok(x.chunks_exact(self.config.n_embd)
+            .map(|h| self.logits(h))
+            .collect())
     }
 
     fn forward(
