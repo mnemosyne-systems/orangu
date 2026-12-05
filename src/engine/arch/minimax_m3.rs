@@ -321,25 +321,50 @@ impl MinimaxM3Model {
         tokens: &[u32],
         observe: &mut dyn FnMut(usize, &[f32]),
     ) -> Result<Vec<f32>> {
-        let cfg = &self.config;
-        let n_tokens = tokens.len();
-        let n_embd = cfg.n_embd;
-        let eps = cfg.rms_eps;
-        let _clock = super::hold_clock_for_step(self.backend.as_ref(), n_tokens);
-        let _ops = super::OpSpan::open(self.backend.as_ref(), seqs.pos(0));
+        let x = self.token_embeddings(tokens)?;
+        self.run_range(seqs, x, tokens.len(), 0..self.layers.len(), observe)
+    }
 
-        let mut x = vec![0f32; n_tokens * n_embd];
+    /// The residual stream entering the first layer: `[n_tokens, n_embd]`.
+    fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let cfg = &self.config;
+        let n_embd = cfg.n_embd;
+        let mut x = vec![0f32; tokens.len() * n_embd];
         for (t, &tok) in tokens.iter().enumerate() {
             let tok = tok as usize;
             anyhow::ensure!(tok < cfg.n_vocab, "token id {tok} is out of vocab range");
             x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
         }
+        Ok(x)
+    }
+
+    /// Layers `layers` over `x`, the residual stream of `n_tokens` rows
+    /// entering the first of them.
+    fn run_range(
+        &self,
+        seqs: &mut Seqs<'_, '_>,
+        mut x: Vec<f32>,
+        n_tokens: usize,
+        layers: std::ops::Range<usize>,
+        observe: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<Vec<f32>> {
+        let cfg = &self.config;
+        let n_embd = cfg.n_embd;
+        let eps = cfg.rms_eps;
+        anyhow::ensure!(
+            x.len() == n_tokens * n_embd,
+            "hidden state holds {} values, expected {n_tokens} rows of {n_embd}",
+            x.len()
+        );
+        let _clock = super::hold_clock_for_step(self.backend.as_ref(), n_tokens);
+        let _ops = super::OpSpan::open(self.backend.as_ref(), seqs.pos(0));
 
         let runs = runs_of(seqs, n_tokens);
         let mut normed: Vec<f32> = Vec::new();
         let mut ffn_out: Vec<f32> = Vec::new();
         let mut scratch = FfnScratch::default();
-        for (il, layer) in self.layers.iter().enumerate() {
+        for il in layers.start..layers.end.min(self.layers.len()) {
+            let layer = &self.layers[il];
             tensor::rmsnorm_into(&mut normed, &x, &layer.attn_norm, n_tokens, n_embd, eps);
             let attn = self.attention(layer, seqs, &runs, il, &normed, n_tokens);
             tensor::add_inplace(&mut x, &attn);
@@ -660,6 +685,78 @@ impl ModelForward for MinimaxM3Model {
 
     fn new_kv_cache(&self, capacity: usize) -> KvCache {
         KvCache::new_with_dims(capacity, &self.kv_dims)
+    }
+
+    /// Each layer keeps its own rows, and a sparse layer its indexer keys
+    /// too, and passes on only the residual stream, so any cut is exact.
+    fn supports_layer_split(&self) -> bool {
+        true
+    }
+
+    /// The whole model's layout, the attention slots and then the indexer
+    /// slots, with nothing allocated for the layers outside `layers`.
+    fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
+        let mut dims = self.kv_dims.clone();
+        for (il, layer) in self.layers.iter().enumerate() {
+            if !layers.contains(&il) {
+                dims[il] = 0;
+                if let Some(idx) = &layer.indexer {
+                    dims[idx.cache_slot] = 0;
+                }
+            }
+        }
+        KvCache::new_with_dims(capacity, &dims)
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.token_embeddings(tokens)
+    }
+
+    fn forward_layers(
+        &self,
+        cache: &mut KvCache,
+        hidden: Vec<f32>,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        self.run_range(
+            &mut Seqs::One { cache, start_pos },
+            hidden,
+            tokens.len(),
+            layers,
+            &mut |_, _| {},
+        )
+    }
+
+    fn final_norm(&self, hidden: &mut [f32], n_rows: usize) -> Result<()> {
+        let n_embd = self.config.n_embd;
+        anyhow::ensure!(
+            hidden.len() == n_rows * n_embd,
+            "hidden state holds {} values, expected {n_rows} rows of {n_embd}",
+            hidden.len()
+        );
+        tensor::rmsnorm_inplace(
+            hidden,
+            &self.output_norm,
+            n_rows,
+            n_embd,
+            self.config.rms_eps,
+        );
+        Ok(())
+    }
+
+    fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
+        let n_embd = self.config.n_embd;
+        anyhow::ensure!(
+            hidden.len() == n_rows * n_embd,
+            "hidden state holds {} values, expected {n_rows} rows of {n_embd}",
+            hidden.len()
+        );
+        Ok(hidden
+            .chunks_exact(n_embd)
+            .map(|row| self.project(&mut row.to_vec(), 1))
+            .collect())
     }
 
     fn forward(
@@ -1318,6 +1415,32 @@ mod synthetic_tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(worst < 1e-3, "chunked prefill differs by {worst}");
+    }
+
+    /// Any cut gives the whole model's logits, with a prompt and decode
+    /// steps that MSA selects over.
+    #[test]
+    fn the_pieces_compute_what_one_pass_does_at_every_split() {
+        let model = synthetic_model();
+        let tokens: Vec<u32> = (0..20u32).map(|i| 100 + (i * 53) % 2000).collect();
+        let cuts = super::super::split_checks::check_every_split(&model, &tokens, 13);
+        assert_eq!(cuts, vec![1, 2]);
+    }
+
+    /// A slice's cache holds its own layers' rows and indexer keys and
+    /// nothing for the others.
+    #[test]
+    fn a_slice_cache_holds_only_its_own_slots() {
+        let model = synthetic_model();
+        let widths = |layers| -> Vec<usize> {
+            let cache = model.new_kv_cache_for_layers(layers, 8);
+            cache.layers.iter().map(|l| l.kv_dim()).collect()
+        };
+        let row = (KV_HEADS * HEAD_DIM) as usize;
+        let key = IDX_DIM as usize;
+        assert_eq!(widths(0..3), [row, row, row, key, key]);
+        assert_eq!(widths(1..2), [0, row, 0, key, 0]);
+        assert_eq!(widths(2..3), [0, 0, row, 0, key]);
     }
 }
 
