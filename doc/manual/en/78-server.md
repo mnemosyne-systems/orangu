@@ -2342,7 +2342,7 @@ was asked — the CLI flag, or under `--daemon` the config's `role` key —
 refusing a conflict in either direction. The startup picker
 (`select_model_interactively`) draws the table in one of four
 `model_spec::Dimming` modes — `ImageModels` under `--image`, `VideoModels`
-under `--video`, `AudioModels` under `--audio`, `TextModels` under any
+under `--video`, `AudioModels` under `role = audio`, `TextModels` under any
 other flag, `Unsupported` with none — from `ModelSupport::image`,
 `ModelSupport::video` and `ModelSupport::audio`,
 and refuses a greyed row; `--init` reads the same column to answer its own
@@ -2768,7 +2768,7 @@ Its role is `config::Role::Audio`, fixed by the model exactly as
 `Role::Image` and `Role::Video` are: `Role::required_by` names it for
 `qwen3tts`, `Role::fixed_by_model` covers all three,
 `main::fix_role_for_model` refuses a conflict either way, the picker lists
-only the rows `model_spec::Dimming::AudioModels` selects under `--audio` (from
+only the rows `model_spec::Dimming::AudioModels` selects under `role = audio` (from
 `ModelSupport::audio`), and `--init` answers `role: audio` on its own and
 asks no keys of its own. `bundle` refuses it before the copy, and
 `prepare_audio` refuses an embedded model in case one reaches it.
@@ -2832,6 +2832,15 @@ player. All three build the request through `http::audio::build_request`,
 against `Pipeline::defaults()`; `http::audio::props_json` is the `audio`
 object of `/props` and `/api/props`, and `apply_settings` its `POST`.
 `http::audio::log_speech` writes the `[audio] … of speech` line.
+
+`http::transcriptions` is `/v1/audio/transcriptions`: the multipart form
+read into a `Form`, checked into a request (`check`), transcribed by
+`engine::speech::Served` on a blocking thread, one at a time, and
+answered as `json`, `text` or `verbose_json` (`render`). The speech
+model is `Engine::speech`, the served model when it hears or
+`[orangu-server].speech` beside it, as `Engine::audio` is the served
+`qwen3tts` model or `[orangu-server].tts`. Text endpoints are refused
+by the `audio` role, not by either being loaded.
 
 **What is verified, and what is not.** The unit tests pin the pieces: the
 rotary embedding, the codec transformer's sliding window and causal
@@ -4608,7 +4617,7 @@ already has, not a crashed server.
 ### The startup banner's `Mode` row
 
 `Mode` names which of `--all`/`--code`/`--review`/`--explorer`/`--embedding`/
-`--image`/`--video`/`--audio` this process came up as (`image` whenever the model is a
+`--image`/`--video` this process came up as (`image` whenever the model is a
 `qwen_image` file, `video` whenever it is an `ltxv` file, `audio` whenever
 it is a `qwen3tts` file, flag or no flag) — the other half of "what will this server do with my
 request", beside `Model`. It decides the sampling defaults, whether reasoning
@@ -5373,9 +5382,10 @@ given: the workspace as an absolute path (a `--daemon` process has since
 moved to `/`) and the role as an explicit flag (it may have been answered at
 an interactive prompt). The flag is the *next* model's role, not this one's
 (`reexec::role_for_model`): a `qwen_image` file is always `--image` and an
-`ltxv` file always `--video` and a `qwen3tts` file always `--audio`
-(`Role::required_by`, `Role::fixed_by_model`), which no language model can
-take — so a handover onto one says `--image`, `--video` or `--audio`
+`ltxv` file always `--video` and a `qwen3tts` file always `audio`, which
+has no flag and is passed as none (`Role::required_by`,
+`Role::fixed_by_model`), which no language model can
+take — so a handover onto one says `--image` or `--video`, or no flag,
 whatever this process is, and
 one off it back onto a language model says `--all`, nobody being at a
 prompt to choose. `--config` is passed only if it was passed to this

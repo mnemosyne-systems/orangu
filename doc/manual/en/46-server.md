@@ -46,7 +46,7 @@ it isn't already cached there. No separate download step is needed.
 
 Leave it off entirely and `orangu-server` lists every `.gguf` model under
 the configured `models` directory and prompts for one by `NR`, then —
-unless `--all`/`--code`/`--review`/`--explorer`/`--embedding`/`--image`/`--video`/`--audio`
+unless `--all`/`--code`/`--review`/`--explorer`/`--embedding`/`--image`/`--video`
 was passed, and unless the model is a picture, video or speech generator,
 whose role is `image`, `video` or `audio` without asking — prompts for a role too (see below), TAB-completing
 over the five names a language model can take (dropdown-style: an empty
@@ -101,6 +101,8 @@ Metrics    disabled
 Workers    primary @ http://0.0.0.0:8400
 API key    No
 TLS        No
+Speech     No
+TTS        No
 Workspace  /home/user/src/orangu
 Frequency  Powersave
 Note       Running on battery (64% remaining). Sustained decode is exactly the workload
@@ -133,6 +135,10 @@ default and are fine, and the same two beside `0.0.0.0` mean the machine is
 serving an inference engine to the network unauthenticated and in the clear.
 `api_key` and `tls_cert`/`tls_key` under **Configuration** below are the
 settings that answer them.
+
+`Speech` and `TTS` say whether a speech-to-text model (`speech`) and a
+text-to-speech model (`tts`) were loaded beside the model. See the
+*Speech to text* chapter.
 
 `Frequency` is the CPU's scaling governor: it decides whether a core holds
 its clock through the bursty CPU work between GPU submissions, so
@@ -1393,6 +1399,8 @@ Metrics    disabled
 Workers    disabled
 API key    No
 TLS        No
+Speech     No
+TTS        No
 Workspace  /home/you
 Frequency  Performance
 ```
@@ -1999,7 +2007,7 @@ orangu-server: [adapt] npu: not used (ORANGU_NPU_FFN=1 uses it anyway) — a fee
 - `role` — `all` (the default), `code`, `review`, `explorer`,
   `embedding`, `image`, `video` or `audio`. See **Roles** below. Resolved in this order: an
   explicit CLI flag (`--all`/`--code`/`--review`/`--explorer`/`--embedding`/
-  `--image`/`--video`/`--audio`) wins everywhere and skips the prompt entirely; failing that,
+  `--image`/`--video`) wins everywhere and skips the prompt entirely; failing that,
   `--daemon` takes this key directly, having no terminal to prompt on; and
   an attached run with no flag uses it to **pre-select the interactive
   `role` prompt** — ghosted on the empty line, TAB-completing over the
@@ -2071,6 +2079,8 @@ shown.
 | `fetch_private`         | `no`                                       | let the URLs a request makes the server fetch (pictures, documents, `web_fetch`) reach private and local addresses |
 | `draft_model`           | —                                          | a second, smaller model whose guesses the served model verifies                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `draft_tokens`          | `4`                                        | tokens the draft proposes per verification                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `speech`                | —                                          | a speech-to-text model loaded beside the served one, for `/v1/audio/transcriptions` (see _Speech recognition_)                                                                                                                                                                                                                                                                                                                                                                                       |
+| `tts`                   | —                                          | a `qwen3tts` model loaded beside the served one, for `/v1/audio/speech`; `codec` and `voices` apply to it                                                                                                                                                                                                                                                                                                                                                                                            |
 | `backend`               | `auto`                                     | `auto`, `cpu`, `vulkan`, `metal`, `dx12`, `cuda`, `opencl`, `rocm`, `npu`                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `device`                | `auto`                                     | which card: an index, part of a name, or `auto`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `device_split`          | `off`                                      | spread one model across several devices: `off`, `auto`, `all`, or a ratio list such as `3,1`                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -3171,14 +3181,15 @@ and the features built on top of it later will do the same.
 
 ## Roles
 
-`--all`/`--code`/`--review`/`--explorer`/`--embedding`/`--image`/`--video`/`--audio`
+`--all`/`--code`/`--review`/`--explorer`/`--embedding`/`--image`/`--video`
 (mutually exclusive; `--all` is the default) hint at which of
 `orangu-server`'s own features matter for a given deployment. Five of them
 are a choice made for a language model; `--image` is not a choice at all —
 it is the role of a `qwen_image` picture generator, which takes it on its
 own and cannot take another (see **Image generation**), and `--video` is
-the same for an `ltxv` video generator (see **Video generation**), and
-`--audio` for a `qwen3tts` speech generator (see **Speech generation**). These mirror `orangu`'s conventional
+the same for an `ltxv` video generator (see **Video generation**). A
+`qwen3tts` speech generator has no flag: it takes the `audio` role on its
+own (see **Speech generation**). These mirror `orangu`'s conventional
 deployment roles (`all`/`code`/`review`/`explorer`/`embeddings`), but a
 single `orangu-server` process serves whatever model it's given rather than
 picking one — so unlike a real `orangu-server` process per role, this only
@@ -3328,7 +3339,9 @@ suppress. The header cannot move a request off it or onto it either.
 `audio` is what a `qwen3tts` model is served as: every chat turn and
 `/v1/audio/speech` speak their text, one clip at a time (a single slot),
 with the speech model's own sampling and no reasoning to suppress. The
-header cannot move a request off it or onto it either.
+header cannot move a request off it or onto it either. A speech-to-text
+model (`whisper`) served alone is `audio` too, answering
+`/v1/audio/transcriptions` only.
 
 The role in effect is, in order: the model's own, when it has one (a
 `qwen_image` file is always `image`, an `ltxv` file always `video`, a
@@ -4944,7 +4957,7 @@ start, what the console's settings do.
 the same GGUF inventory: a file whose `general.architecture` is
 `qwen3tts` (`cstr/qwen3-tts-1.7b-base-GGUF` or
 `cstr/qwen3-tts-0.6b-base-GGUF`, `list`'s `Yes (qwen3tts)`). Point the
-server at it exactly as at a language model — `orangu-server --audio`, or
+server at it exactly as at a language model —
 `model = cstr/qwen3-tts-1.7b-base-GGUF:Q8_0` — and every chat turn is
 answered with the text spoken instead of a reply: 24 kHz mono speech, as
 WAV, FLAC or raw PCM.
@@ -5031,22 +5044,19 @@ orangu-server: [audio] 4.6 s of speech (58 frames, voice …, language …, seed
 ### The `audio` role
 
 A speech model is not served in a role you pick: it is always `audio`,
-and `--audio` is the flag that says so. The rules are the image role's:
+and there is no flag for it. The rules are otherwise the image role's:
 
 - `orangu-server` with a speech model given (or a config `model =`) and
   no role flag comes up in it, and the banner's `Mode` line says `audio`.
 - `orangu-server` with no model prompts from the table as usual; picking
   a speech model settles the role, so the role prompt is skipped.
-- `orangu-server --audio` lists only the speech models and pre-selects the
-  most recently used one (or the first). Every other flag greys
-  the speech models: `--code` on a `qwen3tts` model is an error that says
-  so, and `--audio` on a language model is refused with "`--audio` serves
-  speech models only".
+- Every role flag greys the speech models: `--code` on a `qwen3tts`
+  model is an error that says so.
 - Under `--daemon`, the config's `role` key stands in for the flag, with
   the same rules: `role = code` beside a speech `model` is refused, and a
   missing key is `audio`.
 - `bundle` refuses a speech model (it needs its codec and voice packs
-  beside it, and a bundle carries one file) and refuses `--audio`.
+  beside it, and a bundle carries one file).
 
 `--init` follows the same rule: picking a speech model at its `model`
 prompt answers `role: audio` on its own.
@@ -5107,6 +5117,14 @@ the frame count, the sample rate and whether the model ended the clip.
 message and answers in OpenAI's audio-output shape: the message's
 `audio` holds the clip as base64 with its transcript. Both are
 documented field by field in the _HTTP endpoints_ chapter.
+
+### Beside a language model
+
+`tts = cstr/qwen3-tts-1.7b-base-GGUF:Q8_0` loads the speech model next
+to a chat model, and `speech` a speech-to-text model (see _Speech
+recognition_). `/v1/audio/speech`, `/v1/audio/voices` and
+`/v1/audio/transcriptions` then work on the chat server; chat turns stay
+text.
 
 ### What it does not do
 

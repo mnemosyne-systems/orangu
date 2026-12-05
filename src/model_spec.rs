@@ -1973,8 +1973,7 @@ pub struct ModelSupport {
     /// greys out.
     pub video: bool,
     /// Whether the architecture is a speech generator (`qwen3tts`) — the
-    /// rows `orangu-server --audio` offers, and the ones every other role
-    /// flag greys out.
+    /// rows the audio role offers, and the ones every role flag greys out.
     pub audio: bool,
     /// The model this file is read beside when it is a companion rather
     /// than a model — `Some("qwen3tts")` for the speech codec and a voice
@@ -2139,9 +2138,9 @@ pub enum Dimming {
     /// generator ([`ModelSupport::video`]). Needs a non-empty `support`
     /// slice.
     VideoModels,
-    /// `orangu-server --audio`: grey every row that is not a loadable
-    /// speech generator ([`ModelSupport::audio`]). Needs a non-empty
-    /// `support` slice.
+    /// The audio role (`[orangu-server].role = audio`): grey every row that
+    /// is not a loadable speech generator ([`ModelSupport::audio`]). Needs a
+    /// non-empty `support` slice.
     AudioModels,
     /// `orangu-server --all`/`--code`/`--review`/`--explorer`/
     /// `--embedding`: grey the picture and video generators along with the
@@ -3117,6 +3116,28 @@ mod tests {
             err.to_string().contains("no/such-repo:Q4_K_M"),
             "should have tried to fetch the spec as written: {err:#}"
         );
+    }
+
+    /// `speech` and `tts` resolve under `models` the way `model` does: a
+    /// file name, or a repo with its quantization.
+    #[test]
+    fn resolve_load_target_finds_speech_and_tts_under_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let whisper = dir.path().join("whisper-large-v3-turbo-q6_k.gguf");
+        write_minimal_gguf(&whisper, "whisper", None);
+        write_hub_cache_gguf(
+            dir.path(),
+            "cstr/qwen3-tts-1.7b-base-GGUF",
+            "rev1",
+            "qwen3-tts-1.7b-base-Q8_0.gguf",
+        );
+
+        let (speech, _) =
+            resolve_load_target(dir.path(), "whisper-large-v3-turbo-q6_k.gguf").unwrap();
+        assert_eq!(speech, whisper);
+        let (tts, _) =
+            resolve_load_target(dir.path(), "cstr/qwen3-tts-1.7b-base-GGUF:Q8_0").unwrap();
+        assert!(tts.ends_with("qwen3-tts-1.7b-base-Q8_0.gguf"), "{tts:?}");
     }
 
     #[test]

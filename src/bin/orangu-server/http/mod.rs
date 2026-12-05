@@ -28,6 +28,7 @@ pub mod openai;
 pub mod peer;
 pub mod public_net;
 pub mod responses;
+pub mod transcriptions;
 pub mod videos;
 
 use crate::engine::backend::Backend;
@@ -883,6 +884,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/videos/{id}/content", get(videos::content))
         .route("/v1/audio/speech", post(audio::speech))
         .route("/v1/audio/voices", get(audio::voices))
+        .route(
+            "/v1/audio/transcriptions",
+            post(transcriptions::transcriptions).layer(axum::extract::DefaultBodyLimit::max(
+                transcriptions::BODY_LIMIT,
+            )),
+        )
         .route("/v1/shutdown", post(shutdown))
         .route("/v1/workers", get(native::workers))
         .route("/v1/workers/sync-bench", post(native::sync_bench))

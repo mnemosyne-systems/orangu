@@ -145,8 +145,8 @@ disabled). They are mutually exclusive, and `all` is the default, so passing
 `--all` is a statement of intent rather than a change of behaviour. A sixth,
 `--image`, is not picked: a Qwen-Image (`qwen_image` or `qwen_image_2_1`) , FLUX.2 [klein] (`flux2_klein`), MOSS-Image (`moss_image`) or MiniMax-H3-Image (`minimax_h3_image`)
 picture generator always comes up in it, and no other model can. A seventh,
-`--video`, is the same for an LTX-2.5 (`ltxv`) video generator, and an
-eighth, `--audio`, for a Qwen3-TTS (`qwen3tts`) speech generator.
+`--video`, is the same for an LTX-2.5 (`ltxv`) video generator. A speech
+model has no flag: it is served in the `audio` role, from the config.
 
 The server comes up on the host and port from step 1, serving an
 OpenAI-compatible API — this is the URL step 4 asks for:

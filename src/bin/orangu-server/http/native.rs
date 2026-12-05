@@ -368,6 +368,10 @@ fn props_json(state: &AppState) -> serde_json::Value {
         // `null` but for a `qwen3tts` model: its codec, voices, languages
         // and defaults — see `audio::props_json`.
         "audio": state.engine.audio.as_deref().map(super::audio::props_json),
+        // `null` but with a speech-to-text model, served or beside the served
+        // one: its name and the languages it hears.
+        "speech": state.engine.speech.as_deref().map(super::transcriptions::props_json),
+        "tts": state.engine.audio.is_some(),
         // Which of `--all`/`--code`/`--review`/`--explorer`/`--embedding`
         // this process came up as — the same thing the startup banner's
         // `Mode` row reports, where a client can read it. A coordinator uses

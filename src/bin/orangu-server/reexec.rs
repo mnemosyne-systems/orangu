@@ -335,7 +335,9 @@ impl Handover {
         }
         argv.push("--workspace".into());
         argv.push((&self.workspace).into());
-        argv.push(role_flag(role).into());
+        if let Some(flag) = role_flag(role) {
+            argv.push(flag.into());
+        }
         // Deliberately not `--daemon`: this process has already detached, and
         // the exec inherits that. Passing it again would fork a *second*
         // time, orphaning the pid a supervisor is watching.
@@ -449,16 +451,16 @@ impl Handover {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn role_flag(role: Role) -> &'static str {
+fn role_flag(role: Role) -> Option<&'static str> {
     match role {
-        Role::All => "--all",
-        Role::Code => "--code",
-        Role::Review => "--review",
-        Role::Explorer => "--explorer",
-        Role::Embedding => "--embedding",
-        Role::Image => "--image",
-        Role::Video => "--video",
-        Role::Audio => "--audio",
+        Role::All => Some("--all"),
+        Role::Code => Some("--code"),
+        Role::Review => Some("--review"),
+        Role::Explorer => Some("--explorer"),
+        Role::Embedding => Some("--embedding"),
+        Role::Image => Some("--image"),
+        Role::Video => Some("--video"),
+        Role::Audio => None,
     }
 }
 

@@ -149,7 +149,8 @@ impl Drop for TerminalTitleGuard {
     }
 }
 
-/// The seven mutually exclusive role flags, as one reusable block.
+/// The mutually exclusive role flags, as one reusable block. A speech model
+/// has no flag: its role comes from the configuration and the model itself.
 ///
 /// Shared rather than written twice because `bundle` needs exactly the same
 /// set: the role a bundle is built with is the role its server comes up in,
@@ -179,9 +180,6 @@ struct RoleFlags {
     /// Video generation (ltxv).
     #[arg(long)]
     video: bool,
-    /// Text to speech (qwen3tts).
-    #[arg(long)]
-    audio: bool,
 }
 
 impl RoleFlags {
@@ -203,8 +201,6 @@ impl RoleFlags {
             Some(config::Role::Image)
         } else if self.video {
             Some(config::Role::Video)
-        } else if self.audio {
-            Some(config::Role::Audio)
         } else {
             None
         }
@@ -1260,13 +1256,13 @@ fn prepare(args: Args) -> Result<Prepared> {
         // so the transcript still says which role the server came up in.
         println!("Role: {}", role.label());
     }
-    // A `qwen3tts` file is a speech generator with its own talker: nothing
+    // A `qwen3tts` or speech-to-text file is no language model: nothing
     // below — the language model's placement, probes, KV pool and warm-up —
     // applies to it. See `prepare_audio`.
-    if architecture_key
-        .as_deref()
-        .is_some_and(orangu::model_spec::is_audio_architecture)
-    {
+    if architecture_key.as_deref().is_some_and(|arch| {
+        orangu::model_spec::is_audio_architecture(arch)
+            || engine::speech::is_speech_architecture(arch)
+    }) {
         return prepare_audio(AudioStart {
             listen: &args.listen,
             daemon,
@@ -3441,6 +3437,8 @@ fn prepare(args: Args) -> Result<Prepared> {
         &tokenizer,
         &backend,
     )?;
+    let speech = load_speech(&conf)?;
+    let tts = load_tts(&conf)?;
     // Start-up's reads are done: later ones are not recorded as reads made
     // before a tuning profile was installed.
     engine::backend::tuning_profile::settled();
@@ -3469,7 +3467,8 @@ fn prepare(args: Args) -> Result<Prepared> {
         context_shift: conf.context_shift,
         image,
         video,
-        audio: None,
+        audio: tts,
+        speech,
         vision,
         switch,
     });
@@ -3580,7 +3579,7 @@ fn prepare(args: Args) -> Result<Prepared> {
 }
 
 /// What [`prepare`] hands [`prepare_audio`] once it knows the model is a
-/// speech generator.
+/// speech generator or a speech-to-text model.
 struct AudioStart<'a> {
     listen: &'a ListenFlags,
     daemon: bool,
@@ -3596,11 +3595,11 @@ struct AudioStart<'a> {
     workspace: PathBuf,
 }
 
-/// [`prepare`] for a `qwen3tts` model: its codec and voices found, the
-/// talker, code predictor and codec loaded into `engine::audio::Pipeline`
-/// on the CPU — a speech step is one row through each, which the CPU runs
-/// ahead of a device's per-call cost — and the engine around it, whose
-/// `model` is a placeholder the text endpoints never reach.
+/// [`prepare`] for a `qwen3tts` or a speech-to-text model, with the other
+/// of the two when `tts` or `speech` names one: loaded on the CPU — a
+/// speech step is one row through each layer, which the CPU runs ahead of
+/// a device's per-call cost — and the engine around them, whose `model` is
+/// a placeholder the text endpoints never reach.
 fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
     let AudioStart {
         listen,
@@ -3618,55 +3617,34 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
     } = start;
     if let ModelSource::Embedded(_) = &source {
         bail!(
-            "a qwen3tts model cannot be bundled: it needs its codec and voices beside it, and a \
-             bundle carries one file"
+            "a speech model cannot be bundled: it is read from its own file, and a qwen3tts \
+             model needs its codec and voices beside it"
         );
     }
     let threads = configure_cpu_threads(threads_flag, conf.threads)?;
-    if conf.codec.is_none() && conf.voices.is_none() {
-        orangu::model_download::download_audio_companions(&conf.models, &path, None)?;
-    }
-    let companions = engine::audio::Companions::locate(
-        &conf.models,
-        conf.codec.as_deref(),
-        conf.voices.as_deref(),
-    )?;
     log::info!(
-        "orangu-server: qwen3tts codec {}",
-        companions.codec.display()
-    );
-    for pack in &companions.voices {
-        log::info!("orangu-server: qwen3tts voice pack {}", pack.display());
-    }
-    let started = std::time::Instant::now();
-    let backend: Arc<dyn Backend> = Arc::new(engine::backend::CpuBackend);
-    let pipeline = Arc::new(
-        engine::audio::Pipeline::load(&path, companions, backend, conf.audio.clone())
-            .context("loading the speech model")?,
-    );
-    log::info!(
-        "orangu-server: qwen3tts talker {} layers, code predictor {} layers; {} voice(s): {}; \
-         {} Hz, {:.1} frames a second; loaded in {:.1} s on {} CPU worker(s)",
-        pipeline.talker_layers(),
-        pipeline.predictor_layers(),
-        pipeline.voices().len(),
-        pipeline
-            .voices()
-            .iter()
-            .map(|v| v.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-        pipeline.sample_rate(),
-        pipeline.frame_rate(),
-        started.elapsed().as_secs_f64(),
+        "orangu-server: speech models run on {} CPU worker(s)",
         match threads {
             WorkerPool::Sized(n) | WorkerPool::BigCores(n) => n,
             WorkerPool::Default => rayon::current_num_threads(),
-        },
+        }
     );
     let gguf = source.gguf()?;
+    let hears = orangu::model_spec::architecture_of(&gguf)
+        .is_some_and(|arch| engine::speech::is_speech_architecture(&arch));
+    let (pipeline, speech) = if hears {
+        let served = load_speech_from(&path, model_label.clone())?;
+        (load_tts(&conf)?, Some(served))
+    } else {
+        (Some(load_tts_from(&conf, &path)?), load_speech(&conf)?)
+    };
     let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf).context("building tokenizer")?);
-    let loaded = LoadedModel::open(&path).context("reading the speech model's shape")?;
+    let loaded = if hears {
+        LoadedModel::open_companion(&path)
+    } else {
+        LoadedModel::open(&path)
+    }
+    .context("reading the speech model's shape")?;
     let architecture = loaded.config.architecture.clone();
     let model: Arc<dyn ModelForward> = Arc::new(engine::audio::placeholder::Placeholder::new(
         loaded.config.clone(),
@@ -3695,7 +3673,8 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
         context_shift: conf.context_shift,
         image: None,
         video: None,
-        audio: Some(pipeline),
+        audio: pipeline,
+        speech,
         vision: None,
         switch: None,
     });
@@ -3889,6 +3868,87 @@ fn draft_tokens(configured: usize) -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(configured)
+}
+
+/// `[orangu-server].speech`, on the CPU.
+fn load_speech(conf: &config::ServerConfiguration) -> Result<Option<Arc<engine::speech::Served>>> {
+    let Some(spec) = conf.speech.as_deref() else {
+        return Ok(None);
+    };
+    let (path, label) = orangu::model_spec::resolve_load_target(&conf.models, spec)
+        .with_context(|| format!("resolving speech model '{spec}'"))?;
+    load_speech_from(&path, label).map(Some)
+}
+
+fn load_speech_from(path: &Path, name: String) -> Result<Arc<engine::speech::Served>> {
+    let started = std::time::Instant::now();
+    let backend: Arc<dyn Backend> = Arc::new(engine::backend::CpuBackend);
+    let served = engine::speech::Served::load(path, name, backend)
+        .context("loading the speech-to-text model")?;
+    log::info!(
+        "orangu-server: speech {} ({}, {} languages) loaded in {:.1} s",
+        served.name,
+        served.family(),
+        served.languages().len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(Arc::new(served))
+}
+
+/// `[orangu-server].tts`, with its codec and voices.
+fn load_tts(conf: &config::ServerConfiguration) -> Result<Option<Arc<engine::audio::Pipeline>>> {
+    let Some(spec) = conf.tts.as_deref() else {
+        return Ok(None);
+    };
+    let (path, _) = orangu::model_spec::resolve_load_target(&conf.models, spec)
+        .with_context(|| format!("resolving tts model '{spec}'"))?;
+    load_tts_from(conf, &path).map(Some)
+}
+
+/// The `qwen3tts` model in `path`: its codec and voices found, the talker,
+/// code predictor and codec loaded into `engine::audio::Pipeline`.
+fn load_tts_from(
+    conf: &config::ServerConfiguration,
+    path: &Path,
+) -> Result<Arc<engine::audio::Pipeline>> {
+    if conf.codec.is_none() && conf.voices.is_none() {
+        orangu::model_download::download_audio_companions(&conf.models, path, None)?;
+    }
+    let companions = engine::audio::Companions::locate(
+        &conf.models,
+        conf.codec.as_deref(),
+        conf.voices.as_deref(),
+    )?;
+    log::info!(
+        "orangu-server: qwen3tts codec {}",
+        companions.codec.display()
+    );
+    for pack in &companions.voices {
+        log::info!("orangu-server: qwen3tts voice pack {}", pack.display());
+    }
+    let started = std::time::Instant::now();
+    let backend: Arc<dyn Backend> = Arc::new(engine::backend::CpuBackend);
+    let pipeline = Arc::new(
+        engine::audio::Pipeline::load(path, companions, backend, conf.audio.clone())
+            .context("loading the speech model")?,
+    );
+    log::info!(
+        "orangu-server: qwen3tts talker {} layers, code predictor {} layers; {} voice(s): {}; \
+         {} Hz, {:.1} frames a second; loaded in {:.1} s",
+        pipeline.talker_layers(),
+        pipeline.predictor_layers(),
+        pipeline.voices().len(),
+        pipeline
+            .voices()
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        pipeline.sample_rate(),
+        pipeline.frame_rate(),
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(pipeline)
 }
 
 /// Loads the draft half of a speculative pair.
@@ -5129,6 +5189,8 @@ async fn serve(prepared: Prepared) -> Result<()> {
         // how to answer it is documented, not reprinted here — see `gate`.
         log::info!("API key    {}", gate(has_api_key));
         log::info!("TLS        {}", gate(tls_config.is_some()));
+        log::info!("Speech     {}", gate(engine.speech.is_some()));
+        log::info!("TTS        {}", gate(engine.audio.is_some()));
         log::info!("Workspace  {}", workspace.display());
         // The governor is a *state*, not a finding: it has an answer on
         // every machine, and `Performance` is as worth seeing as anything
@@ -5440,9 +5502,10 @@ pub(crate) fn model_support(
                 architecture = architecture.or(arch);
                 unsupported_quant = unsupported_quant.or(bad_quant);
             }
-            let supported = architecture
-                .as_deref()
-                .is_some_and(|arch| engine::loader::resolve_arch_family(arch).is_ok());
+            let supported = architecture.as_deref().is_some_and(|arch| {
+                engine::loader::resolve_arch_family(arch).is_ok()
+                    || engine::speech::is_speech_architecture(arch)
+            });
             let required = config::Role::required_by(architecture.as_deref());
             let companion_of = architecture
                 .as_deref()
@@ -6534,12 +6597,15 @@ fn fix_role_for_model(
                 Some(_) => format!("--{}", asked.label()),
                 None => format!("[{}].role = {}", config::SERVER_SECTION, asked.label()),
             };
+            let or_pass = match required {
+                config::Role::Audio => String::new(),
+                other => format!(" or pass --{}", other.label()),
+            };
             bail!(
                 "{model_label} is a {} model, which is only served in the {} role; \
-                 drop {how} or pass --{}",
+                 drop {how}{or_pass}",
                 architecture.unwrap_or("picture"),
                 required.label(),
-                required.label()
             )
         }
         (Some(required), _) => Ok(required),
@@ -6550,7 +6616,7 @@ fn fix_role_for_model(
             };
             let (serves, kind) = match role {
                 config::Role::Video => ("video generators (ltxv)", "a video"),
-                config::Role::Audio => ("speech generators (qwen3tts)", "a speech"),
+                config::Role::Audio => ("speech models (qwen3tts, speech to text)", "a speech"),
                 _ => (
                     "picture generators (qwen_image, qwen_image_2_1, flux2_klein, moss_image, \
                      minimax_h3_image)",
@@ -6653,17 +6719,17 @@ fn select_model_interactively(
             } else if support.audio {
                 (
                     "a speech",
-                    "a speech model is only served in the audio role (--audio, or no role flag)",
+                    "a speech model is only served in the audio role (no role flag)",
                 )
             } else if asked == config::Role::Video {
                 ("a language", "--video serves video models only")
             } else if asked == config::Role::Audio {
-                ("a language", "--audio serves speech models only")
+                ("a language", "the audio role serves speech models only")
             } else {
                 ("a language", "--image serves image models only")
             };
             bail!(
-                "{} is {kind} model, which --{} does not serve; {why}",
+                "{} is {kind} model, which the {} role does not serve; {why}",
                 group.label,
                 asked.label(),
             );

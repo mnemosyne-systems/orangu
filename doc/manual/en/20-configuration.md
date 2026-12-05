@@ -357,6 +357,7 @@ model = ggml-org/gemma-4-E4B-it-GGUF
 | `api_key` | No | API key sent as `Authorization: Bearer <key>` on every request to the server. Required when `orangu-server` runs with `--api-key` |
 | `role` | No | A specific role this server fulfills. Valid roles are: `all` (default), `code`, `review`, `explorer`, and `embeddings`. If a specific subsystem needs a server and one is tagged with its role, it will use that server instead of the default. `embeddings` designates the server that embeds code for semantic `/search`; an `all` server also serves it, and search auto-enables when that endpoint responds at startup. Ignored behind a confirmed orangu-coordinator — it alone decides which model backs each role, so a single server section is enough there |
 | `model_verbosity` | No | How chatty this server's model should be. Defaults to `normal`. Options: `terse`, `normal`, `verbose`. It is a per-server key: writing it in `[orangu]` has no effect |
+| `speech` | No | The speech-to-text model's name, sent as `model` on `/v1/audio/transcriptions`. Set it when the server loads one (see _Speech recognition_) |
 
 - At least one of `[orangu].model` or a server's own `model` must be set, so every server resolves to a non-empty model
 - The endpoint may be configured either with or without `/v1`

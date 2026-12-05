@@ -32,9 +32,16 @@ use crate::engine::audio::meta;
 use crate::engine::backend::Backend;
 use crate::engine::loader::LoadedModel;
 use anyhow::{Context, Result, bail};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// The `general.architecture` of every speech-to-text family [`load`] reads.
+pub const ARCHITECTURES: &[&str] = &[whisper::ARCH];
+
+pub fn is_speech_architecture(architecture: &str) -> bool {
+    ARCHITECTURES.contains(&architecture)
+}
 
 /// How to transcribe.
 #[derive(Debug, Clone, Default)]
@@ -57,9 +64,20 @@ pub struct Timings {
     pub stages: Vec<(&'static str, Duration)>,
 }
 
+/// One stretch of the sound, in seconds from its start.
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub start: f32,
+    pub end: f32,
+    pub text: String,
+    /// How likely it is that nothing was said; a silent segment has no text.
+    pub no_speech: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Transcript {
     pub text: String,
+    pub segments: Vec<Segment>,
     pub language: String,
     pub seconds: f32,
     pub timings: Timings,
@@ -92,5 +110,39 @@ pub fn load(path: &Path, backend: Arc<dyn Backend>) -> Result<Box<dyn Recognizer
             path.display(),
             whisper::ARCH
         ),
+    }
+}
+
+/// A speech-to-text model a server answers with, one transcription at a
+/// time.
+pub struct Served {
+    recognizer: Box<dyn Recognizer>,
+    /// The name it is listed under.
+    pub name: String,
+    pub path: PathBuf,
+    busy: Mutex<()>,
+}
+
+impl Served {
+    pub fn load(path: &Path, name: String, backend: Arc<dyn Backend>) -> Result<Self> {
+        Ok(Self {
+            recognizer: load(path, backend)?,
+            name,
+            path: path.to_path_buf(),
+            busy: Mutex::new(()),
+        })
+    }
+
+    pub fn family(&self) -> &'static str {
+        self.recognizer.family()
+    }
+
+    pub fn languages(&self) -> Vec<String> {
+        self.recognizer.languages()
+    }
+
+    pub fn transcribe(&self, audio: &[f32], options: &Options) -> Result<Transcript> {
+        let _busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        self.recognizer.transcribe(audio, options)
     }
 }

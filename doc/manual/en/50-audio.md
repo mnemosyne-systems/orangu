@@ -56,17 +56,17 @@ never served on their own.
 
 ## Starting the server
 
-The speech model is served in its own role, `audio`, and `--audio` is
-the flag that asks for it:
+A speech model is served in its own role, `audio`, which it takes on
+its own; there is no flag for it. Name it as the model:
 
-```sh
-orangu-server --audio
+```ini
+[orangu-server]
+model = cstr/qwen3-tts-1.7b-base-GGUF:Q8_0
 ```
 
-That prints a table of the speech models alone, the most recently used
-one pre-selected, so the pick is a speech model. A speech model given on the
-command line, or named in the configuration, comes up in the `audio`
-role without the flag. The server then reports the codec and the voice
+or as `tts` beside a chat model (see _Speech recognition_). A speech
+model given on the command line, or picked from the table, comes up in
+the `audio` role too. The server then reports the codec and the voice
 packs it found:
 
 ```
@@ -100,7 +100,7 @@ generation** section: `audio_voice`, `audio_language`, `audio_format`,
 `audio_max_seconds`, plus `codec` and `voices`.
 
 The picker will not serve a speech model in any other role (`--code` is
-an error that says so), nor a language model under `--audio`. `bundle`
+an error that says so). `bundle`
 refuses a speech model, which needs its codec and voice packs beside it.
 
 ## How the voice is made
@@ -203,7 +203,7 @@ Everything the console does, a client can:
 
 ```sh
 orangu-server download cstr/qwen3-tts-1.7b-base-GGUF:Q8_0
-orangu-server --audio
+orangu-server cstr/qwen3-tts-1.7b-base-GGUF:Q8_0
 curl -s http://localhost:8100/v1/audio/speech -H 'Content-Type: application/json' \
   -d '{"input": "Hello from orangu.", "voice": "1.7b-designed"}' -o hello.wav
 ```
