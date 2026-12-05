@@ -365,6 +365,8 @@ pub fn bundled_configuration(
         // "the server and a model as one file".
         draft_model: None,
         draft_tokens: DEFAULT_DRAFT_TOKENS,
+        speech: None,
+        tts: None,
         // A bundle carries one model and no companions, so it can never be
         // a qwen_image model; these are never read.
         text_encoder: None,
@@ -815,6 +817,12 @@ pub struct ServerConfiguration {
     /// vocabulary, which is checked at startup rather than discovered as
     /// nonsense output.
     pub draft_model: Option<String>,
+    /// `[orangu-server].speech`: a speech-to-text model loaded beside the
+    /// served one for `/v1/audio/transcriptions`. A model spec or path.
+    pub speech: Option<String>,
+    /// `[orangu-server].tts`: a `qwen3tts` model loaded beside the served
+    /// one for `/v1/audio/speech`, with its `codec` and `voices`.
+    pub tts: Option<String>,
     /// `[orangu-server].text_encoder`: the `qwen2vl` GGUF a `qwen_image`
     /// model encodes prompts with — a model spec or path, the same shape as
     /// [`model`](Self::model). `None` (the default) finds the largest such
@@ -1531,6 +1539,16 @@ pub fn load_server_configuration(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
+    let beside = |key: &str| {
+        section
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(|value| expand_tilde(value).to_string_lossy().into_owned())
+    };
+    let speech = beside("speech");
+    let tts = beside("tts");
+
     let draft_tokens = match section.get("draft_tokens") {
         Some(value) => {
             let tokens = value.trim().parse::<usize>().map_err(|err| {
@@ -1860,6 +1878,8 @@ pub fn load_server_configuration(
         context,
         draft_model,
         draft_tokens,
+        speech,
+        tts,
         text_encoder,
         vision,
         vision_tokens,
@@ -3954,6 +3974,20 @@ mod tests {
             conf.model.as_deref(),
             Some("unsloth/gemma-4-E2B-it-GGUF:Q4_K_M")
         );
+    }
+
+    #[test]
+    fn loads_the_speech_and_tts_models_beside_the_served_one() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "[orangu-server]\nmodels = /srv/models\nspeech = whisper-tiny.gguf\ntts =  \n"
+        )
+        .unwrap();
+
+        let conf = load_server_configuration(file.path(), None, false).unwrap();
+        assert_eq!(conf.speech.as_deref(), Some("whisper-tiny.gguf"));
+        assert_eq!(conf.tts, None);
     }
 
     #[test]

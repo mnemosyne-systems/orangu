@@ -932,12 +932,13 @@ impl Coordinator {
     ///    section behind a coordinator can just set `model` to the role name
     ///    itself (`all`, `code`, `review`, `explorer`, `embeddings`) instead
     ///    of duplicating the real backend model id.
-    /// 3. The entry whose `role` matches `implied_role` — the role a request
-    ///    *type* itself implies regardless of what `model` it named or
-    ///    didn't (currently just `/v1/embeddings` implying `embeddings`; see
-    ///    [`crate::proxy::implied_role_for_path`]). This outranks "currently
-    ///    active" on purpose: a stale or absent `model` field must not send
-    ///    an embeddings request to whatever chat model happens to be loaded.
+    /// 3. The entry that meets `need` — what a request *type* itself needs
+    ///    regardless of what `model` it named or didn't (`/v1/embeddings`
+    ///    the `embeddings` role, `/v1/audio/transcriptions` a `speech`
+    ///    model; see [`crate::proxy::need_for_path`]). This outranks
+    ///    "currently active" on purpose: a stale or absent `model` field must
+    ///    not send an embeddings request to whatever chat model happens to
+    ///    be loaded.
     /// 4. Whichever entry is currently active, if any — this is what makes
     ///    the `orangu-server`-native endpoints (`/v1/models`, `/health`,
     ///    `/props`, `/slots`, `/metrics`), which carry no `model` field to
@@ -949,7 +950,7 @@ impl Coordinator {
     pub async fn resolve_entry(
         &self,
         model_hint: Option<&str>,
-        implied_role: Option<&str>,
+        need: Option<Requires>,
     ) -> CoordinatorLlmEntry {
         self.touch_last_accessed();
         let active_entry_name = self
@@ -963,7 +964,7 @@ impl Coordinator {
             &config.llms,
             &config.default_entry,
             model_hint,
-            implied_role,
+            need,
             active_entry_name.as_deref(),
         )
         .clone()
@@ -2001,6 +2002,12 @@ fn write_server_config(
     if let Some(context) = entry.context {
         contents.push_str(&format!("context = {context}\n"));
     }
+    if let Some(speech) = &entry.speech {
+        contents.push_str(&format!("speech = {speech}\n"));
+    }
+    if let Some(tts) = &entry.tts {
+        contents.push_str(&format!("tts = {tts}\n"));
+    }
     if let Some(path) = log.path() {
         contents.push_str(&format!(
             "log_type = {}\nlog_path = {}\n",
@@ -2040,7 +2047,7 @@ fn select_entry<'a>(
     llms: &'a std::collections::HashMap<String, CoordinatorLlmEntry>,
     default_entry: &str,
     model_hint: Option<&str>,
-    implied_role: Option<&str>,
+    need: Option<Requires>,
     active_entry_name: Option<&str>,
 ) -> &'a CoordinatorLlmEntry {
     if let Some(hint) = model_hint {
@@ -2054,20 +2061,20 @@ fn select_entry<'a>(
         // configured, while `review` is still active from earlier). Skip
         // straight to the implied role (if any) and then the `all` default,
         // which is deterministic and doesn't depend on session history.
-        if let Some(role) = implied_role
-            && let Some(entry) = best_match(llms, |entry| entry.role == role)
+        if let Some(need) = need
+            && let Some(entry) = best_match(llms, |entry| need.met_by(entry))
         {
             return entry;
         }
         return &llms[default_entry];
     }
-    // The request type itself implies a role (currently just
-    // /v1/embeddings → embeddings), regardless of what `model` named or
-    // didn't. This outranks "currently active": a stale or absent `model`
-    // field must not send an embeddings request to whatever chat model
-    // happens to be loaded.
-    if let Some(role) = implied_role
-        && let Some(entry) = best_match(llms, |entry| entry.role == role)
+    // The request type itself needs something (/v1/embeddings the
+    // embeddings role, /v1/audio/transcriptions a speech model), whatever
+    // `model` named or didn't. This outranks "currently active": a stale or
+    // absent `model` field must not send an embeddings request to whatever
+    // chat model happens to be loaded.
+    if let Some(need) = need
+        && let Some(entry) = best_match(llms, |entry| need.met_by(entry))
     {
         return entry;
     }
@@ -2077,6 +2084,23 @@ fn select_entry<'a>(
         return entry;
     }
     &llms[default_entry]
+}
+
+/// What a request's type needs of the profile it goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requires {
+    Role(&'static str),
+    /// A speech-to-text model beside the profile's own.
+    Speech,
+}
+
+impl Requires {
+    fn met_by(self, entry: &CoordinatorLlmEntry) -> bool {
+        match self {
+            Requires::Role(role) => entry.role == role,
+            Requires::Speech => entry.speech.is_some(),
+        }
+    }
 }
 
 /// The entry matching `predicate` with the lexicographically smallest name,
@@ -2486,6 +2510,8 @@ mod tests {
                 slots: None,
                 context: None,
                 web: None,
+                speech: None,
+                tts: None,
             },
         );
         llms.insert(
@@ -2501,6 +2527,8 @@ mod tests {
                 slots: None,
                 context: None,
                 web: None,
+                speech: None,
+                tts: None,
             },
         );
         llms
@@ -2581,6 +2609,8 @@ mod tests {
                 slots: None,
                 context: None,
                 web: None,
+                speech: None,
+                tts: None,
             },
         );
         let entry = select_entry(&llms, "all", Some("explorer"), None, None);
@@ -2607,16 +2637,46 @@ mod tests {
                 slots: None,
                 context: None,
                 web: None,
+                speech: None,
+                tts: None,
             },
         );
-        let entry = select_entry(&llms, "all", None, Some("embeddings"), Some("explorer"));
+        let entry = select_entry(
+            &llms,
+            "all",
+            None,
+            Some(Requires::Role("embeddings")),
+            Some("explorer"),
+        );
         assert_eq!(entry.name, "embeddings");
     }
 
     #[test]
     fn select_entry_falls_back_when_implied_role_has_no_matching_profile() {
         let llms = test_llms();
-        let entry = select_entry(&llms, "all", None, Some("embeddings"), Some("explorer"));
+        let entry = select_entry(
+            &llms,
+            "all",
+            None,
+            Some(Requires::Role("embeddings")),
+            Some("explorer"),
+        );
+        assert_eq!(entry.name, "explorer");
+    }
+
+    #[test]
+    fn select_entry_sends_a_transcription_to_the_profile_with_a_speech_model() {
+        let mut llms = test_llms();
+        llms.get_mut("explorer").unwrap().speech = Some("whisper.gguf".to_string());
+        let entry = select_entry(&llms, "all", None, Some(Requires::Speech), Some("all"));
+        assert_eq!(entry.name, "explorer");
+        let entry = select_entry(
+            &llms,
+            "all",
+            Some("whisper-1"),
+            Some(Requires::Speech),
+            None,
+        );
         assert_eq!(entry.name, "explorer");
     }
 
@@ -2625,7 +2685,13 @@ mod tests {
         // An explicit, matching model choice still wins over the request
         // type's implied role.
         let llms = test_llms();
-        let entry = select_entry(&llms, "all", Some("org/qwen"), Some("embeddings"), None);
+        let entry = select_entry(
+            &llms,
+            "all",
+            Some("org/qwen"),
+            Some(Requires::Role("embeddings")),
+            None,
+        );
         assert_eq!(entry.name, "explorer");
     }
 
@@ -2673,6 +2739,8 @@ mod tests {
             slots: Some(4),
             context: None,
             web: Some(8181),
+            speech: None,
+            tts: None,
         };
         let path = write_server_config(
             &entry,
@@ -2730,6 +2798,8 @@ mod tests {
             slots: None,
             context: None,
             web: Some(8181),
+            speech: None,
+            tts: None,
         };
         let workers = vec![
             ("name".to_string(), "lab".to_string()),
@@ -2773,6 +2843,8 @@ mod tests {
             slots: None,
             context: None,
             web: None,
+            speech: None,
+            tts: None,
         };
         let path = write_server_config(
             &entry,

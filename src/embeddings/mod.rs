@@ -202,6 +202,7 @@ mod tests {
             code_max_tokens: 0,
             system_prompt: String::new(),
             model_verbosity: None,
+            speech: None,
             review_confidence_threshold: 0,
             security_confidence_threshold: 0,
             review_sanitize: Default::default(),

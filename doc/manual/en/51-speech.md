@@ -7,12 +7,13 @@ engine: the spectrogram, the audio encoder and the decoder are all
 orangu's code, and nothing beyond the models directory is needed. A
 model is one GGUF file, and orangu tells its family from
 `general.architecture`. This chapter covers the families, which models
-to use, how to convert one, and how to transcribe with it.
+to use, how to convert one, how to transcribe with it, and how to serve
+it.
 
-Speech recognition is new. Today a model converts and a WAV file
-transcribes from the command line; the `/v1/audio/transcriptions`
-endpoint, push-to-talk in the terminal (Ctrl-S) and a microphone button
-in the web console are being built on top of it.
+Speech recognition is new. Today a model converts, a WAV file
+transcribes from the command line, and `orangu-server` answers
+`/v1/audio/transcriptions`; push-to-talk in the terminal (Ctrl-S) and a
+microphone button in the web console are being built on top of it.
 
 ## Model families
 
@@ -108,6 +109,45 @@ The file is a WAV: 8, 16, 24 or 32-bit integer or 32 and 64-bit float
 samples, any number of channels (mixed to mono) and any sample rate
 (resampled to 16 kHz).
 
+## Serving speech
+
+`orangu-server` loads a speech model beside its chat model with
+`speech`, and a `qwen3tts` text-to-speech model with `tts` (see _Speech
+generation_; `codec` and `voices` apply to it as they do to a `qwen3tts`
+server):
+
+```ini
+[orangu-server]
+model = unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
+speech = ~/models/whisper-large-v3-turbo-q6_k.gguf
+tts = cstr/qwen3-tts-1.7b-base-GGUF:Q8_0
+```
+
+Both take a path or a model spec, as `model` does, and both run on the
+CPU. A server started on a speech model alone serves it in the `audio`
+role, with no chat.
+
+`POST /v1/audio/transcriptions` is OpenAI's: a multipart form with the
+WAV as `file`, and `model`, `language` and `response_format` (`json`,
+`text` or `verbose_json`). A server has one speech model, so any `model`
+is taken, `whisper-1` included:
+
+```sh
+curl -F file=@recording.wav -F model=whisper-1 http://localhost:8100/v1/audio/transcriptions
+```
+
+```json
+{"text":"Write a hello world example in Python","language":"en"}
+```
+
+`GET /v1/models` lists `speech` and `tts` under `capabilities`, and
+`/props` names the speech model and its languages under `speech`.
+
+In `orangu.conf`, a server section's `speech` is the name the client
+sends as `model` on transcriptions. Behind `orangu-coordinator`, a
+profile's `speech` and `tts` are passed to its server, and
+transcriptions go to the profile with a `speech`.
+
 ## Languages
 
 Which languages a model hears is the model's own: Whisper's are the
@@ -134,5 +174,9 @@ A language not in the table is very likely to work with
   fifteen seconds for a short recording and twenty per thirty seconds
   with `whisper-large-v3-turbo` at `q6_k` on a laptop; the decoder is
   quick. The GPU backends come next.
-- **No timestamps yet**, and no `srt` or `vtt` output.
+- **Silence gives no text.** A window the model hears as silence (a
+  no-speech probability above 0.6) is not decoded, so a silent clip
+  transcribes to nothing rather than to a phrase like "Thank you."
+- **No timestamps yet**, and no `srt` or `vtt` output; `verbose_json`
+  has one segment per thirty-second window.
 - **WAV only.** FLAC, MP3 and the browser's formats are not read yet.

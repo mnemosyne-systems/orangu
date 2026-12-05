@@ -593,7 +593,7 @@ pub fn run(request: Request) -> Result<()> {
     if role.fixed_by_model() {
         let serves = match role {
             Role::Video => "video generators (ltxv)",
-            Role::Audio => "speech generators (qwen3tts)",
+            Role::Audio => "speech models (qwen3tts, speech to text)",
             _ => "picture generators (qwen_image, qwen_image_2_1)",
         };
         bail!(
