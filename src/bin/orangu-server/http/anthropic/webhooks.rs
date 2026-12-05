@@ -227,7 +227,13 @@ async fn deliver(
     event_id: &str,
     body: &str,
 ) {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return;
+    };
+    if crate::http::public_net::check(&parsed).is_err() {
+        return;
+    }
+    let Ok(client) = crate::http::public_net::guarded(reqwest::Client::builder())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(ATTEMPT_TIMEOUT)
         .user_agent(concat!("orangu-server/", env!("CARGO_PKG_VERSION")))
@@ -312,15 +318,13 @@ fn endpoint_json(record: &Value) -> Value {
     out
 }
 
-/// `url` checked: an absolute http(s) URL.
+/// `url` checked: an absolute http(s) URL allowed by [`crate::http::public_net`].
 fn endpoint_url(given: Option<&Value>) -> Result<String, String> {
     let url = given
         .and_then(Value::as_str)
         .ok_or("`url` is the endpoint's http(s) URL")?;
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("`url` is not a URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err("`url` is an http or https URL".into());
-    }
+    crate::http::public_net::check(&parsed)?;
     Ok(url.to_string())
 }
 
@@ -495,5 +499,15 @@ mod tests {
             .decode(secret.strip_prefix("whsec_").unwrap())
             .unwrap();
         assert_eq!(bytes.len(), 32);
+    }
+
+    #[test]
+    fn endpoint_url_rejects_private_addresses_by_default() {
+        crate::http::public_net::set_private_allowed(false);
+        assert!(endpoint_url(Some(&json!("https://example.com/hook"))).is_ok());
+        assert!(endpoint_url(Some(&json!("http://127.0.0.1:8080/hook"))).is_err());
+        assert!(endpoint_url(Some(&json!("http://169.254.169.254/latest/meta-data/"))).is_err());
+        assert!(endpoint_url(Some(&json!("http://10.0.0.1/hook"))).is_err());
+        assert!(endpoint_url(Some(&json!("ftp://example.com/hook"))).is_err());
     }
 }
