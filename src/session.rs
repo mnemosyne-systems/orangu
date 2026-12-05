@@ -70,6 +70,21 @@ impl ToolApproval {
     }
 }
 
+/// Asks the user, the way an MCP call is approved, before a `run_agent` call
+/// starts stdio servers a project agent file defines. A refusal leaves the
+/// agent to run without them.
+fn approve_agent_servers(
+    tools: &ToolExecutor,
+    call: &crate::llm::ToolCall,
+    ask: &mut impl FnMut(&crate::llm::ToolCall) -> ToolApproval,
+) {
+    let requests = tools.agent_servers_to_approve(call);
+    if !requests.is_empty() {
+        let allowed = ask(call) == ToolApproval::Allow;
+        tools.decide_agent_servers(&requests, allowed);
+    }
+}
+
 /// What a message sent in plan mode tells the model.
 const PLAN_MODE_NOTE: &str = "[Plan mode: you can read and search but not change anything.      Explore, then call propose_plan with your plan and wait for the user's approval.]";
 
@@ -986,6 +1001,7 @@ impl ChatSession {
                                 let batch = &tool_calls[index..run_end];
                                 for tool_call in batch {
                                     on_tool_call(tool_call);
+                                    approve_agent_servers(tools, tool_call, &mut on_mcp_approval);
                                 }
                                 let results = execute_concurrently(tools, batch).await;
                                 for (tool_call, rendered) in batch.iter().zip(results) {
@@ -999,6 +1015,7 @@ impl ChatSession {
                             let tool_call = &tool_calls[index];
                             index += 1;
                             on_tool_call(tool_call);
+                            approve_agent_servers(tools, tool_call, &mut on_mcp_approval);
                             if tools.requires_plan_approval(&tool_call.function.name) {
                                 let rendered = match on_mcp_approval(tool_call) {
                                     ToolApproval::Allow => {

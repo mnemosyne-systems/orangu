@@ -5,40 +5,101 @@
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 
-//! Streamable HTTP Model Context Protocol client support.
+//! Model Context Protocol client support over Streamable HTTP and stdio.
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
+    process::Stdio,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow};
+use process_wrap::tokio::CommandWrap;
 use rmcp::{
     RoleClient, ServiceExt,
     model::{CallToolRequestParams, JsonObject},
     service::RunningService,
     transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+        StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::{io::AsyncBufReadExt, sync::Mutex};
 
 use crate::{
-    config::{McpApprovalMode, McpServerConfiguration},
+    config::{McpApprovalMode, McpServerConfiguration, McpTransport},
     llm::{FunctionDefinition, ToolDefinition},
 };
 
 const MAX_TOOL_NAME: usize = 64;
 const MAX_RESULT_CHARS: usize = 20_000;
+const MAX_STDERR_LINE: usize = 2_000;
+// rmcp waits 3s for exit, then 3s after SIGTERM, before it kills.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct McpServer {
     service: RunningService<RoleClient, ()>,
     timeout: Duration,
     instructions: String,
+    /// A stdio server's process group, which outlives its leader.
+    #[cfg(unix)]
+    process_group: Option<u32>,
+}
+
+impl McpServer {
+    /// Close the connection and, for a stdio server, end its process tree.
+    async fn close(server: Arc<Self>) {
+        match Arc::try_unwrap(server) {
+            Ok(mut server) => {
+                let _ = server.service.close_with_timeout(CLOSE_TIMEOUT).await;
+                #[cfg(unix)]
+                if let Some(group) = server.process_group {
+                    // Safety: a plain syscall; ESRCH once the group is gone.
+                    unsafe {
+                        libc::killpg(group as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+            // A call still holds it: the drop that follows kills the child.
+            Err(server) => server.service.cancellation_token().cancel(),
+        }
+    }
+}
+
+// Every manager still alive, for [`shutdown_all`].
+static MANAGERS: std::sync::Mutex<Vec<std::sync::Weak<McpManager>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Shut down every live [`McpManager`]: call before the process exits or
+/// execs, which would otherwise leave stdio servers running.
+pub async fn shutdown_all() {
+    let managers = {
+        let mut managers = MANAGERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        managers.retain(|manager| manager.strong_count() > 0);
+        managers
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect::<Vec<_>>()
+    };
+    for manager in managers {
+        manager.shutdown().await;
+    }
+}
+
+async fn close_all(servers: Vec<Arc<McpServer>>) {
+    let closing = servers
+        .into_iter()
+        .map(|server| tokio::spawn(McpServer::close(server)))
+        .collect::<Vec<_>>();
+    for task in closing {
+        let _ = task.await;
+    }
 }
 
 #[derive(Clone)]
@@ -53,15 +114,18 @@ struct Route {
 /// workspace. It is shared by clones of a [`ToolExecutor`](crate::tools::ToolExecutor).
 pub struct McpManager {
     configurations: RwLock<HashMap<String, McpServerConfiguration>>,
+    workspace: PathBuf,
     refresh_lock: Mutex<()>,
     state: RwLock<McpState>,
 }
 
+#[derive(Default)]
 struct McpState {
     definitions: Vec<ToolDefinition>,
     routes: HashMap<String, Route>,
     status: Vec<String>,
     instructions: String,
+    servers: Vec<Arc<McpServer>>,
 }
 
 impl McpManager {
@@ -69,36 +133,57 @@ impl McpManager {
     /// a warning instead of preventing the workspace from opening.
     pub async fn connect_all(
         configurations: &HashMap<String, McpServerConfiguration>,
-        _workspace: &Path,
+        workspace: &Path,
     ) -> Result<(Arc<Self>, Vec<String>)> {
-        let (state, warnings) = build_state(configurations).await?;
-        Ok((
-            Arc::new(Self {
-                configurations: RwLock::new(configurations.clone()),
-                refresh_lock: Mutex::new(()),
-                state: RwLock::new(state),
-            }),
-            warnings,
-        ))
+        let (state, warnings) = build_state(configurations, workspace).await?;
+        let manager = Arc::new(Self {
+            configurations: RwLock::new(configurations.clone()),
+            workspace: workspace.to_path_buf(),
+            refresh_lock: Mutex::new(()),
+            state: RwLock::new(state),
+        });
+        let mut managers = MANAGERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        managers.retain(|manager| manager.strong_count() > 0);
+        managers.push(Arc::downgrade(&manager));
+        drop(managers);
+        Ok((manager, warnings))
     }
 
     /// Re-read the configured servers and atomically replace the exposed tool
-    /// set. Dropping the previous state closes its HTTP services.
+    /// set. The previous services are closed in the background.
     pub async fn refresh(
         &self,
         configurations: &HashMap<String, McpServerConfiguration>,
     ) -> Result<Vec<String>> {
         let _refresh = self.refresh_lock.lock().await;
-        let (state, warnings) = build_state(configurations).await?;
+        let (state, warnings) = build_state(configurations, &self.workspace).await?;
         *self
             .configurations
             .write()
             .map_err(|_| anyhow!("MCP configuration lock poisoned"))? = configurations.clone();
-        *self
-            .state
-            .write()
-            .map_err(|_| anyhow!("MCP state lock poisoned"))? = state;
+        // The routes go with the rest, so each server is closed, not shared.
+        let McpState { servers, .. } = std::mem::replace(
+            &mut *self
+                .state
+                .write()
+                .map_err(|_| anyhow!("MCP state lock poisoned"))?,
+            state,
+        );
+        tokio::spawn(close_all(servers));
         Ok(warnings)
+    }
+
+    /// Close every service and end every stdio server's process tree. Call
+    /// before exit or exec, which would otherwise leave them running.
+    pub async fn shutdown(&self) {
+        let _refresh = self.refresh_lock.lock().await;
+        let McpState { servers, .. } = match self.state.write() {
+            Ok(mut state) => std::mem::take(&mut *state),
+            Err(_) => return,
+        };
+        close_all(servers).await;
     }
 
     /// Start a non-blocking refresh for the synchronous slash-command path.
@@ -219,6 +304,7 @@ impl McpManager {
 
 async fn build_state(
     configurations: &HashMap<String, McpServerConfiguration>,
+    workspace: &Path,
 ) -> Result<(McpState, Vec<String>)> {
     let mut names = configurations.keys().cloned().collect::<Vec<_>>();
     names.sort();
@@ -229,6 +315,7 @@ async fn build_state(
     let mut status = Vec::new();
     let mut instructions = Vec::new();
     let mut used_names = HashSet::new();
+    let mut servers = Vec::new();
 
     for server_name in names {
         let configuration = &configurations[&server_name];
@@ -240,7 +327,7 @@ async fn build_state(
             status.push(format!("○ {server_name}: denied by approval policy"));
             continue;
         }
-        match connect_server(configuration).await {
+        match connect_server(&server_name, configuration, workspace).await {
             Ok((server, mut tools)) => {
                 // In name order, not the server's: the definitions are sorted
                 // below, but which of two colliding tools keeps its name is
@@ -255,6 +342,7 @@ async fn build_state(
                 }
                 let tool_count = tools.len();
                 let server = Arc::new(server);
+                servers.push(server.clone());
                 for tool in tools {
                     let original_name = tool.name.to_string();
                     if (!configuration.enabled_tools.is_empty()
@@ -306,6 +394,8 @@ async fn build_state(
             }
             Err(error) => {
                 if configuration.required {
+                    drop(routes);
+                    close_all(servers).await;
                     return Err(anyhow!(
                         "required MCP server '{server_name}' failed: {error:#}"
                     ));
@@ -322,6 +412,7 @@ async fn build_state(
             routes,
             status,
             instructions: instructions.join("\n\n"),
+            servers,
         },
         warnings,
     ))
@@ -353,10 +444,50 @@ async fn call_route(
 }
 
 async fn connect_server(
+    name: &str,
     configuration: &McpServerConfiguration,
+    workspace: &Path,
 ) -> Result<(McpServer, Vec<rmcp::model::Tool>)> {
     let startup_timeout = Duration::from_secs(configuration.startup_timeout_seconds);
-    let service = connect_http_server(configuration, startup_timeout).await?;
+    #[cfg(unix)]
+    let mut process_group = None;
+    let service = match &configuration.transport {
+        McpTransport::Http { endpoint } => connect_http_server(endpoint, startup_timeout).await?,
+        McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            let directory = match cwd {
+                Some(cwd) => workspace.join(cwd),
+                None => workspace.to_path_buf(),
+            };
+            let transport = spawn_stdio_server(name, command, args, env, &directory)?;
+            #[cfg(unix)]
+            {
+                process_group = transport.id();
+            }
+            let service = tokio::time::timeout(startup_timeout, ().serve(transport)).await;
+            #[cfg(unix)]
+            if !matches!(service, Ok(Ok(_)))
+                && let Some(group) = process_group
+            {
+                // Safety: a plain syscall; ESRCH once the group is gone.
+                unsafe {
+                    libc::killpg(group as libc::pid_t, libc::SIGKILL);
+                }
+            }
+            service
+                .map_err(|_| {
+                    anyhow!(
+                        "initialization timed out after {}s",
+                        startup_timeout.as_secs()
+                    )
+                })?
+                .map_err(|error| anyhow!("initialization failed: {error}"))?
+        }
+    };
     let tools = tokio::time::timeout(startup_timeout, service.list_all_tools())
         .await
         .map_err(|_| {
@@ -364,28 +495,34 @@ async fn connect_server(
                 "tool discovery timed out after {}s",
                 startup_timeout.as_secs()
             )
-        })?
-        .map_err(|error| anyhow!("tool discovery failed: {error}"))?;
+        })
+        .and_then(|listed| listed.map_err(|error| anyhow!("tool discovery failed: {error}")));
     let instructions = service
         .peer_info()
         .and_then(|info| info.instructions.clone())
         .unwrap_or_default();
-    Ok((
-        McpServer {
-            service,
-            timeout: Duration::from_secs(configuration.tool_timeout_seconds),
-            instructions,
-        },
-        tools,
-    ))
+    let server = McpServer {
+        service,
+        timeout: Duration::from_secs(configuration.tool_timeout_seconds),
+        instructions,
+        #[cfg(unix)]
+        process_group,
+    };
+    match tools {
+        Ok(tools) => Ok((server, tools)),
+        Err(error) => {
+            McpServer::close(Arc::new(server)).await;
+            Err(error)
+        }
+    }
 }
 
 async fn connect_http_server(
-    configuration: &McpServerConfiguration,
+    endpoint: &str,
     startup_timeout: Duration,
 ) -> Result<RunningService<RoleClient, ()>> {
     let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(configuration.endpoint.clone()),
+        StreamableHttpClientTransportConfig::with_uri(endpoint.to_string()),
     );
     tokio::time::timeout(startup_timeout, ().serve(transport))
         .await
@@ -396,6 +533,55 @@ async fn connect_http_server(
             )
         })?
         .map_err(|error| anyhow!("initialization failed: {error}"))
+}
+
+/// Start a stdio server in its own process group (Unix) or job object
+/// (Windows), so ending it ends everything it started, and log its stderr.
+fn spawn_stdio_server(
+    name: &str,
+    command: &str,
+    args: &[String],
+    env: &[(String, String)],
+    directory: &Path,
+) -> Result<TokioChildProcess> {
+    // Finds `npx.cmd` and other PATHEXT shims on Windows.
+    let mut program = rmcp::transport::which_command(command)
+        .map_err(|_| anyhow!("command '{command}' not found"))?;
+    program
+        .args(args)
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .current_dir(directory);
+    let mut wrapped = CommandWrap::from(program);
+    #[cfg(unix)]
+    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+    #[cfg(windows)]
+    wrapped.wrap(process_wrap::tokio::JobObject);
+    wrapped.wrap(process_wrap::tokio::KillOnDrop);
+    let (transport, stderr) = TokioChildProcess::builder(wrapped)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            anyhow!(
+                "failed to start '{command}' in {}: {error}",
+                directory.display()
+            )
+        })?;
+    if let Some(stderr) = stderr {
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stderr);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
+                let text = String::from_utf8_lossy(&line);
+                log::info!(
+                    "MCP server '{name}': {}",
+                    truncate(text.trim_end(), MAX_STDERR_LINE)
+                );
+                line.clear();
+            }
+        });
+    }
+    Ok(transport)
 }
 
 fn exposed_tool_name(server: &str, original: &str) -> String {
@@ -460,5 +646,83 @@ mod tests {
         let name = exposed_tool_name("files", "read.file");
         assert!(name.starts_with("mcp__files__read_file__"));
         assert!(name.len() <= MAX_TOOL_NAME);
+    }
+
+    // Answers initialize, tools/list and tools/call; the call returns the pid
+    // of a child it leaves behind, which must not outlive shutdown.
+    #[cfg(unix)]
+    const STDIO_SERVER: &str = r#"
+import json, subprocess, sys
+child = subprocess.Popen(["sleep", "300"])
+sys.stderr.write("started\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg["method"]
+    if method == "initialize":
+        result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "pid", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": str(child.pid)}]}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_server_runs_and_its_tree_ends_on_shutdown() {
+        if rmcp::transport::which_command("python3").is_err() {
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let configurations = HashMap::from([(
+            "t".to_string(),
+            McpServerConfiguration {
+                transport: McpTransport::Stdio {
+                    command: "python3".into(),
+                    args: vec!["-c".into(), STDIO_SERVER.into()],
+                    env: Vec::new(),
+                    cwd: None,
+                },
+                startup_timeout_seconds: 10,
+                tool_timeout_seconds: 10,
+                enabled: true,
+                required: true,
+                enabled_tools: Vec::new(),
+                disabled_tools: Vec::new(),
+                approval_mode: McpApprovalMode::Auto,
+            },
+        )]);
+        let (manager, warnings) = McpManager::connect_all(&configurations, workspace.path())
+            .await
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let output = manager.execute("mcp__t__pid", &Map::new()).await.unwrap();
+        let output: Value = serde_json::from_str(&output).unwrap();
+        let pid: libc::pid_t = output["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let alive = || {
+            // Safety: signal 0 only checks that the process exists.
+            let exists = unsafe { libc::kill(pid, 0) == 0 };
+            exists
+                && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| stat.contains(") Z "))
+        };
+        assert!(alive());
+
+        manager.shutdown().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(), "the server's child {pid} outlived shutdown");
+        assert!(manager.definitions().is_empty());
     }
 }

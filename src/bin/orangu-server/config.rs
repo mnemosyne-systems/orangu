@@ -2364,10 +2364,21 @@ pub fn load_mcp_servers(path: &Path) -> Result<Vec<McpConfiguration>> {
     Ok(mcp_servers)
 }
 
+/// Why a stdio MCP server is refused: the server never starts processes for
+/// its MCP inventory, and its API never starts them for a request.
+pub const STDIO_MCP_UNSUPPORTED: &str =
+    "stdio MCP servers are not supported by orangu-server; give an HTTP endpoint";
+
 fn parse_mcp_configuration(
     name: String,
     values: HashMap<String, String>,
 ) -> Result<McpConfiguration> {
+    if ["command", "args", "env", "cwd"]
+        .iter()
+        .any(|key| values.contains_key(*key))
+    {
+        bail!("[{name}]: {STDIO_MCP_UNSUPPORTED}");
+    }
     let endpoint = values
         .get("endpoint")
         .map(|value| value.trim().to_string())
@@ -3155,6 +3166,10 @@ mod tests {
         };
         assert!(bad.validate().is_err());
         assert!(docs.validate().is_ok());
+
+        std::fs::write(file.path(), "[fs]\ncommand = npx\nargs = -y server\n").unwrap();
+        let error = load_mcp_servers(file.path()).unwrap_err().to_string();
+        assert!(error.contains("[fs]: stdio MCP servers are not supported"));
     }
 
     /// `image_lora` absent or `auto` serves the adapter found under the

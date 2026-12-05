@@ -100,7 +100,8 @@ pub(crate) async fn wait_for_response(
                         tool_call,
                         server.clone(),
                         approval_tools.workspace(),
-                    );
+                    )
+                    .with_agent_servers(approval_tools.agent_servers_to_approve(tool_call));
                     if let Ok(mut state) = sta.lock() {
                         state.pending_mcp_approval = Some(request);
                     }
@@ -400,7 +401,7 @@ async fn drive_handle(
                             crate::approval::ApprovalKey::Changed => Some(()),
                             crate::approval::ApprovalKey::Decided(choice) => {
                                 output_state.push_text(
-                                    &choice.record(&request.tool, request.server.as_deref()),
+                                    &request.record(&choice),
                                 );
                                 let _ = request.decision.send(choice);
                                 Some(())

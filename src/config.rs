@@ -128,11 +128,11 @@ pub struct ClientAppConfiguration {
     pub knowledge: Vec<std::path::PathBuf>,
 }
 
-/// A configured Model Context Protocol server that is already running and
-/// exposes a Streamable HTTP endpoint.
+/// A configured Model Context Protocol server: one already running behind a
+/// Streamable HTTP endpoint, or one orangu starts and talks to over stdio.
 #[derive(Clone, Debug, Serialize)]
 pub struct McpServerConfiguration {
-    pub endpoint: String,
+    pub transport: McpTransport,
     pub startup_timeout_seconds: u64,
     pub tool_timeout_seconds: u64,
     pub enabled: bool,
@@ -140,6 +140,84 @@ pub struct McpServerConfiguration {
     pub enabled_tools: Vec<String>,
     pub disabled_tools: Vec<String>,
     pub approval_mode: McpApprovalMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "transport", rename_all = "lowercase")]
+pub enum McpTransport {
+    Http {
+        endpoint: String,
+    },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        // Often holds tokens.
+        #[serde(skip)]
+        env: Vec<(String, String)>,
+        /// Relative to the workspace; the workspace when unset.
+        cwd: Option<PathBuf>,
+    },
+}
+
+impl McpTransport {
+    /// The transport `/mcp add` means: a URL is HTTP, anything else is a
+    /// command and its arguments.
+    pub fn from_words(words: &[String]) -> Result<Self> {
+        let Some((first, rest)) = words.split_first() else {
+            return Err(anyhow!("MCP server needs an endpoint or a command"));
+        };
+        let lower = first.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            if !rest.is_empty() {
+                return Err(anyhow!("an HTTP MCP endpoint takes no arguments"));
+            }
+            return Ok(Self::Http {
+                endpoint: first.clone(),
+            });
+        }
+        Ok(Self::Stdio {
+            command: first.clone(),
+            args: rest.to_vec(),
+            env: Vec::new(),
+            cwd: None,
+        })
+    }
+
+    /// A stdio server's whole command line as a shell would read it: its
+    /// environment, the command and arguments, and where it runs.
+    pub fn command_line(&self) -> Option<String> {
+        let Self::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } = self
+        else {
+            return None;
+        };
+        let quote = |word: &str| {
+            if !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+%".contains(c))
+            {
+                word.to_string()
+            } else {
+                format!("'{}'", word.replace('\'', r"'\''"))
+            }
+        };
+        let mut words: Vec<String> = env
+            .iter()
+            .map(|(key, value)| format!("{key}={}", quote(value)))
+            .collect();
+        words.push(quote(command));
+        words.extend(args.iter().map(|arg| quote(arg)));
+        let mut line = words.join(" ");
+        if let Some(cwd) = cwd {
+            line.push_str(&format!(" (in {})", cwd.display()));
+        }
+        Some(line)
+    }
 }
 
 impl ClientAppConfiguration {
@@ -555,6 +633,19 @@ pub fn valid_mcp_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+const MCP_KEYS: &[&str] = &[
+    "endpoint",
+    "timeout",
+    "startup_timeout",
+    "tool_timeout",
+    "enabled",
+    "required",
+    "enabled_tools",
+    "disabled_tools",
+    "approval_mode",
+];
+const MCP_STDIO_KEYS: &[&str] = &["command", "args", "env", "cwd"];
+
 fn parse_mcp_profiles(
     sections: &mut HashMap<String, HashMap<String, String>>,
 ) -> Result<HashMap<String, McpServerConfiguration>> {
@@ -574,97 +665,13 @@ fn parse_mcp_profiles(
                 "invalid MCP server name '{name}'; use ASCII letters, digits, '_' or '-'"
             ));
         }
-
         for key in values.keys() {
-            match key.as_str() {
-                "endpoint" | "timeout" | "startup_timeout" | "tool_timeout" | "enabled"
-                | "required" | "enabled_tools" | "disabled_tools" | "approval_mode" => {}
-                _ => return Err(anyhow!("unknown key [{section_name}].{key}")),
+            if !MCP_KEYS.contains(&key.as_str()) && !MCP_STDIO_KEYS.contains(&key.as_str()) {
+                return Err(anyhow!("unknown key [{section_name}].{key}"));
             }
         }
-
-        let endpoint = values
-            .get("endpoint")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow!("[{section_name}].endpoint must not be empty"))?;
-        let timeout_seconds = values
-            .get("timeout")
-            .map(|value| {
-                value
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|err| anyhow!("invalid [{section_name}].timeout: {err}"))
-            })
-            .transpose()?
-            .unwrap_or_else(default_mcp_timeout);
-        let startup_timeout_seconds = values
-            .get("startup_timeout")
-            .map(|value| value.trim().parse::<u64>())
-            .transpose()
-            .map_err(|err| anyhow!("invalid [{section_name}].startup_timeout: {err}"))?
-            .unwrap_or(timeout_seconds);
-        let tool_timeout_seconds = values
-            .get("tool_timeout")
-            .map(|value| value.trim().parse::<u64>())
-            .transpose()
-            .map_err(|err| anyhow!("invalid [{section_name}].tool_timeout: {err}"))?
-            .unwrap_or(timeout_seconds);
-        if startup_timeout_seconds == 0 || tool_timeout_seconds == 0 {
-            return Err(anyhow!(
-                "[{section_name}] MCP timeouts must be greater than zero"
-            ));
-        }
-        let enabled = values
-            .get("enabled")
-            .map(|value| parse_feedback_bool(value))
-            .unwrap_or(true);
-        let required = values
-            .get("required")
-            .map(|value| parse_feedback_bool(value))
-            .unwrap_or(false);
-        let list = |key: &str| -> Vec<String> {
-            values
-                .get(key)
-                .map(|value| {
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let approval_mode = match values
-            .get("approval_mode")
-            .map(|value| value.trim().to_lowercase())
-            .as_deref()
-        {
-            None | Some("auto") | Some("approve") => McpApprovalMode::Auto,
-            Some("prompt") => McpApprovalMode::Prompt,
-            Some("writes") => McpApprovalMode::Writes,
-            Some("deny") => McpApprovalMode::Deny,
-            Some(value) => {
-                return Err(anyhow!(
-                    "invalid [{section_name}].approval_mode '{value}'; expected auto, prompt, writes, or deny"
-                ));
-            }
-        };
-
-        profiles.insert(
-            name,
-            McpServerConfiguration {
-                endpoint,
-                startup_timeout_seconds,
-                tool_timeout_seconds,
-                enabled,
-                required,
-                enabled_tools: list("enabled_tools"),
-                disabled_tools: list("disabled_tools"),
-                approval_mode,
-            },
-        );
+        let transport = parse_mcp_transport(&values, &section_name)?;
+        profiles.insert(name, parse_mcp_profile(&values, &section_name, transport)?);
     }
 
     // An opt-in short profile for a service that already exposes MCP over HTTP.
@@ -685,73 +692,132 @@ fn parse_mcp_profiles(
             return Err(anyhow!("MCP server '{name}' is configured more than once"));
         }
         for key in values.keys() {
-            match key.as_str() {
-                "mcp" | "endpoint" | "timeout" | "startup_timeout" | "tool_timeout" | "enabled"
-                | "required" | "enabled_tools" | "disabled_tools" | "approval_mode" => {}
-                _ => return Err(anyhow!("unknown key [{name}].{key} for an MCP server")),
+            if key == "mcp" || MCP_KEYS.contains(&key.as_str()) {
+                continue;
             }
+            if MCP_STDIO_KEYS.contains(&key.as_str()) {
+                return Err(anyhow!(
+                    "[{name}].{key}: a stdio MCP server needs an [mcp.{name}] section"
+                ));
+            }
+            return Err(anyhow!("unknown key [{name}].{key} for an MCP server"));
         }
         let endpoint = values
             .get("endpoint")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("[{name}].endpoint must not be empty for HTTP MCP"))?;
-        let timeout_seconds = values
-            .get("timeout")
-            .map(|value| value.trim().parse::<u64>())
-            .transpose()
-            .map_err(|err| anyhow!("invalid [{name}].timeout: {err}"))?
-            .unwrap_or_else(default_mcp_timeout);
-        let startup_timeout_seconds = values
-            .get("startup_timeout")
-            .map(|value| value.trim().parse::<u64>())
-            .transpose()
-            .map_err(|err| anyhow!("invalid [{name}].startup_timeout: {err}"))?
-            .unwrap_or(timeout_seconds);
-        let tool_timeout_seconds = values
-            .get("tool_timeout")
-            .map(|value| value.trim().parse::<u64>())
-            .transpose()
-            .map_err(|err| anyhow!("invalid [{name}].tool_timeout: {err}"))?
-            .unwrap_or(timeout_seconds);
-        if startup_timeout_seconds == 0 || tool_timeout_seconds == 0 {
-            return Err(anyhow!("[{name}] MCP timeouts must be greater than zero"));
-        }
-        let list = |key: &str| {
-            values
-                .get(key)
-                .map(|value| {
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let approval_mode = parse_mcp_approval_mode(values.get("approval_mode"), &name)?;
-        profiles.insert(
-            name,
-            McpServerConfiguration {
-                endpoint,
-                startup_timeout_seconds,
-                tool_timeout_seconds,
-                enabled: values
-                    .get("enabled")
-                    .map(|value| parse_feedback_bool(value))
-                    .unwrap_or(true),
-                required: values
-                    .get("required")
-                    .map(|value| parse_feedback_bool(value))
-                    .unwrap_or(false),
-                enabled_tools: list("enabled_tools"),
-                disabled_tools: list("disabled_tools"),
-                approval_mode,
-            },
-        );
+        let transport = McpTransport::Http { endpoint };
+        profiles.insert(name.clone(), parse_mcp_profile(&values, &name, transport)?);
     }
     Ok(profiles)
+}
+
+fn parse_mcp_transport(
+    values: &HashMap<String, String>,
+    section_name: &str,
+) -> Result<McpTransport> {
+    let value = |key: &str| {
+        values
+            .get(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    match (value("endpoint"), value("command")) {
+        (Some(_), Some(_)) => Err(anyhow!(
+            "[{section_name}] sets both endpoint and command; use endpoint for HTTP or command for stdio"
+        )),
+        (None, None) => Err(anyhow!(
+            "[{section_name}] needs an endpoint (HTTP) or a command (stdio)"
+        )),
+        (Some(endpoint), None) => {
+            if let Some(key) = ["args", "env", "cwd"]
+                .into_iter()
+                .find(|key| values.contains_key(*key))
+            {
+                return Err(anyhow!("[{section_name}].{key} needs a command"));
+            }
+            Ok(McpTransport::Http { endpoint })
+        }
+        (None, Some(command)) => {
+            let words = |key: &str| -> Result<Vec<String>> {
+                value(key)
+                    .map(|value| split_words(&value))
+                    .transpose()
+                    .map_err(|err| anyhow!("invalid [{section_name}].{key}: {err}"))
+                    .map(Option::unwrap_or_default)
+            };
+            let args = words("args")?;
+            let env = words("env")?
+                .into_iter()
+                .map(|word| {
+                    word.split_once('=')
+                        .filter(|(key, _)| !key.is_empty())
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .ok_or_else(|| {
+                            anyhow!("invalid [{section_name}].env: every entry must be KEY=value")
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(McpTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd: value("cwd").map(PathBuf::from),
+            })
+        }
+    }
+}
+
+fn parse_mcp_profile(
+    values: &HashMap<String, String>,
+    section_name: &str,
+    transport: McpTransport,
+) -> Result<McpServerConfiguration> {
+    let seconds = |key: &str| {
+        values
+            .get(key)
+            .map(|value| value.trim().parse::<u64>())
+            .transpose()
+            .map_err(|err| anyhow!("invalid [{section_name}].{key}: {err}"))
+    };
+    let timeout_seconds = seconds("timeout")?.unwrap_or_else(default_mcp_timeout);
+    let startup_timeout_seconds = seconds("startup_timeout")?.unwrap_or(timeout_seconds);
+    let tool_timeout_seconds = seconds("tool_timeout")?.unwrap_or(timeout_seconds);
+    if startup_timeout_seconds == 0 || tool_timeout_seconds == 0 {
+        return Err(anyhow!(
+            "[{section_name}] MCP timeouts must be greater than zero"
+        ));
+    }
+    let flag = |key: &str, default: bool| {
+        values
+            .get(key)
+            .map(|value| parse_feedback_bool(value))
+            .unwrap_or(default)
+    };
+    let list = |key: &str| -> Vec<String> {
+        values
+            .get(key)
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(McpServerConfiguration {
+        transport,
+        startup_timeout_seconds,
+        tool_timeout_seconds,
+        enabled: flag("enabled", true),
+        required: flag("required", false),
+        enabled_tools: list("enabled_tools"),
+        disabled_tools: list("disabled_tools"),
+        approval_mode: parse_mcp_approval_mode(values.get("approval_mode"), section_name)?,
+    })
 }
 
 fn parse_mcp_approval_mode(value: Option<&String>, section_name: &str) -> Result<McpApprovalMode> {
@@ -764,6 +830,67 @@ fn parse_mcp_approval_mode(value: Option<&String>, section_name: &str) -> Result
             "invalid [{section_name}].approval_mode '{value}'; expected auto, prompt, writes, or deny"
         )),
     }
+}
+
+/// The words of a config value: whitespace separates them, `"…"` or `'…'`
+/// groups, and a backslash is literal so Windows paths need no escaping.
+pub fn split_words(value: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote = None;
+    for ch in value.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(anyhow!("unterminated quote"));
+    }
+    if in_word {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+/// `words` written so that [`split_words`] reads them back.
+pub fn join_words(words: &[String]) -> Result<String> {
+    words
+        .iter()
+        .map(|word| {
+            // A leading `#` or `;` would be read back as a comment.
+            let plain = !word.is_empty()
+                && !word.starts_with(['#', ';'])
+                && !word
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'');
+            if plain {
+                Ok(word.clone())
+            } else if !word.contains('"') {
+                Ok(format!("\"{word}\""))
+            } else if !word.contains('\'') {
+                Ok(format!("'{word}'"))
+            } else {
+                Err(anyhow!("'{word}' holds both kinds of quote"))
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|words| words.join(" "))
 }
 
 pub const DEFAULT_PLATFORM: &str = "github";
@@ -822,26 +949,57 @@ pub fn set_client_theme(path: &Path, new_theme: &str) -> Result<()> {
     Ok(())
 }
 
-/// Add a running HTTP MCP endpoint without rewriting unrelated config.
-pub fn add_mcp_server(path: &Path, name: &str, endpoint: &str) -> Result<()> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
+/// The `[mcp.<name>]` lines that say how to reach `transport`.
+fn mcp_transport_lines(transport: &McpTransport) -> Result<Vec<String>> {
+    Ok(match transport {
+        McpTransport::Http { endpoint } => {
+            if endpoint.trim().is_empty() {
+                return Err(anyhow!("MCP endpoint must not be empty"));
+            }
+            vec![format!("endpoint = {}", endpoint.trim())]
+        }
+        McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            if command.trim().is_empty() {
+                return Err(anyhow!("MCP command must not be empty"));
+            }
+            let mut lines = vec![format!("command = {}", command.trim())];
+            if !args.is_empty() {
+                lines.push(format!("args = {}", join_words(args)?));
+            }
+            if !env.is_empty() {
+                let env = env
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>();
+                lines.push(format!("env = {}", join_words(&env)?));
+            }
+            if let Some(cwd) = cwd {
+                lines.push(format!("cwd = {}", cwd.display()));
+            }
+            lines
+        }
+    })
+}
+
+/// Add an MCP server without rewriting unrelated config.
+pub fn add_mcp_server(path: &Path, name: &str, transport: &McpTransport) -> Result<()> {
+    if !valid_mcp_name(name) {
         return Err(anyhow!(
             "invalid MCP server name '{name}'; use ASCII letters, digits, '_' or '-'"
         ));
     }
-    if endpoint.trim().is_empty() {
-        return Err(anyhow!("MCP endpoint must not be empty"));
-    }
+    let lines = mcp_transport_lines(transport)?;
     let contents = std::fs::read_to_string(path)?;
     let header = format!("[mcp.{name}]");
     if contents.lines().any(|line| line.trim() == header) {
         return Err(anyhow!("MCP server '{name}' is already configured"));
     }
-    let addition = format!("{header}\nendpoint = {}\n", endpoint.trim());
+    let addition = format!("{header}\n{}\n", lines.join("\n"));
     let separator = if contents.is_empty() || contents.ends_with("\n\n") {
         ""
     } else if contents.ends_with('\n') {
@@ -853,12 +1011,11 @@ pub fn add_mcp_server(path: &Path, name: &str, endpoint: &str) -> Result<()> {
     Ok(())
 }
 
-/// Update an existing MCP endpoint. Removal is intentionally not supported at
-/// runtime: disable it in configuration and restart when it must go away.
-pub fn modify_mcp_server(path: &Path, name: &str, endpoint: &str) -> Result<()> {
-    if endpoint.trim().is_empty() {
-        return Err(anyhow!("MCP endpoint must not be empty"));
-    }
+/// Point an existing MCP server at a new endpoint or command. Removal is
+/// intentionally not supported at runtime: disable it in configuration and
+/// restart when it must go away.
+pub fn modify_mcp_server(path: &Path, name: &str, transport: &McpTransport) -> Result<()> {
+    let replacement = mcp_transport_lines(transport)?;
     let contents = std::fs::read_to_string(path)?;
     let header = format!("[mcp.{name}]");
     let mut lines = contents.lines().map(str::to_string).collect::<Vec<_>>();
@@ -870,15 +1027,32 @@ pub fn modify_mcp_server(path: &Path, name: &str, endpoint: &str) -> Result<()> 
         .position(|line| line.trim().starts_with('[') && line.trim().ends_with(']'))
         .map(|offset| start + 1 + offset)
         .unwrap_or(lines.len());
-    let replacement = format!("endpoint = {}", endpoint.trim());
-    if let Some(line) = lines[start + 1..end]
-        .iter_mut()
-        .find(|line| line.trim_start().starts_with("endpoint"))
-    {
-        *line = replacement;
-    } else {
-        lines.insert(end, replacement);
+    // A new command keeps the server's env and cwd unless it gives its own.
+    let mut replaced = vec!["endpoint", "command", "args", "env", "cwd"];
+    if let McpTransport::Stdio { env, cwd, .. } = transport {
+        replaced
+            .retain(|key| !((*key == "env" && env.is_empty()) || (*key == "cwd" && cwd.is_none())));
     }
+    let transport_key = |line: &str| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| replaced.contains(&key.trim()))
+    };
+    let first = lines[start + 1..end]
+        .iter()
+        .position(|line| transport_key(line))
+        .map(|offset| start + 1 + offset);
+    let mut section = lines.drain(start + 1..end).collect::<Vec<_>>();
+    section.retain(|line| !transport_key(line));
+    // Where the old transport lines began, or after the last setting.
+    let at = match first {
+        Some(first) => first - start - 1,
+        None => section
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .map_or(0, |last| last + 1),
+    };
+    section.splice(at..at, replacement);
+    lines.splice(start + 1..start + 1, section);
     std::fs::write(path, lines.join("\n") + "\n")?;
     Ok(())
 }
@@ -1276,21 +1450,97 @@ mod tests {
         assert_eq!(conf.llms.len(), 1);
         assert_eq!(conf.mcp_servers.len(), 1);
         let server = &conf.mcp_servers["filesystem"];
-        assert_eq!(server.endpoint, "http://localhost:8101/mcp");
+        assert_eq!(
+            server.transport,
+            McpTransport::Http {
+                endpoint: "http://localhost:8101/mcp".into()
+            }
+        );
         assert_eq!(server.startup_timeout_seconds, 12);
         assert_eq!(server.tool_timeout_seconds, 12);
     }
 
     #[test]
     fn rejects_invalid_mcp_configuration() {
+        let error = |section: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                file,
+                "[orangu]\nserver = main\n\n[main]\nendpoint = http://localhost:8100/v1\nmodel = model\n\n{section}"
+            )
+            .unwrap();
+            load_client_configuration(file.path())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error("[mcp.bad]\nurl = x\n").contains("unknown key [mcp.bad].url"));
+        assert!(error("[mcp.bad]\nendpoint = http://h/mcp\ncommand = x\n").contains("both"));
+        assert!(error("[mcp.bad]\ntimeout = 5\n").contains("needs an endpoint"));
+        assert!(
+            error("[mcp.bad]\nendpoint = http://h/mcp\nargs = x\n")
+                .contains("args needs a command")
+        );
+        let env = error("[mcp.bad]\ncommand = x\nenv = secret\n");
+        assert!(env.contains("KEY=value") && !env.contains("secret"));
+        assert!(error("[mcp.bad]\ncommand = x\nargs = \"open\n").contains("unterminated"));
+        assert!(error("[bad]\nmcp = true\ncommand = x\n").contains("[mcp.bad] section"));
+    }
+
+    #[test]
+    fn parses_stdio_mcp_server() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         writeln!(
             file,
-            "[orangu]\nserver = main\n\n[main]\nendpoint = http://localhost:8100/v1\nmodel = model\n\n[mcp.bad]\ncommand = example\n"
+            "[orangu]\nserver = main\n\n[main]\nendpoint = http://localhost:8100/v1\nmodel = model\n\n[mcp.fs]\ncommand = npx\nargs = -y @modelcontextprotocol/server-filesystem \"C:\\My Files\" ''\nenv = TOKEN=a=b EMPTY=\ncwd = sub\n"
         )
         .unwrap();
-        let error = load_client_configuration(file.path()).unwrap_err();
-        assert!(error.to_string().contains("unknown key [mcp.bad].command"));
+        let conf = load_client_configuration(file.path()).unwrap();
+        assert_eq!(
+            conf.mcp_servers["fs"].transport,
+            McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec![
+                    "-y".into(),
+                    "@modelcontextprotocol/server-filesystem".into(),
+                    r"C:\My Files".into(),
+                    String::new(),
+                ],
+                env: vec![
+                    ("TOKEN".into(), "a=b".into()),
+                    ("EMPTY".into(), String::new())
+                ],
+                cwd: Some(PathBuf::from("sub")),
+            }
+        );
+        assert_eq!(
+            conf.mcp_servers["fs"].transport.command_line().unwrap(),
+            r"TOKEN=a=b EMPTY='' npx -y @modelcontextprotocol/server-filesystem 'C:\My Files' '' (in sub)"
+        );
+        let http = McpTransport::Http {
+            endpoint: "http://h".into(),
+        };
+        assert_eq!(http.command_line(), None);
+    }
+
+    #[test]
+    fn words_round_trip() {
+        let words: Vec<String> = [
+            "a",
+            r"C:\x y",
+            "",
+            "say \"hi\"",
+            "it's",
+            "#dev",
+            ";x",
+            "a#b",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(split_words(&join_words(&words).unwrap()).unwrap(), words);
+        assert_eq!(
+            split_words(r"C:\bin\tool.exe").unwrap(),
+            [r"C:\bin\tool.exe"]
+        );
     }
 
     #[test]
@@ -1721,17 +1971,53 @@ mod tests {
     fn adds_and_modifies_mcp_profile_without_touching_other_sections() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         writeln!(file, "[orangu]\nserver = main\n\n[main]\nendpoint = http://localhost:8100/v1\nmodel = model\n").unwrap();
-        add_mcp_server(file.path(), "filesystem", "http://localhost:8101/mcp").unwrap();
+        let words = |line: &str| McpTransport::from_words(&split_words(line).unwrap()).unwrap();
+        let http = words("http://localhost:8101/mcp");
+        add_mcp_server(file.path(), "filesystem", &http).unwrap();
+        let config = load_client_configuration(file.path()).unwrap();
+        assert_eq!(config.mcp_servers["filesystem"].transport, http);
+
+        let stdio = words("npx -y \"server fs\"");
+        modify_mcp_server(file.path(), "filesystem", &stdio).unwrap();
+        let config = load_client_configuration(file.path()).unwrap();
+        assert_eq!(config.mcp_servers["filesystem"].transport, stdio);
+
+        // A new command keeps the token and directory already configured.
+        let contents = std::fs::read_to_string(file.path()).unwrap();
+        std::fs::write(
+            file.path(),
+            contents.replace(
+                "[mcp.filesystem]\n",
+                "[mcp.filesystem]\nenv = TOKEN=t\ncwd = sub\n",
+            ),
+        )
+        .unwrap();
+        let args = words("npx -y other --channel #dev");
+        modify_mcp_server(file.path(), "filesystem", &args).unwrap();
         let config = load_client_configuration(file.path()).unwrap();
         assert_eq!(
-            config.mcp_servers["filesystem"].endpoint,
-            "http://localhost:8101/mcp"
+            config.mcp_servers["filesystem"].transport,
+            McpTransport::Stdio {
+                command: "npx".into(),
+                args: ["-y", "other", "--channel", "#dev"]
+                    .map(String::from)
+                    .to_vec(),
+                env: vec![("TOKEN".into(), "t".into())],
+                cwd: Some(PathBuf::from("sub")),
+            }
         );
 
-        modify_mcp_server(file.path(), "filesystem", "http://localhost:8102/mcp").unwrap();
+        modify_mcp_server(
+            file.path(),
+            "filesystem",
+            &words("http://localhost:8102/mcp"),
+        )
+        .unwrap();
         let contents = std::fs::read_to_string(file.path()).unwrap();
         assert!(contents.contains("[main]"));
         assert!(contents.contains("endpoint = http://localhost:8102/mcp"));
+        assert!(!contents.contains("command") && !contents.contains("args"));
+        assert!(!contents.contains("env") && !contents.contains("cwd"));
     }
 
     #[test]
@@ -1745,7 +2031,12 @@ mod tests {
         let config = load_client_configuration(file.path()).unwrap();
         assert_eq!(config.llms.len(), 2);
         let mcp = &config.mcp_servers["pgmoneta"];
-        assert_eq!(mcp.endpoint, "http://localhost:8100/mcp");
+        assert_eq!(
+            mcp.transport,
+            McpTransport::Http {
+                endpoint: "http://localhost:8100/mcp".into()
+            }
+        );
         assert_eq!(mcp.approval_mode, McpApprovalMode::Writes);
     }
 }

@@ -15,7 +15,7 @@ tools available. `orangu-server` passes the array through to the template and
 translates the answer back — see **Tool calling** in the Inference server
 chapter for which answer formats it recognises.
 
-Configured Streamable HTTP MCP servers can add tools to this list. Their names are
+Configured MCP servers, over Streamable HTTP or stdio, can add tools to this list. Their names are
 namespaced as `mcp__<server>__<tool>` so they cannot collide with built-in tools
 or another server. orangu discovers them once when a workspace opens; a server
 that cannot be reached is disabled with a warning while built-in and other MCP tools
@@ -858,14 +858,33 @@ mcpServers:
   - docs:                   # the agent's own, connected for its runs
       type: http
       url: http://localhost:8300/mcp
+  - files:                  # a stdio server the agent starts
+      type: stdio
+      command: npx
+      args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+      env:
+        LOG_LEVEL: warn
+      cwd: tools            # relative to the workspace; optional
 ```
 
 The servers it lists come with the agent even when `tools` does not name
-them. An inline server is connected when the agent starts and needs no
-approval; a configured server of the same name wins over it. orangu speaks
-Streamable HTTP only: a `stdio` or `sse` server, a name that is not
-configured, or a server that cannot be reached is left out, and the agent is
-told which.
+them. An inline server is connected when the agent starts and its tools need
+no approval; a configured server of the same name wins over it. An inline
+server is Streamable HTTP (`url`) or stdio (`command`, with optional `args`,
+`env` and `cwd`). A stdio server runs only while the agent does, in its own
+process group or job object, like a `[mcp.<name>]` one.
+
+An agent file in the workspace (`.orangu/agents/` or `.claude/agents/`) could
+come with a repository you have just cloned, so orangu asks before it starts
+one of its stdio servers: the approval panel names the agent and shows each
+server's whole command line, with its environment. `y` starts them for the
+rest of the session; `n` runs the agent without them. orangu asks once per
+agent and server in a session. Where nobody can be asked (noninteractive
+runs, or an agent started by a subagent before you allowed it), the server is
+not started. Your own agents in `~/.orangu/agents/` or `~/.claude/agents/`
+and those defined with `--agents` start theirs without asking. An inline
+`sse` server, a name that is not configured, a server that is not started, or
+one that cannot be reached is left out, and the agent is told which.
 
 **`memory`** gives the agent notes that outlive the task:
 

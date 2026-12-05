@@ -313,6 +313,7 @@ pub(super) fn mcp_servers(given: &Value) -> Result<Vec<Value>, String> {
             .get("name")
             .and_then(Value::as_str)
             .ok_or("an mcp_servers entry needs a `name`")?;
+        stdio_refused(name, server)?;
         let url = server
             .get("url")
             .and_then(Value::as_str)
@@ -326,6 +327,18 @@ pub(super) fn mcp_servers(given: &Value) -> Result<Vec<Value>, String> {
         out.push(json!({"type": "url", "name": name, "url": url}));
     }
     Ok(out)
+}
+
+/// Refuses an `mcp_servers` entry that is not a URL server: orangu-server
+/// never starts a process for a request.
+pub(super) fn stdio_refused(name: &str, server: &Value) -> Result<(), String> {
+    let kind = server.get("type").and_then(Value::as_str);
+    if server.get("command").is_some() || kind.is_some_and(|kind| kind != "url") {
+        return Err(format!(
+            "MCP server '{name}': stdio MCP servers are not supported; use type \"url\""
+        ));
+    }
+    Ok(())
 }
 
 /// `tools` checked and filled in, against the agent's MCP servers.
@@ -1190,6 +1203,22 @@ pub async fn archive_environment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_servers_refuse_stdio() {
+        let ok = mcp_servers(&json!([{"type": "url", "name": "docs", "url": "http://h/mcp"}]));
+        assert_eq!(ok.unwrap().len(), 1);
+        for server in [
+            json!({"type": "stdio", "name": "fs", "command": "npx"}),
+            json!({"name": "fs", "command": "npx", "url": "http://h/mcp"}),
+        ] {
+            let error = mcp_servers(&json!([server])).unwrap_err();
+            assert!(
+                error.contains("stdio MCP servers are not supported"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn a_bare_model_id_gets_standard_speed_and_effort_is_an_object() {
