@@ -1270,6 +1270,7 @@ mod tests {
             code_max_tokens: 0,
             system_prompt: "".to_string(),
             model_verbosity: None,
+            speech: None,
         };
 
         // Still in prefill (no output yet) with cache progress reported: shows

@@ -797,6 +797,7 @@ mod tests {
             code_max_tokens: 0,
             system_prompt: "".to_string(),
             model_verbosity: None,
+            speech: None,
         };
 
         // `code_max_tokens = 0` leaves chat responses uncapped; a non-zero
@@ -877,6 +878,7 @@ mod tests {
             code_max_tokens: 0,
             system_prompt: "".to_string(),
             model_verbosity: None,
+            speech: None,
         };
         let client = OpenAiClient::from_profile(&profile)
             .expect("client")
@@ -945,6 +947,7 @@ mod tests {
             code_max_tokens: 0,
             system_prompt: "".to_string(),
             model_verbosity: None,
+            speech: None,
         };
         let response = OpenAiClient::from_profile(&profile)
             .expect("client")
