@@ -275,6 +275,12 @@ pub struct CoordinatorLlmEntry {
     /// place — a coordinator-managed profile has no obvious single "the"
     /// web UI port across every role, so this is opt-in per profile only.
     pub web: Option<u16>,
+    /// Forwarded to this profile's generated `[orangu-server].speech` key:
+    /// the speech-to-text model loaded beside the profile's own. A profile
+    /// with one is where `/v1/audio/transcriptions` goes.
+    pub speech: Option<String>,
+    /// Forwarded to this profile's generated `[orangu-server].tts` key.
+    pub tts: Option<String>,
 }
 
 impl CoordinatorLlmEntry {
@@ -300,6 +306,8 @@ impl CoordinatorLlmEntry {
             && self.slots == other.slots
             && self.context == other.context
             && self.web == other.web
+            && self.speech == other.speech
+            && self.tts == other.tts
     }
 
     /// Whether this profile's `orangu-server` can run while `other`'s does:
@@ -633,6 +641,12 @@ fn parse_llm_profiles(
             };
 
             let web = parse_port(&values, "web", &name)?;
+            let beside = |key: &str| {
+                values
+                    .get(key)
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            };
 
             Ok((
                 name.clone(),
@@ -647,6 +661,8 @@ fn parse_llm_profiles(
                     slots,
                     context,
                     web,
+                    speech: beside("speech"),
+                    tts: beside("tts"),
                 },
             ))
         })
@@ -1140,6 +1156,8 @@ mod tests {
             slots: None,
             context: None,
             web: None,
+            speech: None,
+            tts: None,
         };
 
         // `all` and `code` differ in nothing a process can express, so they
@@ -1202,6 +1220,10 @@ mod tests {
                 web: Some(8200),
                 ..code.clone()
             },
+            CoordinatorLlmEntry {
+                speech: Some("whisper.gguf".to_string()),
+                ..code.clone()
+            },
         ] {
             assert!(
                 !base.serves_same_process_as(&different),
@@ -1254,6 +1276,8 @@ mod tests {
             slots: None,
             context: None,
             web: None,
+            speech: None,
+            tts: None,
         };
         let with = |port: u16, backend: Option<&str>, device: Option<&str>| CoordinatorLlmEntry {
             name: "b".to_string(),

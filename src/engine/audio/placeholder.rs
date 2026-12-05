@@ -37,8 +37,8 @@ impl Placeholder {
     }
 }
 
-const REFUSAL: &str = "this server is serving a speech model (qwen3tts), which generates no text; use \
-     /v1/audio/speech";
+const REFUSAL: &str = "this server is serving a speech model, which generates no text; use \
+     /v1/audio/speech or /v1/audio/transcriptions";
 
 impl ModelForward for Placeholder {
     fn config(&self) -> &ModelConfig {

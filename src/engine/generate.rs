@@ -593,12 +593,14 @@ pub struct Engine {
     /// are its text encoder (LTX's Gemma 4), and the generation endpoints
     /// answer with clips. `None` for every other architecture.
     pub video: Option<Arc<super::video::Pipeline>>,
-    /// The Qwen3-TTS pipeline, when the served model is a `qwen3tts` speech
-    /// generator. It carries its own talker, so [`Self::model`] is then a
-    /// placeholder that runs nothing (`engine::audio::Placeholder`), and the
-    /// generation endpoints answer with speech. `None` for every other
-    /// architecture.
+    /// The Qwen3-TTS pipeline: the served model when it is a `qwen3tts`
+    /// speech generator (role `audio`, [`Self::model`] then a placeholder
+    /// that runs nothing and the generation endpoints answer with speech),
+    /// or `[orangu-server].tts` loaded beside a language model.
     pub audio: Option<Arc<super::audio::Pipeline>>,
+    /// The speech-to-text model `/v1/audio/transcriptions` answers with: the
+    /// served model, or `[orangu-server].speech` loaded beside it.
+    pub speech: Option<Arc<super::speech::Served>>,
     /// The served model's vision tower, when one was found beside it: a
     /// chat turn's pictures become prompt tokens through it. `None` for a
     /// model that reads text alone.
@@ -9970,6 +9972,7 @@ mod tests {
             image: None,
             video: None,
             audio: None,
+            speech: None,
             vision: None,
             switch: None,
         };
@@ -10082,6 +10085,7 @@ mod tests {
             image: None,
             video: None,
             audio: None,
+            speech: None,
             vision: None,
             switch: None,
         };
@@ -10129,6 +10133,7 @@ mod tests {
             image: None,
             video: None,
             audio: None,
+            speech: None,
             vision: None,
             switch: None,
         };

@@ -281,6 +281,9 @@ pub struct LlmConfiguration {
     pub code_max_tokens: u32,
     pub system_prompt: String,
     pub model_verbosity: Option<String>,
+    /// `speech`: the speech-to-text model's name, sent as `model` on
+    /// `/v1/audio/transcriptions`; `None` when the section sets none.
+    pub speech: Option<String>,
     /// Minimum confidence score (0–100) for `/auto_review` findings; findings
     /// below this threshold are silently dropped. `0` disables filtering.
     pub review_confidence_threshold: u32,
@@ -1267,6 +1270,10 @@ fn parse_llm_profiles(
                 .get("model_verbosity")
                 .map(|value| value.trim().to_lowercase())
                 .filter(|value| !value.is_empty());
+            let speech = values
+                .get("speech")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
 
             Ok((
                 name,
@@ -1281,6 +1288,7 @@ fn parse_llm_profiles(
                     code_max_tokens,
                     system_prompt: system_prompt.clone(),
                     model_verbosity,
+                    speech,
                     review_confidence_threshold,
                     security_confidence_threshold,
                     review_sanitize,
@@ -1373,6 +1381,20 @@ mod tests {
         assert_eq!(conf.platform, "github");
         // Absent theme keeps the original orangu UI as the named classic theme.
         assert_eq!(conf.theme, "classic");
+        assert_eq!(conf.llms["gemma"].speech, None);
+    }
+
+    #[test]
+    fn a_server_section_names_its_speech_model() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "[orangu]\nserver = main\n\n[main]\nendpoint = http://localhost:8100/v1\nmodel = m\nspeech = whisper-1 \n"
+        )
+        .unwrap();
+
+        let conf = load_client_configuration(file.path()).unwrap();
+        assert_eq!(conf.llms["main"].speech.as_deref(), Some("whisper-1"));
     }
 
     #[test]
