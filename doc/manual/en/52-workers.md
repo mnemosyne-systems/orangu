@@ -56,11 +56,16 @@ the parts it runs (below). Llama-family models (`llama`, `qwen2`, `qwen3`,
 Qwen3.5 dense (`qwen35`, such as Ternary-Bonsai-2-27B), the Qwen3.5 mixture
 (`qwen35moe`, such as Qwen3.6-35B-A3B), Qwen3-Next (`qwen3next`, such as
 Qwen3-Coder-Next), Gemma 4, GLM-5.2 (`glm-dsa`), Mistral Large 4
-(`mistral-large4`), Muse-Spark (`muse-spark`) and MiniMax-M3 (`minimax-m3`)
-can be split so far. On `glm-dsa` and `mistral-large4` a node starts only
-on a layer that runs its own lightning indexer, and only where no layer
-after the cut reads key/value rows a layer before it wrote; the planner
-moves a cut to the nearest layer that allows one.
+(`mistral-large4`), Muse-Spark (`muse-spark`), MiniMax-M3 (`minimax-m3`),
+DeepSeek-V4 (`deepseek4`), DeepSeek-V4.1 (`deepseek41`), GLM-5.3-Flash
+(`glm5-next`) and Qwen4-preview (`qwen4exp`) can be split so far. On
+`glm-dsa` and `mistral-large4` a node starts only on a layer that runs its
+own lightning indexer, and only where no layer after the cut reads
+key/value rows a layer before it wrote; on `deepseek41`, only where no layer
+after the cut reads compressed keys or a top-k selection a layer before it
+made. The planner moves a cut to the nearest layer that allows one. The
+last four carry several residual streams, so the hidden state between
+their nodes is that many times wider.
 
 A worker does not need the whole model. On a machine without it, set
 

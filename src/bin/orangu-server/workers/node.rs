@@ -638,7 +638,7 @@ pub fn sync_bench(
         peer,
         tokens: tokens.unwrap_or(50),
         layers: layers.unwrap_or(config.n_layer),
-        hidden: hidden.unwrap_or(config.n_embd),
+        hidden: hidden.unwrap_or(node.model.stream_width()),
     };
     ask.check().map_err(|why| (400, why))?;
     node.sync_bench(&ask)
@@ -1880,11 +1880,11 @@ impl Node {
 
     /// The bytes of the hidden state that cross a link each way, a position.
     fn hidden_bytes(&self) -> f64 {
-        let n_embd = self.model.config().n_embd as f64;
+        let width = self.model.stream_width() as f64;
         match self.settings.activations {
-            ActivationFormat::F32 => 4.0 * n_embd,
-            ActivationFormat::F16 => 2.0 * n_embd,
-            ActivationFormat::Q8_0 => 34.0 / 32.0 * n_embd,
+            ActivationFormat::F32 => 4.0 * width,
+            ActivationFormat::F16 => 2.0 * width,
+            ActivationFormat::Q8_0 => 34.0 / 32.0 * width,
         }
     }
 
@@ -3852,7 +3852,7 @@ impl Node {
                 .ok_or_else(|| anyhow::anyhow!("the node has stopped"))?;
             node.take_standby(layers, &path, terms, lost)
         });
-        let width = self.model.config().n_embd;
+        let width = self.model.stream_width();
         match GuardedStage::new(Arc::new(stage), width, take) {
             Some(guarded) => Box::new(guarded),
             None => {

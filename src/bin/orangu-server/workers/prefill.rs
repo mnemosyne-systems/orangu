@@ -443,19 +443,19 @@ pub fn run_whole(
     ensure!(!tokens.is_empty(), "a prompt needs at least one token");
     movable(model).map_err(|why| anyhow::anyhow!(why))?;
     let n_layer = model.config().n_layer;
-    let n_embd = model.config().n_embd;
+    let row = model.stream_width();
     let mut cache = model.new_kv_cache_for_layers(0..n_layer, tokens.len());
     let mut last = Vec::new();
     for (i, part) in tokens.chunks(width.max(1)).enumerate() {
         let hidden = model.embed(part)?;
         let out = model.forward_layers(&mut cache, hidden, part, 0..n_layer, i * width.max(1))?;
         ensure!(
-            out.len() == part.len() * n_embd,
-            "{} values out of {} positions {n_embd} wide",
+            out.len() == part.len() * row,
+            "{} values out of {} positions {row} wide",
             out.len(),
             part.len()
         );
-        last = out[out.len() - n_embd..].to_vec();
+        last = out[out.len() - row..].to_vec();
     }
     if let Some(vulkan) = model.vulkan_backend() {
         vulkan.fill_deferred_kv_rows(&mut cache);

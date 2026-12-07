@@ -168,8 +168,8 @@ pub fn all_hidden_states(
         h = model.forward_layers(&mut cache, h, tokens, layer..layer + 1, 0)?;
         states.push(h.clone());
     }
-    let last = states.last_mut().expect("at least the embeddings");
-    model.final_norm(last, tokens.len())?;
+    let last = states.pop().expect("at least the embeddings");
+    states.push(model.final_norm(last, tokens.len())?);
     Ok(states)
 }
 

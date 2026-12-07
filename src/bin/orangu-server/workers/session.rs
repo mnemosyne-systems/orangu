@@ -923,15 +923,15 @@ impl SessionStore {
         let session = forward.session;
         let start_pos = forward.start_pos as usize;
         let n_tokens = forward.tokens.len();
-        let n_embd = self.pipeline.model().config().n_embd;
+        let width = self.pipeline.model().stream_width();
         if n_tokens == 0
             || forward.hidden.rows as usize != n_tokens
-            || forward.hidden.width as usize != n_embd
+            || forward.hidden.width as usize != width
         {
             return Err(self.error(
                 ErrorCode::Internal,
                 format!(
-                    "{n_tokens} tokens with {} rows of {} hidden values; this model is {n_embd} \
+                    "{n_tokens} tokens with {} rows of {} hidden values; this model is {width} \
                      wide",
                     forward.hidden.rows, forward.hidden.width
                 ),
@@ -1012,7 +1012,7 @@ impl SessionStore {
     }
 
     fn result(&self, forward: &Forward, out: Vec<f32>) -> ForwardResult {
-        let n_embd = self.pipeline.model().config().n_embd;
+        let width = self.pipeline.model().stream_width();
         let layers = self.pipeline.layers();
         ForwardResult {
             session: forward.session,
@@ -1024,7 +1024,7 @@ impl SessionStore {
                 let n_vocab = self.pipeline.model().config().n_vocab;
                 Activations::encode(&out, out.len() / n_vocab, n_vocab, ActivationFormat::F32)
             } else {
-                Activations::encode(&out, out.len() / n_embd, n_embd, forward.hidden.format)
+                Activations::encode(&out, out.len() / width, width, forward.hidden.format)
             },
         }
     }

@@ -593,11 +593,27 @@ impl Deepseek4Model {
     /// one token for each of a batch's rows, every projection and expert read
     /// once for all of them and each row's keys its own.
     fn run_layers(&self, seqs: &mut Seqs<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
-        let n_tokens = tokens.len();
-        let n_embd = self.config.n_embd;
-        let eps = self.config.rms_eps;
+        let x = self.trunk(seqs, tokens)?;
+        let decode = crate::engine::backend::DecodeKernels::for_batch(
+            self.backend.as_ref(),
+            seqs.is_batch(),
+        );
+        Ok(self.collapse(&decode, &x, tokens.len()))
+    }
 
-        let mut embeddings = vec![0f32; n_tokens * n_embd];
+    /// The stream bundle leaving the last layer, `[n_tokens, hc * n_embd]`.
+    fn trunk(&self, seqs: &mut Seqs<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut x = self
+            .hyper
+            .seed(&self.token_embeddings(tokens)?, tokens.len());
+        self.run_range(seqs, &mut x, tokens, 0..self.layers.len())?;
+        Ok(x)
+    }
+
+    /// `[n_tokens, n_embd]`.
+    fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let n_embd = self.config.n_embd;
+        let mut embeddings = vec![0f32; tokens.len() * n_embd];
         for (t, &tok) in tokens.iter().enumerate() {
             let tok = tok as usize;
             anyhow::ensure!(
@@ -606,8 +622,16 @@ impl Deepseek4Model {
             );
             embeddings[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
         }
-        let mut x = self.hyper.seed(&embeddings, n_tokens);
+        Ok(embeddings)
+    }
 
+    fn run_range(
+        &self,
+        seqs: &mut Seqs<'_, '_>,
+        x: &mut [f32],
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+    ) -> Result<()> {
         // Grown once and reused by every layer rather than allocated per
         // half-layer. `flat` is the big one: `hc` times the hidden state.
         let mut scratch = LayerScratch::default();
@@ -616,24 +640,36 @@ impl Deepseek4Model {
             seqs.is_batch(),
         );
         let backend: &dyn Backend = &decode;
-
-        for layer in &self.layers {
-            self.forward_layer(backend, layer, seqs, &mut x, tokens, &mut scratch)?;
+        let end = layers.end.min(self.layers.len());
+        for layer in &self.layers[layers.start.min(end)..end] {
+            self.forward_layer(backend, layer, seqs, x, tokens, &mut scratch)?;
         }
+        Ok(())
+    }
 
-        let mut out = Vec::new();
+    /// The head mixer's collapse of the streams, then the final norm:
+    /// `[n_tokens, n_embd]`.
+    fn collapse(&self, backend: &dyn Backend, x: &[f32], n_tokens: usize) -> Vec<f32> {
+        let n_embd = self.config.n_embd;
+        let (mut out, mut flat, mut mixes) = (Vec::new(), Vec::new(), Vec::new());
         self.hyper.collapse_into(
             backend,
             &mut out,
             &self.hc_head,
-            &x,
+            x,
             n_tokens,
             None,
-            &mut scratch.hc.flat,
-            &mut scratch.hc.mixes,
+            &mut flat,
+            &mut mixes,
         );
-        tensor::rmsnorm_inplace(&mut out, &self.output_norm, n_tokens, n_embd, eps);
-        Ok(out)
+        tensor::rmsnorm_inplace(
+            &mut out,
+            &self.output_norm,
+            n_tokens,
+            n_embd,
+            self.config.rms_eps,
+        );
+        out
     }
 
     fn forward_layer(
@@ -1270,10 +1306,87 @@ impl ModelForward for Deepseek4Model {
         _slot_id: usize,
     ) -> Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "forward called with no tokens");
-        let hidden = self.run_layers(&mut Seqs::One { cache, start_pos }, tokens)?;
-        let n_embd = self.config.n_embd;
-        let last = &hidden[(tokens.len() - 1) * n_embd..];
-        Ok(self.backend.matmul(last, 1, &self.output_weight))
+        let x = self.trunk(&mut Seqs::One { cache, start_pos }, tokens)?;
+        let width = self.stream_width();
+        Ok(self
+            .head(&x[(tokens.len() - 1) * width..], 1)?
+            .pop()
+            .expect("one row"))
+    }
+
+    /// The streams pass between nodes whole, and every slot belongs to the
+    /// one layer that writes it, so any cut is exact.
+    fn supports_layer_split(&self) -> bool {
+        true
+    }
+
+    fn stream_width(&self) -> usize {
+        self.hyper.count * self.config.n_embd
+    }
+
+    fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
+        let mut dims = self.kv_dims.clone();
+        for (il, layer) in self.layers.iter().enumerate() {
+            if layers.contains(&il) {
+                continue;
+            }
+            let s = &layer.slots;
+            for slot in [s.comp_state, s.comp_blocks, s.lid_state, s.lid_blocks]
+                .into_iter()
+                .flatten()
+                .chain([s.raw])
+            {
+                dims[slot].0 = 0;
+            }
+        }
+        KvCache::new_with_strided_dims(capacity, &dims)
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        Ok(self
+            .hyper
+            .seed(&self.token_embeddings(tokens)?, tokens.len()))
+    }
+
+    fn forward_layers(
+        &self,
+        cache: &mut KvCache,
+        mut hidden: Vec<f32>,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        let width = self.stream_width();
+        anyhow::ensure!(
+            hidden.len() == tokens.len() * width,
+            "hidden state holds {} values, expected {} rows of {width}",
+            hidden.len(),
+            tokens.len()
+        );
+        self.run_range(
+            &mut Seqs::One { cache, start_pos },
+            &mut hidden,
+            tokens,
+            layers,
+        )?;
+        Ok(hidden)
+    }
+
+    fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
+        let width = self.stream_width();
+        anyhow::ensure!(
+            hidden.len() == n_rows * width,
+            "hidden state holds {} values, expected {n_rows} rows of {width}",
+            hidden.len()
+        );
+        Ok(self.collapse(self.backend.as_ref(), &hidden, n_rows))
+    }
+
+    fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
+        let x = self.final_norm(hidden.to_vec(), n_rows)?;
+        Ok(x.chunks_exact(self.config.n_embd)
+            .map(|h| self.backend.matmul(h, 1, &self.output_weight))
+            .collect())
     }
 
     /// Every input position's next-token logits, for the speculative
@@ -1539,5 +1652,209 @@ mod tests {
                 assert_eq!((pos + 1) / ratio, visible_blocks(pos, ratio));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::gguf::GgufValue;
+    use crate::gguf_write::TensorPlan;
+
+    const VOCAB: u64 = 300;
+    const EMBD: u64 = 64;
+    const HC: u64 = 4;
+    const HEADS: u64 = 4;
+    const HEAD_DIM: u64 = 32;
+    const Q_LORA: u64 = 16;
+    const GROUPS: u64 = 2;
+    const O_LORA: u64 = 8;
+    const EXPERTS: u64 = 4;
+    const FF: u64 = 16;
+    const IDX_HEADS: u64 = 2;
+    const IDX_DIM: u64 = 16;
+    /// Window-only, CSA, HCA, CSA, window-only.
+    const RATIOS: [u32; 5] = [0, 4, 128, 4, 0];
+
+    fn weights(name: &str, n: usize, scale: f32) -> Vec<f32> {
+        let mut h: u64 = name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        (0..n)
+            .map(|_| {
+                h ^= h << 13;
+                h ^= h >> 7;
+                h ^= h << 17;
+                ((h >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn synthetic_model() -> Deepseek4Model {
+        let p = |s: &str| format!("deepseek4.{s}");
+        let metadata: Vec<(String, GgufValue)> = vec![
+            (
+                "general.architecture".into(),
+                GgufValue::String("deepseek4".into()),
+            ),
+            (p("vocab_size"), GgufValue::U32(VOCAB as u32)),
+            (p("block_count"), GgufValue::U32(RATIOS.len() as u32)),
+            (p("context_length"), GgufValue::U32(256)),
+            (p("embedding_length"), GgufValue::U32(EMBD as u32)),
+            (p("attention.head_count"), GgufValue::U32(HEADS as u32)),
+            (p("attention.head_count_kv"), GgufValue::U32(1)),
+            (p("attention.key_length"), GgufValue::U32(HEAD_DIM as u32)),
+            (p("attention.value_length"), GgufValue::U32(HEAD_DIM as u32)),
+            (p("rope.dimension_count"), GgufValue::U32(16)),
+            (p("rope.freq_base"), GgufValue::F32(10000.0)),
+            (p("attention.layer_norm_rms_epsilon"), GgufValue::F32(1e-6)),
+            (p("attention.q_lora_rank"), GgufValue::U32(Q_LORA as u32)),
+            (p("attention.sliding_window"), GgufValue::U32(4)),
+            (
+                p("attention.output_group_count"),
+                GgufValue::U32(GROUPS as u32),
+            ),
+            (
+                p("attention.output_lora_rank"),
+                GgufValue::U32(O_LORA as u32),
+            ),
+            (
+                p("attention.compress_ratios"),
+                GgufValue::Array(RATIOS.iter().map(|&r| GgufValue::U32(r)).collect()),
+            ),
+            (
+                p("attention.indexer.head_count"),
+                GgufValue::U32(IDX_HEADS as u32),
+            ),
+            (
+                p("attention.indexer.key_length"),
+                GgufValue::U32(IDX_DIM as u32),
+            ),
+            (p("attention.indexer.top_k"), GgufValue::U32(2)),
+            (p("expert_count"), GgufValue::U32(EXPERTS as u32)),
+            (p("expert_used_count"), GgufValue::U32(2)),
+            (p("expert_gating_func"), GgufValue::U32(4)),
+            (p("expert_feed_forward_length"), GgufValue::U32(FF as u32)),
+            (p("expert_shared_count"), GgufValue::U32(1)),
+            (p("expert_weights_scale"), GgufValue::F32(1.5)),
+            (p("expert_weights_norm"), GgufValue::Bool(true)),
+            (
+                p("swiglu_clamp_exp"),
+                GgufValue::Array(vec![GgufValue::F32(10.0); RATIOS.len()]),
+            ),
+            (p("hyper_connection.count"), GgufValue::U32(HC as u32)),
+            (p("hyper_connection.sinkhorn_iterations"), GgufValue::U32(3)),
+            (p("hyper_connection.epsilon"), GgufValue::F32(1e-6)),
+        ];
+
+        let mut plans: Vec<(TensorPlan, f32)> = Vec::new();
+        let mut add = |name: String, dims: &[u64], scale: f32| {
+            plans.push((
+                TensorPlan {
+                    name,
+                    dims: dims.to_vec(),
+                    ggml_type: crate::engine::quant::GGML_TYPE_F32,
+                },
+                scale,
+            ));
+        };
+        // A scale of 0 marks a norm weight, written as ones.
+        add("token_embd.weight".into(), &[EMBD, VOCAB], 1.0);
+        add("output_norm.weight".into(), &[EMBD], 0.0);
+        add("output.weight".into(), &[EMBD, VOCAB], 0.3);
+        add("output_hc_fn.weight".into(), &[HC * EMBD, HC], 0.2);
+        add("output_hc_base.weight".into(), &[HC], 0.3);
+        add("output_hc_scale.weight".into(), &[1], 0.5);
+        let mix = (2 + HC) * HC;
+        for (i, &ratio) in RATIOS.iter().enumerate() {
+            let ratio = u64::from(ratio);
+            let mut layer = |s: &str, dims: &[u64], scale: f32| {
+                add(format!("blk.{i}.{s}"), dims, scale);
+            };
+            layer("attn_norm.weight", &[EMBD], 0.0);
+            layer("attn_sinks.weight", &[HEADS], 0.5);
+            layer("attn_q_a.weight", &[EMBD, Q_LORA], 0.3);
+            layer("attn_q_a_norm.weight", &[Q_LORA], 0.0);
+            layer("attn_q_b.weight", &[Q_LORA, HEADS * HEAD_DIM], 0.5);
+            layer("attn_kv.weight", &[EMBD, HEAD_DIM], 0.3);
+            layer("attn_kv_a_norm.weight", &[HEAD_DIM], 0.0);
+            layer(
+                "attn_output_a.weight",
+                &[HEADS * HEAD_DIM / GROUPS, GROUPS * O_LORA],
+                0.2,
+            );
+            layer("attn_output_b.weight", &[GROUPS * O_LORA, EMBD], 0.3);
+            for hc in ["hc_attn", "hc_ffn"] {
+                layer(&format!("{hc}_fn.weight"), &[HC * EMBD, mix], 0.2);
+                layer(&format!("{hc}_base.weight"), &[mix], 0.3);
+                layer(&format!("{hc}_scale.weight"), &[3], 0.5);
+            }
+            if ratio != 0 {
+                let width = if ratio == 4 { 2 * HEAD_DIM } else { HEAD_DIM };
+                layer("attn_compressor_kv.weight", &[EMBD, width], 0.3);
+                layer("attn_compressor_gate.weight", &[EMBD, width], 0.3);
+                layer("attn_compressor_ape.weight", &[width, ratio], 0.3);
+                layer("attn_compressor_norm.weight", &[HEAD_DIM], 0.0);
+            }
+            if ratio == 4 {
+                layer("indexer.proj.weight", &[EMBD, IDX_HEADS], 0.5);
+                layer(
+                    "indexer.attn_q_b.weight",
+                    &[Q_LORA, IDX_HEADS * IDX_DIM],
+                    0.5,
+                );
+                layer("indexer_compressor_kv.weight", &[EMBD, 2 * IDX_DIM], 0.3);
+                layer("indexer_compressor_gate.weight", &[EMBD, 2 * IDX_DIM], 0.3);
+                layer("indexer_compressor_ape.weight", &[2 * IDX_DIM, 4], 0.3);
+                layer("indexer_compressor_norm.weight", &[IDX_DIM], 0.0);
+            }
+            layer("ffn_norm.weight", &[EMBD], 0.0);
+            layer("ffn_gate_inp.weight", &[EMBD, EXPERTS], 0.5);
+            layer("exp_probs_b.bias", &[EXPERTS], 0.1);
+            layer("ffn_gate_exps.weight", &[EMBD, FF, EXPERTS], 0.3);
+            layer("ffn_up_exps.weight", &[EMBD, FF, EXPERTS], 0.3);
+            layer("ffn_down_exps.weight", &[FF, EMBD, EXPERTS], 0.3);
+            layer("ffn_gate_shexp.weight", &[EMBD, FF], 0.3);
+            layer("ffn_up_shexp.weight", &[EMBD, FF], 0.3);
+            layer("ffn_down_shexp.weight", &[FF, EMBD], 0.3);
+        }
+
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "orangu-deepseek4-synthetic-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let scales: std::collections::HashMap<String, f32> =
+            plans.iter().map(|(t, s)| (t.name.clone(), *s)).collect();
+        let tensors: Vec<TensorPlan> = plans.into_iter().map(|(t, _)| t).collect();
+        crate::gguf_write::write(
+            &path,
+            &metadata,
+            &tensors,
+            |t| {
+                let scale = scales[&t.name];
+                Ok(if scale == 0.0 {
+                    vec![1.0; t.elements()]
+                } else {
+                    weights(&t.name, t.elements(), scale)
+                })
+            },
+            &|_, _, _| {},
+        )
+        .expect("write the synthetic model");
+        let loaded = LoadedModel::open(&path).expect("open the synthetic model");
+        std::fs::remove_file(&path).ok();
+        Deepseek4Model::load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+            .expect("build the synthetic model")
+    }
+
+    /// Long enough for the CSA layers' indexer to choose among blocks.
+    #[test]
+    fn the_pieces_compute_what_one_pass_does_at_every_split() {
+        let model = synthetic_model();
+        let tokens: Vec<u32> = (0..24).map(|i| 17 + i * 11 % 250).collect();
+        let cuts = crate::engine::arch::split_checks::check_every_split(&model, &tokens, 17);
+        assert_eq!(cuts, vec![1, 2, 3, 4]);
     }
 }

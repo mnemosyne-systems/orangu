@@ -733,10 +733,21 @@ impl Deepseek41Model {
     /// Every layer over `tokens`, to the final norm.
     fn run_layers(&self, seqs: &mut Seqs<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
         let n_tokens = tokens.len();
-        let n_embd = self.config.n_embd;
-        let eps = self.config.rms_eps;
+        let embeddings = self.token_embeddings(tokens)?;
+        self.push_token_ids(seqs, tokens);
+        let mut x = self.hyper.seed(&embeddings, n_tokens);
+        let pre = self.run_range(seqs, &mut x, tokens, 0..self.layers.len(), None)?;
+        Ok(self.collapse(
+            &x,
+            pre.as_deref().context("a model with no layers")?,
+            n_tokens,
+        ))
+    }
 
-        let mut embeddings = vec![0f32; n_tokens * n_embd];
+    /// `[n_tokens, n_embd]`.
+    fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let n_embd = self.config.n_embd;
+        let mut embeddings = vec![0f32; tokens.len() * n_embd];
         for (t, &tok) in tokens.iter().enumerate() {
             let tok = tok as usize;
             anyhow::ensure!(
@@ -745,16 +756,31 @@ impl Deepseek41Model {
             );
             embeddings[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
         }
-        // The pass's own token ids go in before any layer runs, so the Engram
-        // hash finds every predecessor in the cache, this pass's included.
+        Ok(embeddings)
+    }
+
+    /// The pass's own token ids go in before any layer runs, so the Engram
+    /// hash finds every predecessor in the cache, this pass's included.
+    fn push_token_ids(&self, seqs: &mut Seqs<'_, '_>, tokens: &[u32]) {
         if let Some(slot) = self.token_slot {
             for (t, &tok) in tokens.iter().enumerate() {
                 let id = [tok as f32];
                 seqs.cache(t).layers[slot].push(&id, &id);
             }
         }
-        let mut x = self.hyper.seed(&embeddings, n_tokens);
+    }
 
+    /// Layers `layers` over the streams `x`, the first of them collapsing
+    /// with `pre_prev` (`None` at layer 0). Returns the last layer's FFN
+    /// in-mix, or `pre_prev` when no layer ran.
+    fn run_range(
+        &self,
+        seqs: &mut Seqs<'_, '_>,
+        x: &mut [f32],
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        mut pre_prev: Option<Vec<f32>>,
+    ) -> Result<Option<Vec<f32>>> {
         let decode = crate::engine::backend::DecodeKernels::for_batch(
             self.backend.as_ref(),
             seqs.is_batch(),
@@ -764,29 +790,68 @@ impl Deepseek41Model {
             topk: vec![None; self.layers.len()],
             candidates: None,
         };
-        let mut pre_prev: Option<Vec<f32>> = None;
-        for (il, layer) in self.layers.iter().enumerate() {
+        for il in layers.start..layers.end.min(self.layers.len()) {
             pre_prev = Some(self.forward_layer(
                 backend,
                 il,
-                layer,
+                &self.layers[il],
                 seqs,
-                &mut x,
+                x,
                 tokens,
                 pre_prev.as_deref(),
                 &mut pass,
             )?);
         }
+        Ok(pre_prev)
+    }
 
+    /// The streams collapsed with the last layer's FFN in-mix, then the
+    /// final norm: `[n_tokens, n_embd]`.
+    fn collapse(&self, x: &[f32], pre: &[f32], n_tokens: usize) -> Vec<f32> {
         let mut out = Vec::new();
-        self.hyper.collapse_with(
+        self.hyper.collapse_with(&mut out, x, pre, n_tokens);
+        tensor::rmsnorm_inplace(
             &mut out,
-            &x,
-            pre_prev.as_deref().context("a model with no layers")?,
+            &self.output_norm,
             n_tokens,
+            self.config.n_embd,
+            self.config.rms_eps,
         );
-        tensor::rmsnorm_inplace(&mut out, &self.output_norm, n_tokens, n_embd, eps);
-        Ok(out)
+        out
+    }
+
+    /// The in-mix values a row carries after its streams: `hc`, padded to
+    /// whole q8_0 blocks so they never share a scale with the streams.
+    fn pre_width(&self) -> usize {
+        self.hyper.count.next_multiple_of(32)
+    }
+
+    /// One row per token: the streams, then the in-mix the next layer
+    /// collapses with (zeros before layer 0).
+    fn pack(&self, x: &[f32], pre: Option<&[f32]>, n_tokens: usize) -> Vec<f32> {
+        let hc = self.hyper.count;
+        let streams = hc * self.config.n_embd;
+        let width = self.stream_width();
+        let mut rows = vec![0f32; n_tokens * width];
+        for (t, row) in rows.chunks_exact_mut(width).enumerate() {
+            row[..streams].copy_from_slice(&x[t * streams..(t + 1) * streams]);
+            if let Some(pre) = pre {
+                row[streams..streams + hc].copy_from_slice(&pre[t * hc..(t + 1) * hc]);
+            }
+        }
+        rows
+    }
+
+    /// [`Self::pack`] undone: the streams and the in-mix.
+    fn unpack(&self, rows: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let hc = self.hyper.count;
+        let streams = hc * self.config.n_embd;
+        let (mut x, mut pre) = (Vec::new(), Vec::new());
+        for row in rows.chunks_exact(self.stream_width()) {
+            x.extend_from_slice(&row[..streams]);
+            pre.extend_from_slice(&row[streams..streams + hc]);
+        }
+        (x, pre)
     }
 
     /// One layer, returning its FFN in-mix — the next layer's attention
@@ -1296,6 +1361,110 @@ impl ModelForward for Deepseek41Model {
         let n_embd = self.config.n_embd;
         let last = &hidden[(tokens.len() - 1) * n_embd..];
         Ok(self.backend.matmul(last, 1, &self.output_weight))
+    }
+
+    /// The streams and the in-mix the next layer collapses with go between
+    /// nodes in one row; [`Self::split_allowed`] keeps the rest of the
+    /// cross-layer state on one node.
+    fn supports_layer_split(&self) -> bool {
+        true
+    }
+
+    /// No layer from `at` on may read compressed blocks, a top-k or
+    /// candidate blocks a layer before `at` produced.
+    fn split_allowed(&self, at: usize) -> bool {
+        let before = |source: Option<usize>| source.is_some_and(|s| s < at);
+        let candidates_before = self.candidates.is_some_and(|c| c.source < at);
+        self.layers.iter().enumerate().skip(at).all(|(il, l)| {
+            !before(l.kv_source)
+                && !before(l.topk_source)
+                && !(candidates_before && l.topk_source == Some(il))
+        })
+    }
+
+    fn stream_width(&self) -> usize {
+        self.hyper.count * self.config.n_embd + self.pre_width()
+    }
+
+    /// The token ids stay wherever an Engram layer reads them.
+    fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
+        let mut dims = self.kv_dims.clone();
+        for (il, layer) in self.layers.iter().enumerate() {
+            if layers.contains(&il) {
+                continue;
+            }
+            let s = &layer.slots;
+            for slot in [s.comp_state, s.comp_blocks]
+                .into_iter()
+                .flatten()
+                .chain([s.raw])
+            {
+                dims[slot].0 = 0;
+            }
+        }
+        if let Some(slot) = self.token_slot {
+            let end = layers.end.min(self.layers.len());
+            let reads = self.layers[layers.start.min(end)..end]
+                .iter()
+                .any(|l| l.engram.is_some());
+            if !reads {
+                dims[slot].0 = 0;
+            }
+        }
+        KvCache::new_with_strided_dims(capacity, &dims)
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let x = self
+            .hyper
+            .seed(&self.token_embeddings(tokens)?, tokens.len());
+        Ok(self.pack(&x, None, tokens.len()))
+    }
+
+    fn forward_layers(
+        &self,
+        cache: &mut KvCache,
+        hidden: Vec<f32>,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        let width = self.stream_width();
+        anyhow::ensure!(
+            hidden.len() == tokens.len() * width,
+            "hidden state holds {} values, expected {} rows of {width}",
+            hidden.len(),
+            tokens.len()
+        );
+        let holds_ids = self
+            .token_slot
+            .is_some_and(|slot| cache.layers[slot].kv_dim() > 0);
+        let (mut x, pre) = self.unpack(&hidden);
+        let mut seqs = Seqs::One { cache, start_pos };
+        if holds_ids {
+            self.push_token_ids(&mut seqs, tokens);
+        }
+        let pre_prev = (layers.start > 0).then_some(pre);
+        let pre = self.run_range(&mut seqs, &mut x, tokens, layers, pre_prev)?;
+        Ok(self.pack(&x, pre.as_deref(), tokens.len()))
+    }
+
+    fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
+        let width = self.stream_width();
+        anyhow::ensure!(
+            hidden.len() == n_rows * width,
+            "hidden state holds {} values, expected {n_rows} rows of {width}",
+            hidden.len()
+        );
+        let (x, pre) = self.unpack(&hidden);
+        Ok(self.collapse(&x, &pre, n_rows))
+    }
+
+    fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
+        let x = self.final_norm(hidden.to_vec(), n_rows)?;
+        Ok(x.chunks_exact(self.config.n_embd)
+            .map(|h| self.backend.matmul(h, 1, &self.output_weight))
+            .collect())
     }
 
     /// Every input position's next-token logits, for the speculative verify
@@ -1863,6 +2032,29 @@ mod batch_tests {
         super::super::batch_checks::decode_batch_verifies_a_draft_as_its_own_pass_would(
             &model, TOLERANCE,
         );
+    }
+
+    /// Cuts land only where no later layer reads blocks, a top-k or
+    /// candidate blocks from before them: before layer 1 and layer 3. The
+    /// prompt is long enough for the top-k and candidate blocks to cut.
+    #[test]
+    fn the_pieces_compute_what_one_pass_does_at_every_allowed_split() {
+        let model = synthetic_model();
+        let tokens: Vec<u32> = (0..40u32).map(|i| 100 + (i * 53) % 2000).collect();
+        let cuts = crate::engine::arch::split_checks::check_every_split(&model, &tokens, 33);
+        assert_eq!(cuts, vec![1, 3]);
+        assert_eq!(model.stream_width() % 32, 0);
+    }
+
+    /// Only a slice with an Engram layer (1 and 4) keeps the token ids.
+    #[test]
+    fn a_slice_keeps_the_token_ids_only_where_an_engram_layer_reads_them() {
+        let model = synthetic_model();
+        let slot = model.token_slot.unwrap();
+        let held = |layers| model.new_kv_cache_for_layers(layers, 8).layers[slot].kv_dim();
+        assert_eq!(held(0..1), 0);
+        assert_eq!(held(1..3), 1);
+        assert_eq!(held(3..6), 1);
     }
 
     /// A prompt split across two passes gives the same logits as one pass:

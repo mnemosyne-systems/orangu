@@ -705,11 +705,11 @@ impl LayerPipeline {
     /// rows through the model's output head, which only the node running the
     /// final layer may apply.
     fn finish(&self, mut x: Vec<f32>, rows: Rows) -> Result<Vec<f32>> {
-        let n_embd = self.model.config().n_embd;
+        let width = self.model.stream_width();
         match rows {
             Rows::None => x.clear(),
-            Rows::Last | Rows::LastLogits if x.len() > n_embd => {
-                x.drain(..x.len() - n_embd);
+            Rows::Last | Rows::LastLogits if x.len() > width => {
+                x.drain(..x.len() - width);
             }
             _ => {}
         }
@@ -721,7 +721,7 @@ impl LayerPipeline {
             "logits asked of layers {:?}, which do not end the model",
             self.local
         );
-        Ok(self.model.head(&x, x.len() / n_embd)?.concat())
+        Ok(self.model.head(&x, x.len() / width)?.concat())
     }
 
     /// The failure a queued forward of `session` left behind, if any.
@@ -2426,9 +2426,8 @@ impl ModelForward for DelegatingModel {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Vec<f32>> {
-        let mut x = self.run(cache, tokens, start_pos, Rows::All)?;
-        self.model.final_norm(&mut x, tokens.len())?;
-        Ok(x)
+        let x = self.run(cache, tokens, start_pos, Rows::All)?;
+        self.model.final_norm(x, tokens.len())
     }
 
     fn forward_hidden_states(&self, tokens: &[u32]) -> Result<Vec<f32>> {

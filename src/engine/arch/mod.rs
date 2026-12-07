@@ -4091,10 +4091,10 @@ pub trait ModelForward: Send + Sync {
     /// [`Self::forward_layers`] over any range of layers, then
     /// [`Self::head`] — which is what spreading one model over a tree of
     /// workers needs (`crate::workers`). `false` by default: an architecture
-    /// whose layers pass more than one `[n_tokens, n_embd]` residual stream
-    /// between them (hyper-connections, cross-layer residuals, per-layer
-    /// embeddings, recurrent state) cannot be cut at a layer boundary until
-    /// that extra state has a place on the wire.
+    /// whose layers pass state between them that does not fit in a row of
+    /// [`Self::stream_width`] values (banked residuals, cross-layer
+    /// residuals) cannot be cut at a layer boundary until that state has a
+    /// place on the wire.
     fn supports_layer_split(&self) -> bool {
         false
     }
@@ -4144,8 +4144,17 @@ pub trait ModelForward: Send + Sync {
         self.new_kv_cache(capacity)
     }
 
+    /// How many values one position's row of the stream between layers
+    /// holds: what [`Self::embed`] and [`Self::forward_layers`] return and
+    /// [`Self::head`] reads. `n_embd`, unless the model carries more than
+    /// one residual vector (hyper-connections).
+    fn stream_width(&self) -> usize {
+        self.config().n_embd
+    }
+
     /// The residual stream entering layer 0 for `tokens`: `[n_tokens,
-    /// n_embd]`, row-major. Only valid when [`Self::supports_layer_split`].
+    /// stream_width]`, row-major. Only valid when
+    /// [`Self::supports_layer_split`].
     fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         let _ = tokens;
         anyhow::bail!("this architecture cannot be split across layers")
@@ -4172,10 +4181,10 @@ pub trait ModelForward: Send + Sync {
         anyhow::bail!("this architecture cannot be split across layers")
     }
 
-    /// The final norm alone, in place, over `n_rows` rows of the last
-    /// layer's residual stream: the hidden states an embeddings request
+    /// The final norm alone over `n_rows` rows of the last layer's stream,
+    /// `[n_rows, n_embd]` out: the hidden states an embeddings request
     /// pools, for a model split across workers.
-    fn final_norm(&self, hidden: &mut [f32], n_rows: usize) -> Result<()> {
+    fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
         let _ = (hidden, n_rows);
         anyhow::bail!("this architecture cannot be split across layers")
     }
@@ -6538,7 +6547,7 @@ pub mod split_checks {
     ) -> Vec<usize> {
         assert!(model.supports_layer_split());
         let n = model.config().n_layer;
-        let n_embd = model.config().n_embd;
+        let width = model.stream_width();
         let capacity = tokens.len();
         let chunks =
             || std::iter::once((0, prompt)).chain((prompt..tokens.len()).map(|pos| (pos, pos + 1)));
@@ -6567,7 +6576,7 @@ pub mod split_checks {
                         .forward_layers(&mut second, x, chunk, at..n, from)
                         .unwrap();
                     model
-                        .head(&x[(chunk.len() - 1) * n_embd..], 1)
+                        .head(&x[(chunk.len() - 1) * width..], 1)
                         .unwrap()
                         .pop()
                         .unwrap()

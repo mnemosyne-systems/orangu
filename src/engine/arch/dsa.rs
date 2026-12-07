@@ -474,20 +474,19 @@ impl ModelForward for DsaModel {
         self.run_range(cache, hidden, tokens.len(), start_pos, layers)
     }
 
-    fn final_norm(&self, hidden: &mut [f32], n_rows: usize) -> Result<()> {
+    fn final_norm(&self, mut hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
         anyhow::ensure!(
             hidden.len() == n_rows * self.config.n_embd,
             "hidden state holds {} values, expected {n_rows} rows of {}",
             hidden.len(),
             self.config.n_embd
         );
-        self.norm_rows(hidden, n_rows);
-        Ok(())
+        self.norm_rows(&mut hidden, n_rows);
+        Ok(hidden)
     }
 
     fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
-        let mut x = hidden.to_vec();
-        self.final_norm(&mut x, n_rows)?;
+        let x = self.final_norm(hidden.to_vec(), n_rows)?;
         Ok(x.chunks_exact(self.config.n_embd)
             .map(|h| self.logits(h))
             .collect())

@@ -1491,15 +1491,15 @@ impl ModelForward for PhiModel {
         self.run_layer_range(cache, hidden, tokens.len(), start_pos, layers)
     }
 
-    fn final_norm(&self, hidden: &mut [f32], n_rows: usize) -> Result<()> {
+    fn final_norm(&self, mut hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
         tensor::rmsnorm_inplace(
-            hidden,
+            &mut hidden,
             &self.output_norm,
             n_rows,
             self.config.n_embd,
             self.config.rms_eps,
         );
-        Ok(())
+        Ok(hidden)
     }
 
     /// The final norm and the output projection, row by row — exactly what

@@ -434,7 +434,7 @@ impl ModelForward for MuseSparkModel {
         self.run_range(cache, hidden, tokens.len(), start_pos, layers)
     }
 
-    fn final_norm(&self, hidden: &mut [f32], n_rows: usize) -> Result<()> {
+    fn final_norm(&self, mut hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
         let n_embd = self.config.n_embd;
         anyhow::ensure!(
             hidden.len() == n_rows * n_embd,
@@ -442,13 +442,13 @@ impl ModelForward for MuseSparkModel {
             hidden.len()
         );
         tensor::rmsnorm_inplace(
-            hidden,
+            &mut hidden,
             &self.output_norm,
             n_rows,
             n_embd,
             self.config.rms_eps,
         );
-        Ok(())
+        Ok(hidden)
     }
 
     fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {

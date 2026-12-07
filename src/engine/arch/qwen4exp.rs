@@ -292,7 +292,11 @@ pub struct Qwen4ExpModel {
     layers: Vec<Qwen4ExpLayer>,
     /// `(kv_dim, stride)` per `KvCache::layers` slot, in slot order.
     kv_dims: Vec<usize>,
+    /// The layer that writes each of [`Self::kv_dims`]' slots.
+    kv_owner: Vec<usize>,
     recurrent_specs: Vec<RecurrentSpec>,
+    /// The layer each of [`Self::recurrent_specs`] belongs to.
+    recurrent_owner: Vec<usize>,
 }
 
 /// Whether `loaded` is a **draft-head-only export** — an `MTP/mtp-*.gguf`
@@ -644,7 +648,9 @@ impl Qwen4ExpModel {
         let head = HcMixer::load(loaded, "output_hc", false)?;
 
         let mut kv_dims: Vec<usize> = Vec::new();
+        let mut kv_owner = Vec::new();
         let mut recurrent_specs: Vec<RecurrentSpec> = Vec::new();
+        let mut recurrent_owner = Vec::new();
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let t = LayerTensors { loaded, i };
@@ -716,6 +722,8 @@ impl Qwen4ExpModel {
                 _ => None,
             };
 
+            kv_owner.resize(kv_dims.len(), i);
+            recurrent_owner.resize(recurrent_specs.len(), i);
             layers.push(Qwen4ExpLayer {
                 hc_attn: HcMixer::load(loaded, &format!("blk.{i}.hc_attn"), true)?,
                 hc_ffn: HcMixer::load(loaded, &format!("blk.{i}.hc_ffn"), true)?,
@@ -746,7 +754,9 @@ impl Qwen4ExpModel {
             ple,
             layers,
             kv_dims,
+            kv_owner,
             recurrent_specs,
+            recurrent_owner,
         })
     }
 
@@ -1117,6 +1127,105 @@ impl ModelForward for Qwen4ExpModel {
         }))
     }
 
+    /// The streams pass between nodes whole, every slot and convolution
+    /// history belongs to the one layer that writes it, and each node keeps
+    /// the token history its own embedding layers hash.
+    fn supports_layer_split(&self) -> bool {
+        true
+    }
+
+    fn stream_width(&self) -> usize {
+        self.hc * self.dims.n_embd
+    }
+
+    fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
+        let dims: Vec<usize> = self
+            .kv_dims
+            .iter()
+            .zip(&self.kv_owner)
+            .map(|(&dim, il)| if layers.contains(il) { dim } else { 0 })
+            .collect();
+        let specs: Vec<RecurrentSpec> = self
+            .recurrent_specs
+            .iter()
+            .zip(&self.recurrent_owner)
+            .map(|(&spec, il)| {
+                if layers.contains(il) {
+                    spec
+                } else {
+                    RecurrentSpec::delta_net(0, 0, 0, 0)
+                }
+            })
+            .collect();
+        KvCache::new_mixed(capacity, &dims, &specs)
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.token_embeddings(tokens)
+    }
+
+    fn forward_layers(
+        &self,
+        cache: &mut KvCache,
+        mut hidden: Vec<f32>,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        let width = self.stream_width();
+        anyhow::ensure!(
+            hidden.len() == tokens.len() * width,
+            "hidden state holds {} values, expected {} rows of {width}",
+            hidden.len(),
+            tokens.len()
+        );
+        let end = layers.end.min(self.layers.len());
+        let hashes = self.layers[layers.start.min(end)..end]
+            .iter()
+            .any(|l| l.ple.is_some());
+        let ple_rows = if hashes {
+            self.ple_rows(cache, tokens)
+        } else {
+            Vec::new()
+        };
+        self.run_range(
+            cache,
+            &mut hidden,
+            &ple_rows,
+            tokens.len(),
+            start_pos,
+            0,
+            layers,
+        );
+        if hashes {
+            self.push_recent_tokens(cache, tokens);
+        }
+        Ok(hidden)
+    }
+
+    /// The head mixer's collapse, the model's last normalization.
+    fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
+        let width = self.stream_width();
+        anyhow::ensure!(
+            hidden.len() == n_rows * width,
+            "hidden state holds {} values, expected {n_rows} rows of {width}",
+            hidden.len()
+        );
+        Ok(self
+            .hc_mix(self.backend.as_ref(), &self.head, &hidden, n_rows)
+            .0)
+    }
+
+    fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
+        let width = self.stream_width();
+        anyhow::ensure!(
+            hidden.len() == n_rows * width,
+            "hidden state holds {} values, expected {n_rows} rows of {width}",
+            hidden.len()
+        );
+        Ok(self.all_logits(self.backend.as_ref(), hidden, n_rows))
+    }
+
     /// The trunk's own multi-position path — the whole of [`Self::forward`]
     /// already runs several positions at once, so this is that pass with
     /// every position's logits read out instead of the last one's.
@@ -1252,15 +1361,30 @@ impl Qwen4ExpModel {
         slot: usize,
         split: Option<usize>,
     ) -> Result<Vec<f32>> {
-        let n_tokens = tokens.len();
-        let backend = self.backend.as_ref();
+        let mut x = self.token_embeddings(tokens)?;
+        let ple_rows = self.ple_rows(cache, tokens);
+        match split {
+            Some(split) => self.trunk_pipelined(cache, &mut x, &ple_rows, split, start_pos, slot),
+            None => self.run_range(
+                cache,
+                &mut x,
+                &ple_rows,
+                tokens.len(),
+                start_pos,
+                slot,
+                0..self.layers.len(),
+            ),
+        }
+        self.push_recent_tokens(cache, tokens);
+        Ok(x)
+    }
+
+    /// The wide residual entering layer 0: `hc` identical copies of each
+    /// token's embedding.
+    fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         let n_embd = self.dims.n_embd;
         let hc = self.hc;
-        let hc_dim = hc * n_embd;
-
-        // The wide residual starts as `hc` identical copies of the token
-        // embedding.
-        let mut x = vec![0f32; n_tokens * hc_dim];
+        let mut x = vec![0f32; tokens.len() * hc * n_embd];
         for (t, &tok) in tokens.iter().enumerate() {
             let tok = tok as usize;
             anyhow::ensure!(
@@ -1273,32 +1397,47 @@ impl Qwen4ExpModel {
                 x[at..at + n_embd].copy_from_slice(&embd);
             }
         }
+        Ok(x)
+    }
 
-        // The per-layer embedding's table rows hang on the tokens alone, and
-        // on the history before this batch: one set serves every layer.
-        let ple_rows = self
-            .ple
+    /// The per-layer embedding's table rows hang on the tokens alone, and on
+    /// the history before this batch: one set serves every layer.
+    fn ple_rows(&self, cache: &KvCache, tokens: &[u32]) -> Vec<usize> {
+        self.ple
             .as_ref()
             .map(|ple| ple.hash.rows(tokens, &cache.recent_tokens))
-            .unwrap_or_default();
-        match split {
-            Some(split) => self.trunk_pipelined(cache, &mut x, &ple_rows, split, start_pos, slot),
-            None => {
-                for (il, layer) in self.layers.iter().enumerate() {
-                    let (cur, inject) = self.layer_chain(
-                        backend, layer, cache, &mut x, &ple_rows, n_tokens, start_pos, slot,
-                    );
-                    self.layer_ffn(backend, il, layer, &mut x, &cur, &inject, n_tokens);
-                }
-            }
-        }
+            .unwrap_or_default()
+    }
 
+    /// The pass's ids join the history the n-gram hash looks back into,
+    /// once every layer that reads it has run.
+    fn push_recent_tokens(&self, cache: &mut KvCache, tokens: &[u32]) {
         if let Some(ple) = self.ple.as_ref() {
             for &tok in tokens {
                 cache.push_recent_token(tok, ple.hash.lookback());
             }
         }
-        Ok(x)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_range(
+        &self,
+        cache: &mut KvCache,
+        x: &mut [f32],
+        ple_rows: &[usize],
+        n_tokens: usize,
+        start_pos: usize,
+        slot: usize,
+        layers: std::ops::Range<usize>,
+    ) {
+        let backend = self.backend.as_ref();
+        let end = layers.end.min(self.layers.len());
+        for (il, layer) in self.layers.iter().enumerate().take(end).skip(layers.start) {
+            let (cur, inject) = self.layer_chain(
+                backend, layer, cache, x, ple_rows, n_tokens, start_pos, slot,
+            );
+            self.layer_ffn(backend, il, layer, x, &cur, &inject, n_tokens);
+        }
     }
 
     /// Holds the card's clock up for one pass of any width. Every pass, a
@@ -2025,5 +2164,234 @@ mod real_model_tests {
             "Paris",
             "expected ' Paris' as the top prediction"
         );
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::gguf::GgufValue;
+    use crate::gguf_write::TensorPlan;
+
+    const VOCAB: u64 = 300;
+    const EMBD: u64 = 64;
+    const HC: u64 = 4;
+    const LOW: u64 = 8;
+    const HEADS: u64 = 4;
+    const KV_HEADS: u64 = 2;
+    const HEAD_DIM: u64 = 16;
+    const IDX_HEADS: u64 = 2;
+    const IDX_DIM: u64 = 16;
+    const SSM_STATE: u64 = 8;
+    const SSM_GROUPS: u64 = 2;
+    const SSM_RANK: u64 = 4;
+    const SSM_CONV: u64 = 4;
+    const CONV_CHANNELS: u64 = 2 * SSM_STATE * SSM_GROUPS + SSM_STATE * SSM_RANK;
+    const VALUE_DIM: u64 = SSM_STATE * SSM_RANK;
+    const EXPERTS: u64 = 4;
+    const FF: u64 = 16;
+    const N_LAYER: usize = 5;
+    /// Every second layer is full attention (1 and 3).
+    const PLE_LAYERS: [u32; 2] = [0, 3];
+    const PLE_DIM: u64 = 16;
+    const BUCKETS: [u64; 4] = [7, 11, 13, 17];
+
+    fn weights(name: &str, n: usize, scale: f32) -> Vec<f32> {
+        let mut h: u64 = name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        (0..n)
+            .map(|_| {
+                h ^= h << 13;
+                h ^= h >> 7;
+                h ^= h << 17;
+                ((h >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn synthetic_model() -> Qwen4ExpModel {
+        let p = |s: &str| format!("qwen4exp.{s}");
+        let u32s = |v: &[u32]| GgufValue::Array(v.iter().map(|&x| GgufValue::U32(x)).collect());
+        let u64s = |v: &[u64]| GgufValue::Array(v.iter().map(|&x| GgufValue::U64(x)).collect());
+        let offsets: Vec<u64> = BUCKETS
+            .iter()
+            .scan(0, |acc, &b| {
+                let o = *acc;
+                *acc += b;
+                Some(o)
+            })
+            .collect();
+        let table_rows: u64 = BUCKETS.iter().sum();
+        let metadata: Vec<(String, GgufValue)> = vec![
+            (
+                "general.architecture".into(),
+                GgufValue::String("qwen4exp".into()),
+            ),
+            (p("vocab_size"), GgufValue::U32(VOCAB as u32)),
+            (p("block_count"), GgufValue::U32(N_LAYER as u32)),
+            (p("context_length"), GgufValue::U32(256)),
+            (p("embedding_length"), GgufValue::U32(EMBD as u32)),
+            (p("feed_forward_length"), GgufValue::U32(FF as u32)),
+            (p("attention.head_count"), GgufValue::U32(HEADS as u32)),
+            (
+                p("attention.head_count_kv"),
+                GgufValue::U32(KV_HEADS as u32),
+            ),
+            (p("attention.key_length"), GgufValue::U32(HEAD_DIM as u32)),
+            (p("attention.value_length"), GgufValue::U32(HEAD_DIM as u32)),
+            (p("rope.dimension_count"), GgufValue::U32(8)),
+            (p("rope.freq_base"), GgufValue::F32(10000.0)),
+            (p("attention.layer_norm_rms_epsilon"), GgufValue::F32(1e-6)),
+            (p("ssm.conv_kernel"), GgufValue::U32(SSM_CONV as u32)),
+            (p("ssm.state_size"), GgufValue::U32(SSM_STATE as u32)),
+            (p("ssm.group_count"), GgufValue::U32(SSM_GROUPS as u32)),
+            (p("ssm.time_step_rank"), GgufValue::U32(SSM_RANK as u32)),
+            (p("full_attention_interval"), GgufValue::U32(2)),
+            (p("hyper_connection.count"), GgufValue::U32(HC as u32)),
+            (p("hyper_connection.low_rank"), GgufValue::U32(LOW as u32)),
+            (
+                p("attention.indexer.head_count"),
+                GgufValue::U32(IDX_HEADS as u32),
+            ),
+            (
+                p("attention.indexer.key_length"),
+                GgufValue::U32(IDX_DIM as u32),
+            ),
+            (p("attention.indexer.top_k"), GgufValue::U32(2)),
+            (p("attention.compress_ratios"), u32s(&[0, 2, 0, 2, 0])),
+            (p("expert_count"), GgufValue::U32(EXPERTS as u32)),
+            (p("expert_used_count"), GgufValue::U32(2)),
+            (p("expert_feed_forward_length"), GgufValue::U32(FF as u32)),
+            (
+                p("expert_shared_feed_forward_length"),
+                GgufValue::U32(FF as u32),
+            ),
+            (p("ple.layers"), u32s(&PLE_LAYERS)),
+            (p("ple.ngram_size"), GgufValue::U32(3)),
+            (p("ple.heads_per_ngram"), GgufValue::U32(2)),
+            (p("ple.conv_kernel"), GgufValue::U32(2)),
+            (p("ple.eos_token_id"), GgufValue::U32(5)),
+            (
+                p("embedding_length_per_layer_input"),
+                GgufValue::U32(PLE_DIM as u32),
+            ),
+            (p("ple.layer_multipliers"), u64s(&[3, 5, 7])),
+            (p("ple.head_offsets"), u64s(&offsets)),
+            (p("ple.head_vocab_sizes"), u64s(&BUCKETS)),
+        ];
+
+        let mut plans: Vec<(TensorPlan, f32)> = Vec::new();
+        let mut add = |name: String, dims: &[u64], scale: f32| {
+            plans.push((
+                TensorPlan {
+                    name,
+                    dims: dims.to_vec(),
+                    ggml_type: crate::engine::quant::GGML_TYPE_F32,
+                },
+                scale,
+            ));
+        };
+        let hc_dim = HC * EMBD;
+        // A scale of 0 marks a norm weight, written as ones.
+        add("token_embd.weight".into(), &[EMBD, VOCAB], 1.0);
+        add("output.weight".into(), &[EMBD, VOCAB], 0.3);
+        add("output_hc_norm.weight".into(), &[hc_dim], 0.0);
+        add("output_hc_down.weight".into(), &[hc_dim, LOW], 0.3);
+        add("output_hc_up.weight".into(), &[LOW, hc_dim], 0.3);
+        add(
+            "per_layer_token_embd.weight".into(),
+            &[PLE_DIM, table_rows],
+            1.0,
+        );
+        for i in 0..N_LAYER {
+            let mut layer = |s: &str, dims: &[u64], scale: f32| {
+                add(format!("blk.{i}.{s}"), dims, scale);
+            };
+            for hc in ["hc_attn", "hc_ffn"] {
+                layer(&format!("{hc}_norm.weight"), &[hc_dim], 0.0);
+                layer(&format!("{hc}_down.weight"), &[hc_dim, LOW], 0.3);
+                layer(&format!("{hc}_up.weight"), &[LOW, hc_dim], 0.3);
+                layer(&format!("{hc}_inject.weight"), &[hc_dim, HC], 0.3);
+            }
+            if i % 2 == 0 {
+                layer("attn_qkv.weight", &[EMBD, CONV_CHANNELS], 0.3);
+                layer("attn_gate.weight", &[EMBD, VALUE_DIM], 0.3);
+                layer("ssm_beta.weight", &[EMBD, SSM_RANK], 0.3);
+                layer("ssm_alpha.weight", &[EMBD, SSM_RANK], 0.3);
+                layer("ssm_conv1d.weight", &[SSM_CONV, CONV_CHANNELS], 0.4);
+                layer("ssm_dt.bias", &[SSM_RANK], 0.5);
+                layer("ssm_a", &[SSM_RANK], 0.5);
+                layer("ssm_norm.weight", &[SSM_STATE], 0.0);
+                layer("ssm_out.weight", &[VALUE_DIM, EMBD], 0.3);
+            } else {
+                layer("attn_q.weight", &[EMBD, 2 * HEADS * HEAD_DIM], 0.3);
+                layer("attn_q_norm.weight", &[HEAD_DIM], 0.0);
+                layer("attn_k.weight", &[EMBD, KV_HEADS * HEAD_DIM], 0.3);
+                layer("attn_k_norm.weight", &[HEAD_DIM], 0.0);
+                layer("attn_v.weight", &[EMBD, KV_HEADS * HEAD_DIM], 0.3);
+                layer("attn_output.weight", &[HEADS * HEAD_DIM, EMBD], 0.3);
+                layer("indexer.q_proj.weight", &[EMBD, IDX_HEADS * IDX_DIM], 0.5);
+                layer("indexer.k_proj.weight", &[EMBD, IDX_DIM], 0.5);
+                layer("indexer.q_norm.weight", &[IDX_DIM], 0.0);
+                layer("indexer.k_norm.weight", &[IDX_DIM], 0.0);
+            }
+            if PLE_LAYERS.contains(&(i as u32)) {
+                layer("ple_key.weight", &[EMBD, hc_dim], 0.3);
+                layer("ple_value.weight", &[EMBD, EMBD], 0.3);
+                layer("ple_norm_key.weight", &[hc_dim], 0.0);
+                layer("ple_norm_query.weight", &[hc_dim], 0.0);
+                layer("ple_norm_conv.weight", &[hc_dim], 0.0);
+                layer("ple_conv1d.weight", &[2, hc_dim], 0.4);
+            }
+            layer("ffn_gate_inp.weight", &[EMBD, EXPERTS], 0.5);
+            layer("ffn_gate_exps.weight", &[EMBD, FF, EXPERTS], 0.3);
+            layer("ffn_up_exps.weight", &[EMBD, FF, EXPERTS], 0.3);
+            layer("ffn_down_exps.weight", &[FF, EMBD, EXPERTS], 0.3);
+            layer("ffn_gate_inp_shexp.weight", &[EMBD], 0.3);
+            layer("ffn_gate_shexp.weight", &[EMBD, FF], 0.3);
+            layer("ffn_up_shexp.weight", &[EMBD, FF], 0.3);
+            layer("ffn_down_shexp.weight", &[FF, EMBD], 0.3);
+        }
+
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "orangu-qwen4exp-synthetic-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let scales: std::collections::HashMap<String, f32> =
+            plans.iter().map(|(t, s)| (t.name.clone(), *s)).collect();
+        let tensors: Vec<TensorPlan> = plans.into_iter().map(|(t, _)| t).collect();
+        crate::gguf_write::write(
+            &path,
+            &metadata,
+            &tensors,
+            |t| {
+                let scale = scales[&t.name];
+                Ok(if scale == 0.0 {
+                    vec![1.0; t.elements()]
+                } else {
+                    weights(&t.name, t.elements(), scale)
+                })
+            },
+            &|_, _, _| {},
+        )
+        .expect("write the synthetic model");
+        let loaded = LoadedModel::open(&path).expect("open the synthetic model");
+        std::fs::remove_file(&path).ok();
+        Qwen4ExpModel::load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+            .expect("build the synthetic model")
+    }
+
+    /// The n-gram hash at layer 3 reads the ids before each chunk from the
+    /// history its own node keeps, and the prompt is long enough for the
+    /// indexer to choose blocks.
+    #[test]
+    fn the_pieces_compute_what_one_pass_does_at_every_split() {
+        let model = synthetic_model();
+        let tokens: Vec<u32> = (0..14).map(|i| 17 + i * 11 % 250).collect();
+        let cuts = crate::engine::arch::split_checks::check_every_split(&model, &tokens, 9);
+        assert_eq!(cuts, vec![1, 2, 3, 4]);
     }
 }
