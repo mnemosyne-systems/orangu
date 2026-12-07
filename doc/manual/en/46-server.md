@@ -2415,8 +2415,11 @@ what plain decoding emits, up to the same rounding. A draft
 model that is itself hybrid is not used — its state cannot be cut back to an
 accepted prefix — and prompt lookup drafts in its place. A hybrid model's own
 multi-token-prediction head is used (`qwen4exp`, and a dense `qwen35` that is
-split across devices or on the CPU, see `ORANGU_QWEN35_MTP`), and such a model
-speculates by default: the head's own cache is attention rows alone, and while
+split across devices or on the CPU, see `ORANGU_QWEN35_MTP`). A dense `qwen35`
+speculates with it by default; `qwen4exp` only with `ORANGU_SPEC_RECURRENT=1`,
+since its host verify reads the routed experts every drafted row selects
+while its one-token step runs each recurrent and attention layer on the
+card. The head's own cache is attention rows alone, and while
 a verify runs on the host each recurrent layer keeps its state behind every
 row, so a partly rejected draft returns to the last accepted row instead of
 running the accepted tokens again. No drafter is built for a model split

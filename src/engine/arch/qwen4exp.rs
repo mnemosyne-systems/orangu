@@ -92,6 +92,7 @@ use super::qwen_hybrid::{
     trunk_layer_count,
 };
 use crate::engine::backend::Backend;
+use crate::engine::decode_stages::{Stage, scope};
 use crate::engine::kv_cache::{KvCache, RecurrentSpec};
 use crate::engine::loader::{LoadedModel, ModelConfig, QuantMatrix};
 use crate::engine::tensor;
@@ -115,6 +116,10 @@ pub(super) struct HcMixer {
     /// `[hc * n_embd, hc]` — the per-stream scatter weights. `None` on the
     /// final head, which collapses without writing anything back.
     inject: Option<QuantMatrix>,
+    /// `down` and `inject` as the one tensor a file may store them in —
+    /// every `down` row, then every `inject` row — so the in-mix reads its
+    /// shared input in one matmul rather than two.
+    down_inject: Option<QuantMatrix>,
 }
 
 impl HcMixer {
@@ -136,7 +141,7 @@ impl HcMixer {
         // `down` and `inject` read the same input, so a file may store
         // them as one `down_inject` tensor: every `down` row, then every
         // `inject` row. Both halves are views of it.
-        let (down, inject) = if with_inject
+        let (down, inject, down_inject) = if with_inject
             && loaded.has_tensor(&format!("{prefix}_down_inject.weight"))
         {
             let merged = matrix("down_inject")?;
@@ -149,11 +154,13 @@ impl HcMixer {
             (
                 merged.rows(0, low_rank),
                 Some(merged.rows(low_rank, merged.out_dim - low_rank)),
+                Some(merged),
             )
         } else {
             (
                 matrix("down")?,
                 with_inject.then(|| matrix("inject")).transpose()?,
+                None,
             )
         };
         Ok(Self {
@@ -161,6 +168,7 @@ impl HcMixer {
             down,
             up,
             inject,
+            down_inject,
         })
     }
 }
@@ -702,7 +710,13 @@ impl Qwen4ExpModel {
                 hc_ffn: HcMixer::load(loaded, &format!("blk.{i}.hc_ffn"), true)?,
                 mixer,
                 ple: ple_layer,
-                ffn: MoeFfn::load(&t, n_expert_used)?,
+                // Its expert stacks — 256 experts a layer — cost more to send
+                // to the card each pass than the host's K-quant GEMM costs to
+                // run, at every prompt width measured.
+                ffn: MoeFfn {
+                    streamed_expert_gemm: false,
+                    ..MoeFfn::load(&t, n_expert_used)?
+                },
             });
         }
         fold.finish()?;
@@ -775,37 +789,62 @@ pub(super) fn hc_mix(
 
     // Grouped RMSNorm: the norm is taken over one stream at a time, and
     // the gamma that follows spans all of them.
-    let mut normed = Vec::new();
-    super::rms_norm_rows_into(&mut normed, x, n_embd, rms_eps);
-    for row in normed.chunks_mut(hc_dim) {
+    let mut normed = vec![0f32; x.len()];
+    per_token(&mut normed, hc_dim, n_tokens, |t, row| {
+        let x_t = &x[t * hc_dim..(t + 1) * hc_dim];
+        for (out, stream) in row.chunks_exact_mut(n_embd).zip(x_t.chunks_exact(n_embd)) {
+            let scale = super::rms_norm_scale(super::row_mean_sq(stream), rms_eps);
+            for (o, v) in out.iter_mut().zip(stream) {
+                *o = *v * scale;
+            }
+        }
         tensor::mul_inplace(row, &mixer.norm);
-    }
+    });
 
-    let mut low = super::matmul_host_fallback(backend, &normed, n_tokens, &mixer.down);
+    // `down` and `inject` over the same input: one matmul when the file
+    // keeps them as one tensor, split per token after.
+    let (mut low, inject) = match (&mixer.down_inject, &mixer.inject) {
+        (Some(merged), Some(inject_w)) => {
+            let both = super::matmul_host_fallback(backend, &normed, n_tokens, merged);
+            let (low_rank, n_inject) = (mixer.down.out_dim, inject_w.out_dim);
+            let mut low = Vec::with_capacity(n_tokens * low_rank);
+            let mut inject = Vec::with_capacity(n_tokens * n_inject);
+            for row in both.chunks_exact(merged.out_dim) {
+                low.extend_from_slice(&row[..low_rank]);
+                inject.extend_from_slice(&row[low_rank..]);
+            }
+            (low, Some(inject))
+        }
+        _ => (
+            super::matmul_host_fallback(backend, &normed, n_tokens, &mixer.down),
+            mixer
+                .inject
+                .as_ref()
+                .map(|w| super::matmul_host_fallback(backend, &normed, n_tokens, w)),
+        ),
+    };
     let inv_hc = 1.0 / hc as f32;
     for v in low.iter_mut() {
         *v = tensor::silu(*v * inv_hc);
     }
     let mut gate = super::matmul_host_fallback(backend, &low, n_tokens, &mixer.up);
-    for v in gate.iter_mut() {
-        *v = tensor::sigmoid(*v);
-    }
-    tensor::mul_inplace(&mut gate, &normed);
+    per_token(&mut gate, hc_dim, n_tokens, |t, row| {
+        for v in row.iter_mut() {
+            *v = tensor::sigmoid(*v);
+        }
+        tensor::mul_inplace(row, &normed[t * hc_dim..(t + 1) * hc_dim]);
+    });
     let gated = gate;
 
     // Collapse the streams by their mean.
     let mut mixed = vec![0f32; n_tokens * n_embd];
-    for (t, dst) in mixed.chunks_mut(n_embd).enumerate() {
+    per_token(&mut mixed, n_embd, n_tokens, |t, dst| {
         for c in 0..hc {
             let src = &gated[(t * hc + c) * n_embd..(t * hc + c + 1) * n_embd];
             tensor::axpy_inplace(dst, src, inv_hc);
         }
-    }
+    });
 
-    let inject = mixer
-        .inject
-        .as_ref()
-        .map(|w| super::matmul_host_fallback(backend, &normed, n_tokens, w));
     (mixed, inject)
 }
 
@@ -822,13 +861,32 @@ pub(super) fn hc_combine(
     inject: &[f32],
     n_tokens: usize,
 ) {
-    for t in 0..n_tokens {
+    let hc_dim = hc * n_embd;
+    per_token(&mut x[..n_tokens * hc_dim], hc_dim, n_tokens, |t, x_t| {
         let out_t = &sub_out[t * n_embd..(t + 1) * n_embd];
         for c in 0..hc {
             let w = hc_scatter_weight(inject[t * hc + c], hc);
-            let dst = &mut x[(t * hc + c) * n_embd..(t * hc + c + 1) * n_embd];
-            tensor::axpy_inplace(dst, out_t, w);
+            tensor::axpy_inplace(&mut x_t[c * n_embd..(c + 1) * n_embd], out_t, w);
         }
+    });
+}
+
+/// Runs `f(t, row)` over each token's `width`-long row of `buf`: in order
+/// for one token, a fan-out over the tokens for a prompt. The mixers'
+/// elementwise work is per token, so both orders compute the same values.
+fn per_token(
+    buf: &mut [f32],
+    width: usize,
+    n_tokens: usize,
+    f: impl Fn(usize, &mut [f32]) + Sync + Send,
+) {
+    debug_assert_eq!(buf.len(), n_tokens * width);
+    if n_tokens == 1 {
+        f(0, buf);
+    } else {
+        buf.par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(t, row)| f(t, row));
     }
 }
 
@@ -1037,7 +1095,9 @@ impl ModelForward for Qwen4ExpModel {
         slot_id: usize,
     ) -> Result<Vec<f32>> {
         let x = self.trunk(cache, tokens, start_pos, slot_id)?;
-        Ok(self.last_logits(self.backend.as_ref(), &x, tokens.len()))
+        Ok(scope(Stage::Head, || {
+            self.last_logits(self.backend.as_ref(), &x, tokens.len())
+        }))
     }
 
     /// The trunk's own multi-position path — the whole of [`Self::forward`]
@@ -1078,6 +1138,14 @@ impl ModelForward for Qwen4ExpModel {
         )))
     }
 
+    /// A verify runs on the host and reads the routed experts every one of
+    /// its rows selected, while a one-token step runs each recurrent and
+    /// attention layer as one device submission: the verify costs several
+    /// steps and its drafts do not pay for it.
+    fn head_verify_pays(&self) -> bool {
+        false
+    }
+
     fn mtp_state_width(&self) -> Option<usize> {
         Some(self.hc * self.dims.n_embd)
     }
@@ -1090,7 +1158,9 @@ impl ModelForward for Qwen4ExpModel {
         slot_id: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let x = self.trunk(cache, tokens, start_pos, slot_id)?;
-        let logits = self.last_logits(self.backend.as_ref(), &x, tokens.len());
+        let logits = scope(Stage::Head, || {
+            self.last_logits(self.backend.as_ref(), &x, tokens.len())
+        });
         Ok((logits, x))
     }
 
@@ -1164,15 +1234,20 @@ impl Qwen4ExpModel {
 
         for (il, layer) in self.layers.iter().enumerate() {
             if let (Some(ple), Some(layer_ple)) = (self.ple.as_ref(), layer.ple.as_ref()) {
-                self.forward_ple(backend, ple, layer_ple, cache, &mut x, tokens);
+                scope(Stage::Ple, || {
+                    self.forward_ple(backend, ple, layer_ple, cache, &mut x, tokens)
+                });
             }
 
-            let (cur, inject) = self.hc_mix(backend, &layer.hc_attn, &x, n_tokens);
+            let (cur, inject) = scope(Stage::HcMix, || {
+                self.hc_mix(backend, &layer.hc_attn, &x, n_tokens)
+            });
             let inject = inject.expect("a per-layer mixer always carries its injection weights");
             let sub_out = match &layer.mixer {
                 Mixer::FullAttn { attn, indexer } => {
-                    let selection =
-                        self.indexer_selection(backend, indexer, cache, &cur, n_tokens, start_pos);
+                    let selection = scope(Stage::Indexer, || {
+                        self.indexer_selection(backend, indexer, cache, &cur, n_tokens, start_pos)
+                    });
                     attn.forward(
                         backend,
                         &self.dims,
@@ -1194,15 +1269,21 @@ impl Qwen4ExpModel {
                     slot,
                 ),
             };
-            self.hc_combine(&mut x, &sub_out, &inject, n_tokens);
+            scope(Stage::HcMix, || {
+                self.hc_combine(&mut x, &sub_out, &inject, n_tokens)
+            });
 
-            let (cur, inject) = self.hc_mix(backend, &layer.hc_ffn, &x, n_tokens);
+            let (cur, inject) = scope(Stage::HcMix, || {
+                self.hc_mix(backend, &layer.hc_ffn, &x, n_tokens)
+            });
             let inject = inject.expect("a per-layer mixer always carries its injection weights");
             let ffn_out = {
                 use qwen_hybrid::HybridFfn as _;
                 layer.ffn.forward(backend, n_embd, &cur, n_tokens, il)
             };
-            self.hc_combine(&mut x, &ffn_out, &inject, n_tokens);
+            scope(Stage::HcMix, || {
+                self.hc_combine(&mut x, &ffn_out, &inject, n_tokens)
+            });
         }
 
         if let Some(ple) = self.ple.as_ref() {
@@ -1252,14 +1333,17 @@ impl Qwen4ExpModel {
                 }
             }
 
-            let (cur, inject) = self.hc_mix(backend, &layer.hc_attn, &x, n_rows);
+            let (cur, inject) = scope(Stage::HcMix, || {
+                self.hc_mix(backend, &layer.hc_attn, &x, n_rows)
+            });
             let inject = inject.expect("a per-layer mixer always carries its injection weights");
             let mut sub_out = Vec::with_capacity(n_rows * n_embd);
             for (row, cur) in rows.iter_mut().zip(cur.chunks_exact(n_embd)) {
                 sub_out.extend(match &layer.mixer {
                     Mixer::FullAttn { attn, indexer } => {
-                        let selection =
-                            self.indexer_selection(backend, indexer, row.cache, cur, 1, row.pos);
+                        let selection = scope(Stage::Indexer, || {
+                            self.indexer_selection(backend, indexer, row.cache, cur, 1, row.pos)
+                        });
                         attn.forward(
                             backend,
                             &self.dims,
@@ -1282,15 +1366,21 @@ impl Qwen4ExpModel {
                     ),
                 });
             }
-            self.hc_combine(&mut x, &sub_out, &inject, n_rows);
+            scope(Stage::HcMix, || {
+                self.hc_combine(&mut x, &sub_out, &inject, n_rows)
+            });
 
-            let (cur, inject) = self.hc_mix(backend, &layer.hc_ffn, &x, n_rows);
+            let (cur, inject) = scope(Stage::HcMix, || {
+                self.hc_mix(backend, &layer.hc_ffn, &x, n_rows)
+            });
             let inject = inject.expect("a per-layer mixer always carries its injection weights");
             let ffn_out = {
                 use qwen_hybrid::HybridFfn as _;
                 layer.ffn.forward(backend, n_embd, &cur, n_rows, il)
             };
-            self.hc_combine(&mut x, &ffn_out, &inject, n_rows);
+            scope(Stage::HcMix, || {
+                self.hc_combine(&mut x, &ffn_out, &inject, n_rows)
+            });
         }
 
         if let Some(ple) = self.ple.as_ref() {
@@ -1328,6 +1418,147 @@ impl Qwen4ExpModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mixers fan their elementwise work out over a prompt's tokens. Each
+    /// value is the same per-token arithmetic the in-order form computes, so
+    /// both must agree bit for bit — the in-order form is spelt out here.
+    #[test]
+    fn the_per_token_fan_out_mixers_are_the_in_order_mixers_exactly() {
+        use crate::engine::backend::CpuBackend;
+        use crate::engine::loader::test_quant_matrix;
+        use crate::engine::quant::GGML_TYPE_Q8_0;
+
+        let (n_embd, hc, low_rank, n_tokens) = (64usize, 4usize, 32usize, 7usize);
+        let hc_dim = hc * n_embd;
+        let values = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i as f32 + seed) * 0.173).sin() * 0.5)
+                .collect()
+        };
+        let merged_bytes = crate::quantize::encode(
+            GGML_TYPE_Q8_0,
+            &values((low_rank + hc) * hc_dim, 1.0),
+            hc_dim,
+        );
+        let merged = test_quant_matrix(&merged_bytes, GGML_TYPE_Q8_0, hc_dim, low_rank + hc);
+        let up_bytes =
+            crate::quantize::encode(GGML_TYPE_Q8_0, &values(hc_dim * low_rank, 2.0), low_rank);
+        let up = test_quant_matrix(&up_bytes, GGML_TYPE_Q8_0, low_rank, hc_dim);
+        let norm: Vec<f32> = values(hc_dim, 3.0).iter().map(|v| v + 1.0).collect();
+        let mixer = HcMixer {
+            norm: norm.clone(),
+            down: merged.rows(0, low_rank),
+            up: up.clone(),
+            inject: Some(merged.rows(low_rank, hc)),
+            down_inject: None,
+        };
+        let x = values(n_tokens * hc_dim, 5.0);
+        let eps = 1e-6;
+
+        // The in-order mix.
+        let mut normed = Vec::new();
+        crate::engine::arch::rms_norm_rows_into(&mut normed, &x, n_embd, eps);
+        for row in normed.chunks_mut(hc_dim) {
+            tensor::mul_inplace(row, &norm);
+        }
+        let inv_hc = 1.0 / hc as f32;
+        let mut low = CpuBackend.matmul(&normed, n_tokens, &mixer.down);
+        for v in low.iter_mut() {
+            *v = tensor::silu(*v * inv_hc);
+        }
+        let inject = CpuBackend.matmul(&normed, n_tokens, mixer.inject.as_ref().unwrap());
+        let mut gate = CpuBackend.matmul(&low, n_tokens, &up);
+        for v in gate.iter_mut() {
+            *v = tensor::sigmoid(*v);
+        }
+        tensor::mul_inplace(&mut gate, &normed);
+        let mut mixed = vec![0f32; n_tokens * n_embd];
+        for (t, dst) in mixed.chunks_mut(n_embd).enumerate() {
+            for c in 0..hc {
+                tensor::axpy_inplace(
+                    dst,
+                    &gate[(t * hc + c) * n_embd..(t * hc + c + 1) * n_embd],
+                    inv_hc,
+                );
+            }
+        }
+
+        let (got_mixed, got_inject) = hc_mix(&CpuBackend, n_embd, hc, eps, &mixer, &x, n_tokens);
+        assert_eq!(got_mixed, mixed);
+        assert_eq!(got_inject.as_deref(), Some(inject.as_slice()));
+
+        // The in-order combine.
+        let sub_out = values(n_tokens * n_embd, 6.0);
+        let mut want = x.clone();
+        for t in 0..n_tokens {
+            for c in 0..hc {
+                let w = hc_scatter_weight(inject[t * hc + c], hc);
+                tensor::axpy_inplace(
+                    &mut want[(t * hc + c) * n_embd..(t * hc + c + 1) * n_embd],
+                    &sub_out[t * n_embd..(t + 1) * n_embd],
+                    w,
+                );
+            }
+        }
+        let mut got = x.clone();
+        hc_combine(n_embd, hc, &mut got, &sub_out, &inject, n_tokens);
+        assert_eq!(got, want);
+    }
+
+    /// The in-mix reads `down` and `inject` from one merged matmul when the
+    /// file stores them as one tensor. Each output row is still that row's
+    /// own dot against the same quantized input, so the mixed stream and the
+    /// injection weights must equal the two-view form's bit for bit — at a
+    /// decode step and at prompt widths that take the tiled GEMMs.
+    #[test]
+    fn a_merged_down_inject_mix_is_the_two_view_mix_exactly() {
+        use crate::engine::backend::CpuBackend;
+        use crate::engine::loader::test_quant_matrix;
+        use crate::engine::quant::GGML_TYPE_Q8_0;
+
+        let (n_embd, hc, low_rank) = (64usize, 4usize, 32usize);
+        let hc_dim = hc * n_embd;
+        let values = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i as f32 + seed) * 0.173).sin() * 0.5)
+                .collect()
+        };
+        let merged_bytes = crate::quantize::encode(
+            GGML_TYPE_Q8_0,
+            &values((low_rank + hc) * hc_dim, 1.0),
+            hc_dim,
+        );
+        let merged = test_quant_matrix(&merged_bytes, GGML_TYPE_Q8_0, hc_dim, low_rank + hc);
+        let up_bytes =
+            crate::quantize::encode(GGML_TYPE_Q8_0, &values(hc_dim * low_rank, 2.0), low_rank);
+        let up = test_quant_matrix(&up_bytes, GGML_TYPE_Q8_0, low_rank, hc_dim);
+        let norm = values(hc_dim, 3.0)
+            .iter()
+            .map(|v| v + 1.0)
+            .collect::<Vec<_>>();
+        let split = HcMixer {
+            norm: norm.clone(),
+            down: merged.rows(0, low_rank),
+            up: up.clone(),
+            inject: Some(merged.rows(low_rank, hc)),
+            down_inject: None,
+        };
+        let fused = HcMixer {
+            norm,
+            down: merged.rows(0, low_rank),
+            up,
+            inject: Some(merged.rows(low_rank, hc)),
+            down_inject: Some(merged),
+        };
+        for n_tokens in [1usize, 3, 40] {
+            let x = values(n_tokens * hc_dim, 4.0 + n_tokens as f32);
+            let want = hc_mix(&CpuBackend, n_embd, hc, 1e-6, &split, &x, n_tokens);
+            let got = hc_mix(&CpuBackend, n_embd, hc, 1e-6, &fused, &x, n_tokens);
+            assert_eq!(got.0, want.0, "{n_tokens} tokens: mixed stream");
+            assert_eq!(got.1, want.1, "{n_tokens} tokens: injection weights");
+            assert_eq!(got.1.as_ref().map(Vec::len), Some(n_tokens * hc));
+        }
+    }
 
     /// The dilation has to end up *in the kernel*, because the stepper that
     /// consumes it has no notion of one. Reading the taps back at the wrong

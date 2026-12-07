@@ -4259,17 +4259,20 @@ fn keep_pictures_whole(rest: &[u32], n: usize, limit: usize) -> usize {
 /// where it is set, otherwise where the model verifies on its device
 /// (`ModelForward::verifies_recurrent_on_device`) or drafts with its own
 /// multi-token-prediction head (`with_head`), whose guesses are accepted
-/// often enough to pay for a host verify — unless its experts are read from
-/// the disk (`expert_store::streaming_regime`), where a verify reads every
-/// row's selection and costs several steps; always in this module's tests,
-/// which check the rollback.
+/// often enough to pay for a host verify — unless the model says a verify
+/// costs more than they yield (`ModelForward::head_verify_pays`), or its
+/// experts are read from the disk (`expert_store::streaming_regime`), where
+/// a verify reads every row's selection and costs several steps; always in
+/// this module's tests, which check the rollback.
 fn spec_recurrent(model: &dyn ModelForward, with_head: bool) -> bool {
     static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     cfg!(test)
         || SET
             .get_or_init(|| crate::engine::env::flag_setting("ORANGU_SPEC_RECURRENT"))
             .unwrap_or_else(|| {
-                (with_head && !crate::engine::expert_store::streaming_regime())
+                (with_head
+                    && model.head_verify_pays()
+                    && !crate::engine::expert_store::streaming_regime())
                     || model.verifies_recurrent_on_device()
             })
 }

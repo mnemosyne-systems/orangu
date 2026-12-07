@@ -133,11 +133,19 @@ pub enum Stage {
     /// That submission's submit, the wait for the device and the residual
     /// stream's readback.
     DeviceSubmit,
+    /// A hyper-connection model's stream mixers: collapsing the `hc` streams
+    /// into a sub-layer's input and folding its output back into them.
+    HcMix,
+    /// A per-layer embedding injection: the n-gram table lookups and their
+    /// projection into the residual.
+    Ple,
+    /// A sparse-attention indexer choosing each query's key set.
+    Indexer,
 }
 
 impl Stage {
     /// Every stage, in report order.
-    pub const ALL: [Stage; 18] = [
+    pub const ALL: [Stage; 21] = [
         Stage::Forward,
         Stage::Embed,
         Stage::RecurrentProject,
@@ -156,6 +164,9 @@ impl Stage {
         Stage::Head,
         Stage::DeviceRecord,
         Stage::DeviceSubmit,
+        Stage::HcMix,
+        Stage::Ple,
+        Stage::Indexer,
     ];
 
     /// The name this stage is reported under. Dotted, so a reader can see the
@@ -180,6 +191,9 @@ impl Stage {
             Stage::Head => "head",
             Stage::DeviceRecord => "device.record",
             Stage::DeviceSubmit => "device.submit",
+            Stage::HcMix => "hc.mix",
+            Stage::Ple => "ple",
+            Stage::Indexer => "indexer",
         }
     }
 
@@ -211,6 +225,9 @@ impl Stage {
             Stage::Head => 15,
             Stage::DeviceRecord => 16,
             Stage::DeviceSubmit => 17,
+            Stage::HcMix => 18,
+            Stage::Ple => 19,
+            Stage::Indexer => 20,
         }
     }
 }

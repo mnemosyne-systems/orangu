@@ -1468,6 +1468,36 @@ pub fn test_expert_matrix_named(
     }
 }
 
+/// [`test_expert_matrix`] encoded as `ggml_type`, from smooth but irregular
+/// values, so the integer-dot kernels for that type are what a projection
+/// runs. `in_dim` must suit the type's block size.
+#[cfg(test)]
+pub fn test_expert_matrix_typed(
+    ggml_type: u32,
+    n_expert: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> ExpertQuantMatrix {
+    let values: Vec<f32> = (0..n_expert * out_dim * in_dim)
+        .map(|i| ((i as f32 * 0.7311).sin() + (i as f32 * 0.0137).cos() * 0.5) * 0.8)
+        .collect();
+    let bytes = crate::quantize::encode(ggml_type, &values, in_dim);
+    let row_bytes = crate::quantize::row_bytes(ggml_type, in_dim);
+    let matrix = test_quant_matrix(&bytes, ggml_type, in_dim, n_expert * out_dim);
+    ExpertQuantMatrix {
+        name: Arc::from("test.typed_exps.weight"),
+        residency: None,
+        bytes: matrix.bytes,
+        ggml_type: matrix.ggml_type,
+        start: 0,
+        row_bytes,
+        expert_stride: out_dim * row_bytes,
+        in_dim,
+        out_dim,
+        n_expert,
+    }
+}
+
 impl ExpertQuantMatrix {
     /// One expert's own weight bytes in this tensor, still quantized —
     /// `out_dim` rows of `row_bytes`. What reading that expert costs, which

@@ -2755,6 +2755,12 @@ pub fn expert_gemm_min_tokens() -> usize {
     })
 }
 
+/// Whether `ORANGU_EXPERT_GEMM_TOKENS` is set — an operator's width, which
+/// overrides a model's own choice to keep its experts on the host.
+pub fn expert_gemm_tokens_set() -> bool {
+    crate::engine::backend::tuning_profile::env_var("ORANGU_EXPERT_GEMM_TOKENS").is_ok()
+}
+
 /// Where the streamed expert GEMM overtakes the host — measured, see the
 /// server manual's row for the knob.
 const EXPERT_GEMM_TOKENS_DEFAULT: usize = 256;
@@ -2998,6 +3004,24 @@ pub fn project_expert(
                     });
             }
         } else {
+            // GEMM, K-quants: the dense matmul's own kernels over this
+            // expert's rows — a few tokens a raw-row pass, more the tiled
+            // GEMM (a quad of rows against a token tile, `i32` across the
+            // super-block). The per-row form below re-widens every token's
+            // activations for every row.
+            if vecdot::supports_k(ggml_type, in_dim) && expert_k_gemm() {
+                let mut x = Vec::with_capacity(n_inputs * in_dim);
+                for input in inputs {
+                    x.extend_from_slice(input);
+                }
+                let span = &raw[first_row * row_bytes..(first_row + n_rows) * row_bytes];
+                let mut out = Vec::new();
+                if crate::engine::backend::CpuBackend::matmul_k_raw_into(
+                    &mut out, &x, n_inputs, ggml_type, span, row_bytes, in_dim, n_rows,
+                ) {
+                    return out.chunks_exact(n_rows).map(<[f32]>::to_vec).collect();
+                }
+            }
             // GEMM: unpack each row once, then dot it against every token
             // routed to this expert — the same amortization the dequantizing
             // path had, minus the `f32` materialization.
@@ -3032,6 +3056,14 @@ pub fn project_expert(
     (0..n_inputs)
         .map(|i| (0..n_rows).map(|row| by_row[row * n_inputs + i]).collect())
         .collect()
+}
+
+/// Whether a K-quant routed expert's multi-token projection takes the dense
+/// matmul's K-quant kernels (`CpuBackend::matmul_k_raw_into`) rather than
+/// the per-row unpacked dot — `ORANGU_EXPERT_K_GEMM`, on unless `0`.
+fn expert_k_gemm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::env::flag_on_unless_disabled("ORANGU_EXPERT_K_GEMM"))
 }
 
 /// The per-layer cap on distinct experts, from `ORANGU_EXPERT_BUDGET`. `0`
@@ -4388,6 +4420,15 @@ pub trait ModelForward: Send + Sync {
         false
     }
 
+    /// Whether a multi-token-prediction head's drafts are worth a verify by
+    /// default on a model whose recurrent layers verify on the host
+    /// (`ORANGU_SPEC_RECURRENT` overrides it either way). `true` here: a
+    /// dense trunk reads each weight once for every row, so a verify costs
+    /// little more than a step.
+    fn head_verify_pays(&self) -> bool {
+        true
+    }
+
     /// Whether a model with recurrent layers verifies a draft on its device,
     /// reading the weights once for every row and keeping the state behind
     /// each — the case where speculating pays for it. `false` here: such a
@@ -4759,6 +4800,79 @@ mod tests {
         }
         fn supports_type(&self, ggml_type: u32) -> bool {
             self.0.contains(&ggml_type)
+        }
+    }
+
+    /// A K-quant expert's multi-token projection runs the dense matmul's
+    /// K-quant kernels over the expert's rows: every value equals
+    /// `CpuBackend::matmul` over the same rows as a plain matrix, bit for
+    /// bit — through the narrow few-token pass and the tiled GEMM alike, and
+    /// for a row range that is not a whole number of row quads. That alone
+    /// shares the kernel under test, so each value is also held to an `f32`
+    /// dequantize-and-dot reference within the activation quantization's
+    /// budget.
+    #[test]
+    fn a_k_quant_expert_projection_is_the_dense_k_quant_matmul() {
+        use crate::engine::backend::{Backend as _, CpuBackend};
+        use crate::engine::loader::{test_expert_matrix_typed, test_quant_matrix};
+        use crate::engine::quant::{GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K};
+
+        const N_EXPERT: usize = 2;
+        const OUT_DIM: usize = 22;
+        const IN_DIM: usize = 512;
+        for ggml_type in [GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K] {
+            let weights = test_expert_matrix_typed(ggml_type, N_EXPERT, OUT_DIM, IN_DIM);
+            for n_inputs in [2usize, 3, 5, 9, 17, 40] {
+                let x: Vec<f32> = (0..n_inputs * IN_DIM)
+                    .map(|i| ((i as f32 * 0.391).sin() * 0.9) + 0.05)
+                    .collect();
+                let inputs: Vec<&[f32]> = x
+                    .as_chunks::<IN_DIM>()
+                    .0
+                    .iter()
+                    .map(|c| c.as_slice())
+                    .collect();
+                for expert in 0..N_EXPERT {
+                    for (first_row, n_rows) in [(0usize, OUT_DIM), (3, 13)] {
+                        let got = project_expert(
+                            &CpuBackend,
+                            &weights,
+                            expert,
+                            first_row,
+                            n_rows,
+                            &inputs,
+                        );
+                        let span = weights.expert_span(expert);
+                        let rows = &span[first_row * weights.row_bytes()
+                            ..(first_row + n_rows) * weights.row_bytes()];
+                        let dense = test_quant_matrix(rows, ggml_type, IN_DIM, n_rows);
+                        let want = CpuBackend.matmul(&x, n_inputs, &dense);
+                        let mut row_f32 = Vec::new();
+                        for (t, got_t) in got.iter().enumerate() {
+                            assert_eq!(
+                                got_t.as_slice(),
+                                &want[t * n_rows..(t + 1) * n_rows],
+                                "type {ggml_type}, {n_inputs} inputs, expert {expert}, rows \
+                                 {first_row}+{n_rows}, input {t}: not the dense matmul"
+                            );
+                            for (r, &g) in got_t.iter().enumerate() {
+                                weights.row_from(span, first_row + r, &mut row_f32);
+                                let exact = tensor::dot(inputs[t], &row_f32);
+                                let scale: f32 = row_f32
+                                    .iter()
+                                    .zip(inputs[t])
+                                    .map(|(w, a)| (w * a).abs())
+                                    .sum();
+                                assert!(
+                                    (g - exact).abs() <= 0.02 * scale + 1e-3,
+                                    "type {ggml_type}, {n_inputs} inputs, expert {expert}, \
+                                     input {t}, row {r}: {g} against f32 {exact} (scale {scale})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

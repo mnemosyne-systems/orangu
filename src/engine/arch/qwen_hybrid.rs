@@ -66,7 +66,7 @@
 //!   `ssm_alpha.weight`, or one packed `ssm_ba.weight` /
 //!   `ssm_beta_alpha.weight`. On `qwen3next` the packed rows interleave
 //!   the two per K/V group (see [`split_beta_alpha`]); elsewhere they are
-//!   all beta rows then all alpha rows, regrouped at load.
+//!   all beta rows then all alpha rows, read as two views of the tensor.
 //!
 //! ## Hadamard-folded releases
 //!
@@ -753,20 +753,22 @@ impl Recurrent {
             );
             // `qwen3next` interleaves the two per K/V group, the layout
             // [`split_beta_alpha`] reads. Every other architecture stores
-            // all beta rows, then all alpha rows; regroup those rows into
-            // the interleaved order once here so the forward pass has one
-            // layout to split.
-            let packed = if dims.grouped_v_heads {
-                packed
+            // all beta rows, then all alpha rows: the split pair in one
+            // tensor, so both halves are views of it and the layer takes
+            // the split pair's paths, the one-submission device step
+            // included.
+            if dims.grouped_v_heads {
+                (BetaAlpha::Packed(packed), ba_in)
             } else {
                 let n_v = dims.ssm_dt_rank;
-                let group = n_v / dims.ssm_n_group;
-                let runs: Vec<(usize, usize)> = (0..dims.ssm_n_group)
-                    .flat_map(|kh| [(kh * group, group), (n_v + kh * group, group)])
-                    .collect();
-                packed.gather_rows(&runs)
-            };
-            (BetaAlpha::Packed(packed), ba_in)
+                (
+                    BetaAlpha::Split {
+                        beta: packed.rows(0, n_v),
+                        alpha: packed.rows(n_v, n_v),
+                    },
+                    ba_in,
+                )
+            }
         };
 
         // The delta-net output is `[head_dim, n_v]` per token in tiled head
@@ -1488,6 +1490,12 @@ pub struct MoeFfn {
     pub up_shexp: QuantMatrix,
     pub down_shexp: QuantMatrix,
     pub n_expert_used: usize,
+    /// Whether a wide batch's routed experts take the streamed device GEMM
+    /// at the default width (`super::expert_gemm_wide`). `false` keeps them
+    /// on the host unless `ORANGU_EXPERT_GEMM_TOKENS` is set: a model whose
+    /// expert stacks cost more to send to the card each pass than the host
+    /// GEMM costs to run.
+    pub streamed_expert_gemm: bool,
 }
 
 impl MoeFfn {
@@ -1505,6 +1513,7 @@ impl MoeFfn {
             up_shexp: t.matrix("ffn_up_shexp.weight")?,
             down_shexp: t.matrix("ffn_down_shexp.weight")?,
             n_expert_used,
+            streamed_expert_gemm: true,
         })
     }
 }
@@ -1594,9 +1603,9 @@ impl HybridFfn for MoeFfn {
         // (`super::expert_gemm_wide`): the whole routed feed-forward as one
         // submission per layer, the activation fused on the card.
         let routed_branch = || {
-            if (super::gpu_experts() || super::expert_gemm_wide(selection.len()))
-                && backend.as_wgpu().is_some()
-            {
+            let streamed = (ffn.streamed_expert_gemm || super::expert_gemm_tokens_set())
+                && super::expert_gemm_wide(selection.len());
+            if (super::gpu_experts() || streamed) && backend.as_wgpu().is_some() {
                 super::evaluate_routed_experts_batched_views(
                     backend,
                     &selection,
@@ -1788,16 +1797,73 @@ fn attend_selected(
     dims: &Dims,
     scale: f32,
 ) -> Vec<f32> {
+    // A prompt over (token, kv head) pairs; decode — one token, a few kv
+    // heads — over (token, head) pairs, which keeps every core busy.
+    let group = dims.n_head / dims.n_head_kv;
+    if group > 1 && chosen.len() * dims.n_head_kv >= rayon::current_num_threads() {
+        attend_selected_grouped(q, cache, chosen, dims, scale)
+    } else {
+        attend_selected_per_head(q, cache, chosen, dims, scale)
+    }
+}
+
+/// [`attend_selected`] over (token, kv head) pairs: each gathered key and
+/// value row is read once for the `group` query heads that share it rather
+/// than once per head. Every head's dots, softmax and accumulation order are
+/// [`attend_selected_per_head`]'s, so the outputs are identical.
+fn attend_selected_grouped(
+    q: &[f32],
+    cache: &LayerCache,
+    chosen: &[Vec<usize>],
+    dims: &Dims,
+    scale: f32,
+) -> Vec<f32> {
     let head_dim = dims.head_dim;
     let n_head = dims.n_head;
     let n_head_kv = dims.n_head_kv;
     let group = n_head / n_head_kv;
-    let n_tokens = chosen.len();
+    let mut out = vec![0f32; chosen.len() * n_head * head_dim];
+    out.par_chunks_mut(group * head_dim)
+        .enumerate()
+        .for_each_init(Vec::new, |scores: &mut Vec<f32>, (i, dst)| {
+            let (t, kv_head) = (i / n_head_kv, i % n_head_kv);
+            let keys = &chosen[t];
+            let n = keys.len();
+            let q_t = &q[(t * n_head + kv_head * group) * head_dim..];
+            scores.clear();
+            scores.resize(group * n, 0.0);
+            for (j, &p) in keys.iter().enumerate() {
+                let k = cache.key_at(p, kv_head, head_dim);
+                for g in 0..group {
+                    scores[g * n + j] =
+                        tensor::dot(&q_t[g * head_dim..(g + 1) * head_dim], k) * scale;
+                }
+            }
+            for g in 0..group {
+                tensor::softmax_inplace(&mut scores[g * n..(g + 1) * n]);
+            }
+            for (j, &p) in keys.iter().enumerate() {
+                let v = cache.value_at(p, kv_head, head_dim);
+                for (g, dst_g) in dst.chunks_exact_mut(head_dim).enumerate() {
+                    tensor::axpy_inplace(dst_g, v, scores[g * n + j]);
+                }
+            }
+        });
+    out
+}
 
-    // Over (token, head) pairs rather than over tokens: decode is one token,
-    // and parallelizing the outer axis alone would leave every core but one
-    // idle for exactly the call that runs most often.
-    let mut out = vec![0f32; n_tokens * n_head * head_dim];
+/// [`attend_selected`] over (token, head) pairs.
+fn attend_selected_per_head(
+    q: &[f32],
+    cache: &LayerCache,
+    chosen: &[Vec<usize>],
+    dims: &Dims,
+    scale: f32,
+) -> Vec<f32> {
+    let head_dim = dims.head_dim;
+    let n_head = dims.n_head;
+    let group = n_head / dims.n_head_kv;
+    let mut out = vec![0f32; chosen.len() * n_head * head_dim];
     out.par_chunks_mut(head_dim)
         .enumerate()
         .for_each(|(i, dst)| {
@@ -3524,6 +3590,44 @@ mod tests {
     /// grouped-query-attention head mapping mistake (a `kv_head` off by a
     /// group) would be invisible. Here `n_head_kv` is deliberately smaller
     /// than `n_head`, so that mapping is exercised rather than degenerate.
+    /// The (token, kv head) form reads each gathered row once for its whole
+    /// query-head group; every head's arithmetic is the per-head form's, so
+    /// the two agree bit for bit — over ragged, overlapping selections of
+    /// different lengths and more than one kv head.
+    #[test]
+    fn grouped_selected_attention_is_the_per_head_form_exactly() {
+        let (n_head, n_head_kv, head_dim) = (8usize, 2usize, 16usize);
+        let dims = test_dims(n_head, n_head_kv, head_dim);
+        let kv_dim = n_head_kv * head_dim;
+        let n_pos = 40usize;
+        let mut cache = KvCache::new(1, 64, kv_dim);
+        for p in 0..n_pos {
+            let k: Vec<f32> = (0..kv_dim)
+                .map(|i| ((p * 7 + i) as f32 * 0.37).sin())
+                .collect();
+            let v: Vec<f32> = (0..kv_dim)
+                .map(|i| ((p * 5 + i) as f32 * 0.23).cos())
+                .collect();
+            cache.layers[0].push(&k, &v);
+        }
+        let n_tokens = 6usize;
+        let q: Vec<f32> = (0..n_tokens * n_head * head_dim)
+            .map(|i| (i as f32 * 0.113).sin())
+            .collect();
+        let selection: Vec<Vec<usize>> = (0..n_tokens)
+            .map(|t| {
+                (0..n_pos)
+                    .filter(|p| (p * (t + 2)) % 5 != 1)
+                    .take(10 + 4 * t)
+                    .collect()
+            })
+            .collect();
+        let scale = 0.25;
+        let grouped = attend_selected_grouped(&q, &cache.layers[0], &selection, &dims, scale);
+        let per_head = attend_selected_per_head(&q, &cache.layers[0], &selection, &dims, scale);
+        assert_eq!(grouped, per_head);
+    }
+
     #[test]
     fn a_full_selection_reproduces_the_dense_attention_exactly() {
         let (n_head, n_head_kv, head_dim) = (4usize, 2usize, 8usize);

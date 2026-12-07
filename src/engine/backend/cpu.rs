@@ -123,47 +123,7 @@ impl CpuBackend {
         let raw = w.raw_bytes();
         let row_bytes = w.row_bytes();
 
-        // A pass of a few tokens — a speculative verify — reads each raw
-        // row once and dots it against every token (`dot_k_row_tokens`),
-        // so each token's output is bit for bit what a decode step of it
-        // gives. The GEMMs below unpack and re-interleave every row first,
-        // a cost one token tile cannot spread.
-        if n_tokens > 1
-            && n_tokens <= narrow_row_tokens()
-            && vecdot::supports_k_row(ggml_type, in_dim)
-        {
-            // A token each, in parallel: serially, the pass's tokens one
-            // after another were the pool's wait.
-            let acts: Vec<vecdot::ActQ8KRow> = (0..n_tokens)
-                .into_par_iter()
-                .map(|t| vecdot::quantize_act_k_row(&x[t * in_dim..(t + 1) * in_dim]))
-                .collect();
-            // Passes over the row as even as the kernel's limit allows: 17
-            // tokens as 6 + 6 + 5 rather than 8 + 8 + 1. A pass of 8 keeps
-            // more accumulators than the registers hold, and a lone token
-            // pays a whole pass for one dot.
-            let per_pass = n_tokens.div_ceil(n_tokens.div_ceil(vecdot::K_ROW_TOKENS_MAX));
-            let mut yt = vec![0f32; out_dim * n_tokens];
-            yt.par_chunks_mut(n_tokens)
-                .with_min_len(super::matmul_min_rows())
-                .enumerate()
-                .for_each(|(o, dst)| {
-                    let row = &raw[o * row_bytes..(o + 1) * row_bytes];
-                    for (dst, acts) in dst.chunks_mut(per_pass).zip(acts.chunks(per_pass)) {
-                        vecdot::dot_k_row_tokens(ggml_type, row, acts, dst);
-                    }
-                });
-            Self::finish_into(out, yt, n_tokens, out_dim);
-            return true;
-        }
-
-        // K-quant prefill takes a dedicated GEMM: `q8_K`-style activations
-        // (one scale per 256) accumulated in `i32` across the super-block,
-        // laid out interleaved by token tile. Worth +45% to +84% per tensor
-        // over the generic path on a `Llama-3.2-1B-Instruct-Q4_K_M`, which is
-        // 100% `Q4_K`/`Q6_K`. See `engine::vecdot`'s section comment.
-        if n_tokens > 1 && vecdot::supports_k(ggml_type, in_dim) {
-            Self::matmul_k_gemm_into(out, x, n_tokens, ggml_type, raw, row_bytes, in_dim, out_dim);
+        if Self::matmul_k_raw_into(out, x, n_tokens, ggml_type, raw, row_bytes, in_dim, out_dim) {
             return true;
         }
 
@@ -289,6 +249,69 @@ impl CpuBackend {
 
         Self::finish_into(out, yt, n_tokens, out_dim);
         true
+    }
+
+    /// The K-quant multi-token matmul over raw rows: `raw` holds `out_dim`
+    /// rows of `row_bytes`, `x` is `[n_tokens][in_dim]` and `out` comes back
+    /// `[n_tokens][out_dim]`. `false`, leaving `out` alone, for one token or
+    /// a type outside the K-quant kernels. The dense matmul's own selection,
+    /// shared with the routed experts (`engine::arch::project_expert`), whose
+    /// rows are a slice of an expert's span rather than a whole tensor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_k_raw_into(
+        out: &mut Vec<f32>,
+        x: &[f32],
+        n_tokens: usize,
+        ggml_type: u32,
+        raw: &[u8],
+        row_bytes: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> bool {
+        // A pass of a few tokens — a speculative verify — reads each raw
+        // row once and dots it against every token (`dot_k_row_tokens`),
+        // so each token's output is bit for bit what a decode step of it
+        // gives. The GEMMs below unpack and re-interleave every row first,
+        // a cost one token tile cannot spread.
+        if n_tokens > 1
+            && n_tokens <= narrow_row_tokens()
+            && vecdot::supports_k_row(ggml_type, in_dim)
+        {
+            // A token each, in parallel: serially, the pass's tokens one
+            // after another were the pool's wait.
+            let acts: Vec<vecdot::ActQ8KRow> = (0..n_tokens)
+                .into_par_iter()
+                .map(|t| vecdot::quantize_act_k_row(&x[t * in_dim..(t + 1) * in_dim]))
+                .collect();
+            // Passes over the row as even as the kernel's limit allows: 17
+            // tokens as 6 + 6 + 5 rather than 8 + 8 + 1. A pass of 8 keeps
+            // more accumulators than the registers hold, and a lone token
+            // pays a whole pass for one dot.
+            let per_pass = n_tokens.div_ceil(n_tokens.div_ceil(vecdot::K_ROW_TOKENS_MAX));
+            let mut yt = vec![0f32; out_dim * n_tokens];
+            yt.par_chunks_mut(n_tokens)
+                .with_min_len(super::matmul_min_rows())
+                .enumerate()
+                .for_each(|(o, dst)| {
+                    let row = &raw[o * row_bytes..(o + 1) * row_bytes];
+                    for (dst, acts) in dst.chunks_mut(per_pass).zip(acts.chunks(per_pass)) {
+                        vecdot::dot_k_row_tokens(ggml_type, row, acts, dst);
+                    }
+                });
+            Self::finish_into(out, yt, n_tokens, out_dim);
+            return true;
+        }
+
+        // K-quant prefill takes a dedicated GEMM: `q8_K`-style activations
+        // (one scale per 256) accumulated in `i32` across the super-block,
+        // laid out interleaved by token tile. Worth +45% to +84% per tensor
+        // over the generic path on a `Llama-3.2-1B-Instruct-Q4_K_M`, which is
+        // 100% `Q4_K`/`Q6_K`. See `engine::vecdot`'s section comment.
+        if n_tokens > 1 && vecdot::supports_k(ggml_type, in_dim) {
+            Self::matmul_k_gemm_into(out, x, n_tokens, ggml_type, raw, row_bytes, in_dim, out_dim);
+            return true;
+        }
+        false
     }
 
     /// The K-quant prefill GEMM. Same shape as the generic path below it —
