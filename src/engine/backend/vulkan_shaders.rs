@@ -17805,6 +17805,23 @@ mod iq_grid_offset_tests {
     }
 }
 
+/// Writes the width its pipeline runs at — a 32-invocation workgroup, the
+/// shape of the cooperative attention kernels. Built only to ask the
+/// pipeline its subgroup size; never dispatched.
+pub const SUBGROUP_WIDTH_PROBE_SHADER: &str = r#"
+@group(0) @binding(0) var<storage, read_write> lanes: array<u32>;
+
+@compute @workgroup_size(32)
+fn main(
+    @builtin(subgroup_size) width: u32,
+    @builtin(local_invocation_index) index: u32,
+) {
+    if index == 0u {
+        lanes[0] = width;
+    }
+}
+"#;
+
 /// **Every generated kernel, translated to Metal.**
 ///
 /// The kernels are written once in WGSL and translated per backend by the
@@ -17951,6 +17968,13 @@ fn() {
         };
         let src = shader_source_mmq_q4k_wide(MMQ_MID_TILE_ROWS);
         std::fs::write(&path, msl_of("q4k", &src)).expect("write the translation");
+    }
+
+    /// The subgroup width probe is built on Metal devices only.
+    #[test]
+    fn the_subgroup_width_probe_translates_to_metal() {
+        let msl = msl_of("subgroup width probe", SUBGROUP_WIDTH_PROBE_SHADER);
+        assert!(msl.contains("threads_per_simdgroup"), "{msl}");
     }
 
     /// The integer-dot prefill GEMM, per type and row tile: the kernel the

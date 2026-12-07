@@ -36,25 +36,25 @@ name = "orangu-gguf"
 path = "src/bin/orangu-gguf/main.rs"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false }
 axum = { version = "0.8.9", features = ["multipart"] }
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
 home = "0.5.12"
 html2text = "0.17.4"
-ignore = "0.4.34"
-globset = "0.4.21"
+ignore = "0.4.35"
+globset = "0.4.22"
 markdown = "1.0.0"
-merman = { version = "0.10.0", default-features = false, features = ["all-diagrams", "svg", "layout-cytoscape"] }
-printpdf = { version = "0.12.9", default-features = false, features = ["text_layout", "png"] }
+merman = { version = "0.12.2", default-features = false, features = ["all-diagrams", "svg", "layout-cytoscape", "layout-dagre", "layout-elk"] }
+printpdf = { version = "0.13.1", default-features = false, features = ["text_layout", "png"] }
 regex = "1.13"
 resvg = { version = "0.50.0", default-features = false, features = ["text", "raster-images"] }
-russh = "0.65.1"
-russh-config = "0.58.0"
-russh-sftp = "3.0.1"
-rmcp = { version = "3.10.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process", "which-command"] }
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+russh = "0.66.1"
+russh-config = "0.65.3"
+russh-sftp = "4.0.0"
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process", "which-command"] }
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 rustc-hash = "2.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream", "blocking"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -62,22 +62,22 @@ http-body = "1.1"
 rustyline = "19.0.0"
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_yaml = "0.9.34"
 syntect = { version = "5.3.0", features = ["html"] }
 terminal_size = "0.4.4"
 ttf-parser = "0.25.1"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 tiktoken-rs = "0.12.1"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 uuid = { version = "1", features = ["v4"] }
-walkdir = "2.5.0"
+walkdir = "2.5.1"
 infer = "0.22.0"
 mime_guess = "2.0.5"
 base64 = "0.23.1"
 pdf-extract = "0.12.1"
-pdfni = { version = "0.2.0", default-features = false }
+pdfni = { version = "0.3.0", default-features = false }
 imageproc = { version = "0.27.0", default-features = false }
 hayro = "0.9.0"
 ocrs = { version = "0.14.0", default-features = false, features = ["onnx"] }
@@ -85,14 +85,14 @@ ocrs = { version = "0.14.0", default-features = false, features = ["onnx"] }
 rten = { version = "0.28.0", default-features = false, features = ["onnx_format"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
-calamine = "0.39.0"
+calamine = "0.40.0"
 chrono = "0.4.45"
-zip = "9.6.0"
+zip = "9.9.0"
 quick-xml = "0.42.0"
 strum = "0.28.0"
 strum_macros = "0.28.0"
 tree-sitter-c = "0.24"
-tree-sitter-c-sharp = "0.23"
+tree-sitter-c-sharp = "0.24"
 tree-sitter-ruby = "0.23"
 tree-sitter-php = "0.25"
 tree-sitter-bash = "0.25"
@@ -104,7 +104,7 @@ tree-sitter-r = "1.3"
 tree-sitter-zig = "1.1"
 tree-sitter-swift = "0.7"
 tree-sitter-dart = "0.3"
-tree-sitter-erlang = "0.21"
+tree-sitter-erlang = "0.23"
 petgraph = "0.8.3"
 tree-sitter = "0.27.2"
 tree-sitter-rust = "0.24.2"
@@ -115,7 +115,7 @@ tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-typescript = "0.23.2"
-sysinfo = { version = "0.40.3", default-features = false, features = ["system", "component"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "component"] }
 aho-corasick = "1.1"
 minijinja = { version = "3.1", features = ["fuel", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
@@ -127,28 +127,28 @@ wide = "1.7.1"
 memmap2 = "0.9"
 rand = "0.10"
 async-stream = "0.3"
-wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "metal", "dx12", "wgsl", "std"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "metal", "dx12", "wgsl", "std"] }
 ash = "0.38"
-pollster = "1.0.1"
+pollster = "1.0.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 cudarc = { version = "0.19.10", features = ["cuda-12000"] }
 opencl3 = "0.12.4"
 cubecl-hip-sys = { version = "7", optional = true }
 ratatui = "0.30.2"
-ansi-to-tui = "8.0.1"
+ansi-to-tui = "9.0.0"
 unicode-width = "0.2.3"
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 libloading = "0.9"
 fern = "0.7"
 log = "0.4"
 rten-gemm = "0.28.0"
 rten-tensor = "0.28.0"
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls-native-certs = "0.8"
 httparse = "1"
 chrono-tz = "0.10.4"
 hmac = "0.13.0"
-libreoffice-pure = "0.5.8"
+libreoffice-pure = "0.8.1"
 
 [features]
 rocm = ["dep:cubecl-hip-sys"]
@@ -158,7 +158,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-naga = { version = "30.0.2", features = ["wgsl-in", "msl-out"] }
+naga = { version = "31.0.1", features = ["wgsl-in", "msl-out"] }
 
 [profile.dev]
 opt-level = 0

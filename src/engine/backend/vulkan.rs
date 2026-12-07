@@ -1731,9 +1731,11 @@ pub struct VulkanBackend {
     /// so the raw-Vulkan replay capture can rebuild the *same* matmul WGSL
     /// `pipeline_for` selected.
     supports_subgroup: bool,
-    /// The adapter's subgroup width as `(min, max)` lanes — equal on a
-    /// device with one fixed width (16 on Mali, 32 on Apple), a range where
-    /// the driver picks per pipeline. What `attn_coop`'s 32-lane check and
+    /// The subgroup width as `(min, max)` lanes — the width a compute
+    /// pipeline runs at, both ends equal, where the device reports one
+    /// (`pipeline_subgroup_lanes`); otherwise the adapter's range, equal on
+    /// a device with one fixed width (16 on Mali), a range where the driver
+    /// picks per pipeline. What `attn_coop`'s 32-lane check and
     /// the 16-lane probe kernels' tests read.
     subgroup_lanes: (u32, u32),
     /// Thin-tile multi-position reduce kernel enabled (`ORANGU_THIN_TILE`) —
@@ -3686,6 +3688,31 @@ struct ReadbackSplit {
     copy_ms: f64,
 }
 
+/// The subgroup width a compute pipeline built on `device` runs at, or
+/// `None` where the device does not report one
+/// (`COMPUTE_PIPELINE_SUBGROUP_SIZE` not enabled). The probe is a
+/// 32-invocation workgroup, the shape of the cooperative attention kernels.
+fn pipeline_subgroup_lanes(device: &wgpu::Device) -> Option<u32> {
+    let features = device.features();
+    if !features.contains(wgpu::Features::SUBGROUP | wgpu::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE)
+    {
+        return None;
+    }
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("orangu-server subgroup width probe"),
+        source: wgpu::ShaderSource::Wgsl(vulkan_shaders::SUBGROUP_WIDTH_PROBE_SHADER.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("orangu-server subgroup width probe"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    pipeline.get_subgroup_size().filter(|&w| w > 0)
+}
+
 /// If `ORANGU_DUMP_SHADERS=<dir>` is set, writes the generated WGSL for the
 /// decode-path kernels into `<dir>` (one `.wgsl` file each) at backend
 /// startup, then continues normally. A profiling aid: the driver's own
@@ -5026,82 +5053,6 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         // left for any call site to branch on afterward.
         let supports_subgroup = adapter.features().contains(wgpu::Features::SUBGROUP);
         let subgroup_reduce = supports_subgroup && crate::engine::env::flag_on("ORANGU_SUBGROUP");
-        // See `Self::attn_coop`. Cooperative-reduction (subgroup-parallel head_dim)
-        // attention — **on by default** when subgroups are supported (opt out with
-        // `ORANGU_NO_ATTN_COOP`). Falls back to the classic split kernel per-layer
-        // when `head_dim % 32 != 0`. The large long-context decode win.
-        // The cooperative kernels put 32 lanes on one KV position and
-        // reduce the dot with one `subgroupAdd`, which is the whole dot only
-        // when those 32 lanes are one subgroup. A device whose subgroups can
-        // be narrower — Mali, 16 wide — reduces half of it and the kernel is
-        // wrong by construction, not by miscompilation; the classic kernels
-        // reduce through workgroup memory and do not care.
-        let subgroup_lanes = (info.subgroup_min_size, info.subgroup_max_size);
-        let subgroup_wide_enough = subgroup_lanes.0 >= 32;
-        if supports_subgroup && !subgroup_wide_enough {
-            log::info!(
-                "orangu-server: [vulkan] {} subgroups are {} lanes wide; the cooperative \
-                 attention kernels need 32 and are not built",
-                info.name,
-                info.subgroup_min_size
-            );
-        }
-        let attn_coop = supports_subgroup
-            && subgroup_wide_enough
-            && !crate::engine::env::flag_on("ORANGU_NO_ATTN_COOP")
-            && !ATTN_COOP_MISCOMPILED.load(std::sync::atomic::Ordering::Relaxed);
-        // The decode kernel at the subgroup's own width where 32 is too
-        // wide: a workgroup of one subgroup, so `subgroupAdd` is the whole
-        // dot. On the Mali-G720 the classic split kernel took 27 ms a token
-        // of attention at depth 2048.
-        let attn_coop_decode_lanes = if attn_coop {
-            32
-        } else if supports_subgroup
-            && info.subgroup_min_size >= 8
-            && info.subgroup_min_size.is_power_of_two()
-            && !crate::engine::env::flag_on("ORANGU_NO_ATTN_COOP")
-            && crate::engine::env::flag_on_unless_disabled("ORANGU_ATTN_COOP16")
-            && !ATTN_COOP_MISCOMPILED.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            info.subgroup_min_size
-        } else {
-            0
-        };
-        // Effective decode-attention split-k. An explicit `ORANGU_ATTN_SPLIT_K`
-        // always wins; otherwise the cooperative kernel — serial over positions
-        // per split — wants more splits than the classic kernel to shorten that
-        // serial chain (measured sweet spot ~32 at ctx 512–2048), while the
-        // classic kernel stays at its own default.
-        // `0` stands in for "unset" so the shared helper can report a
-        // rejected value: every real split count is a power of two in
-        // `1..=64`, so it cannot collide with one. 64 is a hard ceiling: the
-        // wide split merge (`ATTENTION_SPLIT_REDUCE_WIDE_SHADER`) holds a
-        // split's `(m, l)` in 64-entry workgroup arrays and clamps `k_num`
-        // to them — at 128 it indexed the partials as if there were 64 and
-        // every head past the first read another's (NaN; the fused
-        // attention tests catch it).
-        let attn_split_k_override = match super::env_tuning_value(
-            "ORANGU_ATTN_SPLIT_K",
-            0u32,
-            "one of 1, 2, 4, 8, 16, 32, 64",
-            |n| matches!(n, 1 | 2 | 4 | 8 | 16 | 32 | 64),
-        ) {
-            0 => None,
-            n => Some(n),
-        };
-        // An explicit override pins `k_num` (no per-token adaptation); otherwise
-        // the cap is coop-aware and `adaptive_split_k` tunes down at short KV.
-        let attn_split_k_pinned = attn_split_k_override.is_some();
-        // The cooperative kernel walks its split's positions one at a time,
-        // so more splits are more parallelism: 32 where it is 32 lanes wide
-        // (measured there), 64 at a narrower subgroup's width — on the
-        // Mali-G720 at depth 2048, `attn.split` took 26.6 ms a token at 8
-        // splits, 14.3 at 16, 8.5 at 32 and 7.3 at 64.
-        let attn_split_k = attn_split_k_override.unwrap_or(match attn_coop_decode_lanes {
-            0 => ATTN_SPLIT_K_DEFAULT,
-            32.. => 32,
-            _ => 64,
-        });
         dump_shaders_if_requested(subgroup_reduce, kv_storage, vec4_tiles);
         // Per-layer GPU timestamps for one decode step (`Self::
         // timestamp_query_set`/`finish_timestamps`/`report_timestamps`,
@@ -5181,6 +5132,13 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         }
         if supports_subgroup {
             required_features |= wgpu::Features::SUBGROUP;
+            // See `pipeline_subgroup_lanes`.
+            if adapter
+                .features()
+                .contains(wgpu::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE)
+            {
+                required_features |= wgpu::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE;
+            }
         }
         if q4k_glsl {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
@@ -5201,6 +5159,9 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         let (device, queue) = pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("orangu-server"),
+                default_queue: wgpu::QueueDescriptor {
+                    label: Some("orangu-server queue"),
+                },
                 required_features,
                 required_limits: limits,
                 experimental_features: Default::default(),
@@ -5236,6 +5197,90 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             }),
         )
         .ok()?;
+        // See `Self::attn_coop`. Cooperative-reduction (subgroup-parallel head_dim)
+        // attention — **on by default** when subgroups are supported (opt out with
+        // `ORANGU_NO_ATTN_COOP`). Falls back to the classic split kernel per-layer
+        // when `head_dim % 32 != 0`. The large long-context decode win.
+        // The cooperative kernels put 32 lanes on one KV position and
+        // reduce the dot with one `subgroupAdd`, which is the whole dot only
+        // when those 32 lanes are one subgroup. A device whose subgroups can
+        // be narrower — Mali, 16 wide — reduces half of it and the kernel is
+        // wrong by construction, not by miscompilation; the classic kernels
+        // reduce through workgroup memory and do not care.
+        //
+        // The width a compute pipeline actually runs at, where the device
+        // reports it (`COMPUTE_PIPELINE_SUBGROUP_SIZE`): Metal advertises a
+        // 4–64 lane range for every Apple GPU while each pipeline runs at
+        // one fixed width, and the range alone rules the cooperative
+        // kernels out. Elsewhere the adapter's own range.
+        let subgroup_lanes = pipeline_subgroup_lanes(&device)
+            .map(|w| (w, w))
+            .unwrap_or((info.subgroup_min_size, info.subgroup_max_size));
+        let subgroup_wide_enough = subgroup_lanes.0 >= 32;
+        if supports_subgroup && !subgroup_wide_enough {
+            log::info!(
+                "orangu-server: [vulkan] {} subgroups are {} lanes wide; the cooperative \
+                 attention kernels need 32 and are not built",
+                info.name,
+                subgroup_lanes.0
+            );
+        }
+        let attn_coop = supports_subgroup
+            && subgroup_wide_enough
+            && !crate::engine::env::flag_on("ORANGU_NO_ATTN_COOP")
+            && !ATTN_COOP_MISCOMPILED.load(std::sync::atomic::Ordering::Relaxed);
+        // The decode kernel at the subgroup's own width where 32 is too
+        // wide: a workgroup of one subgroup, so `subgroupAdd` is the whole
+        // dot. On the Mali-G720 the classic split kernel took 27 ms a token
+        // of attention at depth 2048.
+        let attn_coop_decode_lanes = if attn_coop {
+            32
+        } else if supports_subgroup
+            && subgroup_lanes.0 >= 8
+            && subgroup_lanes.0.is_power_of_two()
+            && !crate::engine::env::flag_on("ORANGU_NO_ATTN_COOP")
+            && crate::engine::env::flag_on_unless_disabled("ORANGU_ATTN_COOP16")
+            && !ATTN_COOP_MISCOMPILED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            subgroup_lanes.0
+        } else {
+            0
+        };
+        // Effective decode-attention split-k. An explicit `ORANGU_ATTN_SPLIT_K`
+        // always wins; otherwise the cooperative kernel — serial over positions
+        // per split — wants more splits than the classic kernel to shorten that
+        // serial chain (measured sweet spot ~32 at ctx 512–2048), while the
+        // classic kernel stays at its own default.
+        // `0` stands in for "unset" so the shared helper can report a
+        // rejected value: every real split count is a power of two in
+        // `1..=64`, so it cannot collide with one. 64 is a hard ceiling: the
+        // wide split merge (`ATTENTION_SPLIT_REDUCE_WIDE_SHADER`) holds a
+        // split's `(m, l)` in 64-entry workgroup arrays and clamps `k_num`
+        // to them — at 128 it indexed the partials as if there were 64 and
+        // every head past the first read another's (NaN; the fused
+        // attention tests catch it).
+        let attn_split_k_override = match super::env_tuning_value(
+            "ORANGU_ATTN_SPLIT_K",
+            0u32,
+            "one of 1, 2, 4, 8, 16, 32, 64",
+            |n| matches!(n, 1 | 2 | 4 | 8 | 16 | 32 | 64),
+        ) {
+            0 => None,
+            n => Some(n),
+        };
+        // An explicit override pins `k_num` (no per-token adaptation); otherwise
+        // the cap is coop-aware and `adaptive_split_k` tunes down at short KV.
+        let attn_split_k_pinned = attn_split_k_override.is_some();
+        // The cooperative kernel walks its split's positions one at a time,
+        // so more splits are more parallelism: 32 where it is 32 lanes wide
+        // (measured there), 64 at a narrower subgroup's width — on the
+        // Mali-G720 at depth 2048, `attn.split` took 26.6 ms a token at 8
+        // splits, 14.3 at 16, 8.5 at 32 and 7.3 at 64.
+        let attn_split_k = attn_split_k_override.unwrap_or(match attn_coop_decode_lanes {
+            0 => ATTN_SPLIT_K_DEFAULT,
+            32.. => 32,
+            _ => 64,
+        });
 
         // Loaded (if present and this adapter supports `PIPELINE_CACHE`)
         // before any pipeline is built, so every `build_pipeline`/
@@ -26866,8 +26911,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             *self
                 .last_group_submission
                 .lock()
-                .expect("group submission poisoned") = Some(index.clone());
-            let previous = PREVIOUS_PREFILL_GROUP.with(|slot| slot.replace(Some(index)));
+                .expect("group submission poisoned") = index.clone();
+            let previous = PREVIOUS_PREFILL_GROUP.with(|slot| slot.replace(index));
             if let Some(previous) = previous
                 && crate::engine::generate::prompt_yield_layers(Some(self)).is_some()
             {
@@ -26919,7 +26964,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// the caller (`record_decode_forward`) so the existing
     /// `submit_and_readback_for`/`submit_and_readback_u32`/argmax tail, and
     /// its `ORANGU_CPU_TIMESTAMPS` instrumentation, is unchanged.
-    pub fn submit_intermediate(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+    ///
+    /// The index is `None` when the submission never reached the driver;
+    /// a wait on it then falls back to waiting for everything submitted.
+    pub fn submit_intermediate(
+        &self,
+        encoder: wgpu::CommandEncoder,
+    ) -> Option<wgpu::SubmissionIndex> {
         let index = self.queue.submit(Some(encoder.finish()));
         self.submission_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
