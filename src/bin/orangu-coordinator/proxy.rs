@@ -536,6 +536,18 @@ fn error_event(path: &str, status: StatusCode, body: &str) -> Bytes {
             json!({"type": "error", "error": {"type": kind, "message": message}})
         ));
     }
+    if path.starts_with("/v1/responses") {
+        let code = if too_long {
+            "context_length_exceeded"
+        } else {
+            kind
+        };
+        return Bytes::from(format!(
+            "event: error\ndata: {}\n\n",
+            json!({"type": "error", "code": code, "message": message, "param": null,
+                   "sequence_number": 0})
+        ));
+    }
     if error.get("type").is_none_or(Value::is_null) {
         error.insert("type".to_string(), json!(kind));
     }
@@ -709,6 +721,21 @@ mod tests {
         assert_eq!(event["error"]["type"], "invalid_request_error");
         assert!(orangu::llm::is_context_too_long(
             event["error"]["message"].as_str().unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_late_error_on_the_responses_api_is_its_error_event() {
+        let (name, event) = event_of(&error_event(
+            "/v1/responses",
+            StatusCode::BAD_REQUEST,
+            &format!("needs 9 {}", orangu::llm::CONTEXT_TOO_LONG_MARKER),
+        ));
+        assert_eq!(name.as_deref(), Some("error"));
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["code"], "context_length_exceeded");
+        assert!(orangu::llm::is_context_too_long(
+            event["message"].as_str().unwrap()
         ));
     }
     // Only the two Unix-only retry tests below drive a socket by hand.

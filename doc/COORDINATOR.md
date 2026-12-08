@@ -88,6 +88,7 @@ dynamically per the routing order in [How it works](#how-it-works):
 | :-- | :-- | :-- |
 | `POST /v1/embeddings` | **`embeddings`** (fixed) | Always the `embeddings` profile, regardless of what `model` did or didn't say |
 | `POST /v1/chat/completions` | *(none)* | Ambiguous by path alone — any role could be a chat request — so it's resolved purely by `model` (real model id or role name); an unmatched `model` falls straight to `all`, never to whatever's currently active |
+| `POST /v1/responses` | *(none)* | Resolved by `model`, as `/v1/chat/completions` is. `GET`/`DELETE /v1/responses/{id}` carry no `model` → currently active profile, then `all`; every profile shares `api_data` by default, so each finds the stored response |
 | `GET /v1/models` | *(none)* | No `model` field is ever sent with it → currently active profile, then `all` |
 | `GET /health` | *(none)* | Same as above |
 | `GET /props` | *(none)* | Same as above |

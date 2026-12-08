@@ -1389,9 +1389,9 @@ pub async fn count_tokens(
 }
 
 /// A `/v1/messages` request ready to run.
-struct Prepared {
-    id: String,
-    model: String,
+pub(crate) struct Prepared {
+    pub(crate) id: String,
+    pub(crate) model: String,
     prompt: Prompt,
     first: RenderedChat,
     sampling: crate::engine::sampling::SamplingParams,
@@ -1404,7 +1404,7 @@ struct Prepared {
     stream_input: bool,
 }
 
-async fn start(
+pub(crate) async fn start(
     state: &AppState,
     headers: &HeaderMap,
     req: MessagesRequest,
@@ -1449,7 +1449,7 @@ async fn start(
 /// piece at a time, and whole blocks — tool calls and server tool results.
 /// A client tool's call being streamed is opened, its input sent as JSON
 /// text, and closed with the whole block.
-enum Piece {
+pub(crate) enum Piece {
     Thinking(String),
     Text(String),
     Block(Value),
@@ -1469,12 +1469,12 @@ struct OpenCall {
 }
 
 /// How a reply ended.
-struct Outcome {
-    stop_reason: &'static str,
-    stop_sequence: Option<String>,
-    usage: Value,
+pub(crate) struct Outcome {
+    pub(crate) stop_reason: &'static str,
+    pub(crate) stop_sequence: Option<String>,
+    pub(crate) usage: Value,
     /// The last turn's figures, for `Server-Timing`.
-    stats: Option<GenerateStats>,
+    pub(crate) stats: Option<GenerateStats>,
 }
 
 /// The ids a reply hands out, and how many of each.
@@ -1702,7 +1702,7 @@ fn stream_call(
 
 /// [`drive_turns`], with the passage numbers of a reply that cites taken
 /// out of its text as citations.
-async fn drive(
+pub(crate) async fn drive(
     state: &AppState,
     prepared: &mut Prepared,
     sink: &mut (dyn FnMut(Piece) + Send),

@@ -167,6 +167,9 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 | `GET /v1/models` | the one model this process serves, readable by OpenAI and Anthropic clients |
 | `GET /v1/models/{id}` | that model, when `id` names it; `404` otherwise |
 | `POST /v1/chat/completions` | streaming (SSE) and non-streaming; `tools`/`tool_choice`/`tool_calls` with arguments streamed as they are written and held to each tool's schema; `grammar`; `stop`, `n`, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`; `response_format` (`json_object`, `json_schema`); `cache_prompt`/`id_slot`/`timings_per_token`/`return_progress`; needs a chat template; disabled under `--embedding` |
+| `POST /v1/responses` | OpenAI's Responses API: streaming (SSE) and non-streaming; `input` items, function and custom tools with streamed calls, `web_search` and `mcp` tools, `reasoning.effort`, `text.format`, `previous_response_id`; needs a chat template |
+| `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` | a stored response; delete it |
+| `GET /v1/responses/{id}/input_items` | the input items a stored response was given |
 | `POST /v1/messages` | Anthropic's Messages API: streaming (SSE) and non-streaming; content blocks and PDF documents, `tools`/`tool_choice`/`tool_use`, continued replies, `stop_sequences`, `thinking`/`effort`; needs a chat template |
 | `POST /v1/messages/count_tokens` | the prompt token count a `/v1/messages` request would have |
 | `POST /v1/messages/batches`, `GET /v1/messages/batches` | Anthropic's Message Batches API: submit many `/v1/messages` requests at once, or list the batches |
@@ -712,6 +715,67 @@ combined with a `response_format` or a required tool call. Once the grammar is
 satisfied and can read nothing more, the reply ends. Where it could go on, ending
 or going on is the model's choice. As with a schema, it cannot use the GPU's argmax
 fast path, and a model has to be asked for the same thing in the prompt.
+
+#### `POST /v1/responses`
+
+OpenAI's Responses API, for clients that speak only it, such as Codex CLI. A
+request is translated into a `/v1/messages` request and runs as that does, so
+it has the same tool calling, reasoning, structured output and server tools.
+It needs a chat template.
+
+| Field | Default | |
+| :-- | :-- | :-- |
+| `input` | — | a string, which is one user message, or a list of items |
+| `instructions` | — | the system prompt of this request; a later one does not inherit it |
+| `previous_response_id` | — | continue a stored response: its conversation comes before `input` |
+| `store` | `true` | keep the response, for `GET` and a later `previous_response_id` |
+| `stream` | `false` | server-sent events instead of one JSON body |
+| `max_output_tokens` | `8192` | the reply's length cap; reaching it is `status: "incomplete"` |
+| `temperature`, `top_p` | role's own | OpenAI's sampler fields |
+| `tools` | — | `function`, `namespace`, `custom`, `web_search` and `mcp` tools |
+| `tool_choice` | `auto` | `auto`, `none`, `required`, or one tool by name |
+| `parallel_tool_calls` | `true` | `false`: at most one call |
+| `reasoning` | role's own | `effort`: `none`, `minimal`, `low`, `medium`, `high` or `xhigh`; Codex's `max` and `ultra` are `xhigh` |
+| `text` | — | `format`: `text`, `json_object` or `json_schema` |
+| `metadata` | `{}` | kept with the response |
+
+Input items are messages (`user`, `assistant`, `system`, `developer`; text,
+`input_image` by URL or `data:` URL, and PDF `input_file` by `file_data`),
+`function_call` and `function_call_output`, `custom_tool_call` and
+`custom_tool_call_output`, and `mcp_call`. `system` and `developer` messages
+join the system prompt. `reasoning` and `web_search_call` items are accepted
+and dropped: a template is not given earlier reasoning, and a search's item
+does not carry its results. An `item_reference` is refused.
+
+A `custom` tool's call carries one string. The model is shown it as a tool
+taking a string `input`, and its `format` (a grammar) is not enforced. A
+`namespace` tool's functions are declared as function tools, and their calls
+carry the `namespace`. A `web_search` tool runs searches through
+`[orangu-server].web_search`, as on `/v1/messages`. Without a search backend
+it is left out rather than refused, since Codex declares it on every request. An
+`mcp` tool needs a `server_url` and `"require_approval": "never"`, since this
+server calls MCP tools without asking. Its calls come back as `mcp_call`
+items. `file_search`, `code_interpreter`, `computer_use_preview`,
+`image_generation` and `local_shell` are refused.
+
+A stream is OpenAI's typed events: `response.created`,
+`response.in_progress`, then for each output item `response.output_item.added`,
+its deltas (`response.output_text.delta`, `response.reasoning_text.delta`,
+`response.function_call_arguments.delta`) and `response.output_item.done`,
+and last `response.completed` or `response.incomplete` with the whole
+response. A failure part-way is an `error` event, then `response.failed`.
+Every event carries a `sequence_number`.
+
+Fields that change nothing are accepted and do nothing: `model`, `user`,
+`service_tier`, `prompt_cache_key`, `prompt_cache_retention`,
+`safety_identifier`, `client_metadata`, `include`, `truncation: "disabled"` and
+`background: false`. Any other field is refused, as on the other OpenAI
+endpoints: `background: true`, `conversation` and `prompt` among them.
+
+Stored responses are JSON files under `[orangu-server].api_data`, in
+`responses/`, until deleted. `/v1/responses` is not routed between the nodes
+of a `[workers]` channel, so the node that keeps a response is the one a
+later request asks for it.
 
 #### `POST /v1/completions`
 
