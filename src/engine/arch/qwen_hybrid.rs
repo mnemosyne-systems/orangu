@@ -501,28 +501,30 @@ impl FullAttn {
             && crate::engine::env::flag_on_unless_disabled("ORANGU_FUSED_ATTN_LAYER")
             && let Some(vulkan) = backend.as_wgpu_on(self.wo.device())
         {
-            let out = vulkan.fused_attention_layer(
-                crate::engine::backend::vulkan::FusedAttentionLayerInput {
-                    normed,
-                    wq: &self.wq,
-                    wgate: &self.wgate,
-                    wk: &self.wk,
-                    wv: &self.wv,
-                    q_norm: &self.attn_q_norm,
-                    k_norm: &self.attn_k_norm,
-                    n_head,
-                    n_head_kv,
-                    head_dim,
-                    rope_dim: dims.rope_dim,
-                    rope_freq_base: dims.rope_freq_base,
-                    eps,
-                    pos: start_pos,
-                    o_rotation: self.o_in.as_ref(),
-                    wo: &self.wo,
-                    cache: &mut cache.layers[self.cache_index],
-                    batch_slot: slot,
-                },
-            );
+            let out = decode_stages::scope(Stage::Attn, || {
+                vulkan.fused_attention_layer(
+                    crate::engine::backend::vulkan::FusedAttentionLayerInput {
+                        normed,
+                        wq: &self.wq,
+                        wgate: &self.wgate,
+                        wk: &self.wk,
+                        wv: &self.wv,
+                        q_norm: &self.attn_q_norm,
+                        k_norm: &self.attn_k_norm,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        rope_dim: dims.rope_dim,
+                        rope_freq_base: dims.rope_freq_base,
+                        eps,
+                        pos: start_pos,
+                        o_rotation: self.o_in.as_ref(),
+                        wo: &self.wo,
+                        cache: &mut cache.layers[self.cache_index],
+                        batch_slot: slot,
+                    },
+                )
+            });
             if let Some(out) = out {
                 return out;
             }
@@ -531,28 +533,31 @@ impl FullAttn {
         // Q, the gate, K and V are all independent projections of the same
         // normed input — one batched dispatch instead of four sequential
         // round-trips (see `Backend::matmul_batch`).
-        let mut qgkv = backend.matmul_batch(&[
-            MatmulOp {
-                x: normed,
-                n_tokens,
-                w: &self.wq,
-            },
-            MatmulOp {
-                x: normed,
-                n_tokens,
-                w: &self.wgate,
-            },
-            MatmulOp {
-                x: normed,
-                n_tokens,
-                w: &self.wk,
-            },
-            MatmulOp {
-                x: normed,
-                n_tokens,
-                w: &self.wv,
-            },
-        ]);
+        let projected = decode_stages::scope(Stage::AttnProject, || {
+            backend.matmul_batch(&[
+                MatmulOp {
+                    x: normed,
+                    n_tokens,
+                    w: &self.wq,
+                },
+                MatmulOp {
+                    x: normed,
+                    n_tokens,
+                    w: &self.wgate,
+                },
+                MatmulOp {
+                    x: normed,
+                    n_tokens,
+                    w: &self.wk,
+                },
+                MatmulOp {
+                    x: normed,
+                    n_tokens,
+                    w: &self.wv,
+                },
+            ])
+        });
+        let mut qgkv = projected;
         let v = qgkv.pop().unwrap();
         let mut k = qgkv.pop().unwrap();
         let gate = qgkv.pop().unwrap();
@@ -579,6 +584,15 @@ impl FullAttn {
         );
 
         let layer_cache = &mut cache.layers[self.cache_index];
+        // Rows a fused decode step wrote to the device alone come home
+        // before this pass appends behind them and reads them on the host.
+        // A prefill chunk's rows still in flight are the deferred fill's to
+        // bring, and stay as they are.
+        if layer_cache.has_device_only_rows()
+            && let Some(vulkan) = backend.as_wgpu_on(self.wo.device())
+        {
+            vulkan.fetch_layer_kv_rows(layer_cache);
+        }
         for t in 0..n_tokens {
             let pos = start_pos + t;
             tensor::rope_apply_inplace(
@@ -626,7 +640,9 @@ impl FullAttn {
             // shared path has nothing to offer here and this is the plain
             // per-head softmax over the chosen rows.
             Some(chosen) => {
-                attn_out = attend_selected(&q, layer_cache, chosen, dims, scale);
+                attn_out = decode_stages::scope(Stage::AttnRead, || {
+                    attend_selected(&q, layer_cache, chosen, dims, scale)
+                });
             }
         }
         // Gate the attention output (sigmoid), then project.
@@ -636,7 +652,9 @@ impl FullAttn {
         if let Some(rot) = &self.o_in {
             rot.apply(&mut attn_out, n_head * head_dim);
         }
-        backend.matmul(&attn_out, n_tokens, &self.wo)
+        decode_stages::scope(Stage::AttnOut, || {
+            backend.matmul(&attn_out, n_tokens, &self.wo)
+        })
     }
 }
 
@@ -968,79 +986,102 @@ impl Recurrent {
         // first is scalar and sequential, the second is a device submission,
         // and a breakdown that charged them to one line would hide exactly
         // the difference worth seeing. See `engine::decode_stages`.
-        for t in 0..n_tokens {
-            let mixed =
-                &qkv_mixed[t * (2 * key_dim + value_dim)..(t + 1) * (2 * key_dim + value_dim)];
-            let mut conv_out = decode_stages::scope(Stage::RecurrentDelta, || {
-                ssm_state.conv_step(mixed, &self.ssm_conv1d)
-            });
-            for v in conv_out.iter_mut() {
-                *v = tensor::silu(*v);
-            }
-            let (q_conv, rest) = conv_out.split_at_mut(key_dim);
-            let (k_conv, v_conv) = rest.split_at_mut(key_dim);
-            debug_assert_eq!(v_conv.len(), value_dim);
-
-            for h in 0..n_k_heads {
-                tensor::l2_norm_inplace(&mut q_conv[h * head_dim..(h + 1) * head_dim], eps);
-                tensor::l2_norm_inplace(&mut k_conv[h * head_dim..(h + 1) * head_dim], eps);
-            }
-            for v in q_conv.iter_mut() {
-                *v *= q_scale;
-            }
-
-            // Reborrowed shared: the fan-out below reads all three from every
-            // head at once, and `split_at_mut` handed them over mutably.
-            let (q_conv, k_conv, v_conv) = (&*q_conv, &*k_conv, &*v_conv);
-            let beta_t = &beta[t * n_v_heads..(t + 1) * n_v_heads];
-            let decay_t = &decay[t * n_v_heads..(t + 1) * n_v_heads];
-            let z_t = &z[t * value_dim..(t + 1) * value_dim];
-
-            // One token on a Vulkan/Metal device: the delta rule, the gated
-            // norm, the fold and `ssm_out` as one submission
-            // (`VulkanBackend::fused_recurrent_tail`), with the conv step and
-            // the norms — a few thousand floats — done above. The host
-            // sequence below is what it replaces, and what runs when the
-            // device declines.
-            if n_tokens == 1
-                && let Some(vulkan) = backend.as_wgpu_on(self.ssm_out.device())
-            {
-                let tail = decode_stages::scope(Stage::RecurrentOut, || {
-                    vulkan.fused_recurrent_tail(crate::engine::backend::vulkan::GatedDeltaInput {
-                        q: q_conv,
-                        k: k_conv,
-                        v: v_conv,
-                        beta: beta_t,
-                        decay: decay_t,
-                        z: z_t,
-                        state: ssm_state.device_step(),
-                        ssm_norm: &self.ssm_norm,
-                        eps,
-                        sigmoid_gate: gate == OutputGate::Sigmoid,
-                        grouped: dims.grouped_v_heads,
-                        n_k: n_k_heads,
-                        n_v: n_v_heads,
-                        head_dim,
-                        out_rotation: self.out_in.as_ref(),
-                        ssm_out: &self.ssm_out,
-                        batch_slot: slot,
-                    })
-                });
-                if let Some(out) = tail {
-                    return out;
-                }
-            }
-
-            let attn_out = &mut attn_all[t * value_dim..(t + 1) * value_dim];
+        // A prompt walks each value head through every token as one task
+        // (`delta_prompt`); a verify keeping its rows needs every head's
+        // state between rows, and one token may take the device, so both
+        // step token by token.
+        if n_tokens > 1 && !ssm_state.keeps_rows() {
             decode_stages::scope(Stage::RecurrentDelta, || {
-                self.delta_token(
-                    dims, ssm_state, q_conv, k_conv, v_conv, beta_t, decay_t, z_t, gate, attn_out,
-                );
-                // The last row's state is the pass's own result.
-                if t + 1 < n_tokens {
-                    ssm_state.keep_row();
-                }
+                self.delta_prompt(
+                    dims,
+                    ssm_state,
+                    &qkv_mixed,
+                    n_tokens,
+                    &beta,
+                    &decay,
+                    &z,
+                    gate,
+                    &mut attn_all,
+                )
             });
+        } else {
+            for t in 0..n_tokens {
+                let mixed =
+                    &qkv_mixed[t * (2 * key_dim + value_dim)..(t + 1) * (2 * key_dim + value_dim)];
+                let mut conv_out = decode_stages::scope(Stage::RecurrentDelta, || {
+                    ssm_state.conv_step(mixed, &self.ssm_conv1d)
+                });
+                for v in conv_out.iter_mut() {
+                    *v = tensor::silu(*v);
+                }
+                let (q_conv, rest) = conv_out.split_at_mut(key_dim);
+                let (k_conv, v_conv) = rest.split_at_mut(key_dim);
+                debug_assert_eq!(v_conv.len(), value_dim);
+
+                for h in 0..n_k_heads {
+                    tensor::l2_norm_inplace(&mut q_conv[h * head_dim..(h + 1) * head_dim], eps);
+                    tensor::l2_norm_inplace(&mut k_conv[h * head_dim..(h + 1) * head_dim], eps);
+                }
+                for v in q_conv.iter_mut() {
+                    *v *= q_scale;
+                }
+
+                // Reborrowed shared: the fan-out below reads all three from every
+                // head at once, and `split_at_mut` handed them over mutably.
+                let (q_conv, k_conv, v_conv) = (&*q_conv, &*k_conv, &*v_conv);
+                let beta_t = &beta[t * n_v_heads..(t + 1) * n_v_heads];
+                let decay_t = &decay[t * n_v_heads..(t + 1) * n_v_heads];
+                let z_t = &z[t * value_dim..(t + 1) * value_dim];
+
+                // One token on a Vulkan/Metal device: the delta rule, the gated
+                // norm, the fold and `ssm_out` as one submission
+                // (`VulkanBackend::fused_recurrent_tail`), with the conv step and
+                // the norms — a few thousand floats — done above. The host
+                // sequence below is what it replaces, and what runs when the
+                // device declines.
+                if n_tokens == 1
+                    && let Some(vulkan) = backend.as_wgpu_on(self.ssm_out.device())
+                {
+                    let tail = decode_stages::scope(Stage::RecurrentOut, || {
+                        vulkan.fused_recurrent_tail(
+                            crate::engine::backend::vulkan::GatedDeltaInput {
+                                q: q_conv,
+                                k: k_conv,
+                                v: v_conv,
+                                beta: beta_t,
+                                decay: decay_t,
+                                z: z_t,
+                                state: ssm_state.device_step(),
+                                ssm_norm: &self.ssm_norm,
+                                eps,
+                                sigmoid_gate: gate == OutputGate::Sigmoid,
+                                grouped: dims.grouped_v_heads,
+                                n_k: n_k_heads,
+                                n_v: n_v_heads,
+                                head_dim,
+                                out_rotation: self.out_in.as_ref(),
+                                ssm_out: &self.ssm_out,
+                                batch_slot: slot,
+                            },
+                        )
+                    });
+                    if let Some(out) = tail {
+                        return out;
+                    }
+                }
+
+                let attn_out = &mut attn_all[t * value_dim..(t + 1) * value_dim];
+                decode_stages::scope(Stage::RecurrentDelta, || {
+                    self.delta_token(
+                        dims, ssm_state, q_conv, k_conv, v_conv, beta_t, decay_t, z_t, gate,
+                        attn_out,
+                    );
+                    // The last row's state is the pass's own result.
+                    if t + 1 < n_tokens {
+                        ssm_state.keep_row();
+                    }
+                });
+            }
         }
 
         if let Some(rot) = &self.out_in {
@@ -1053,6 +1094,100 @@ impl Recurrent {
 }
 
 impl Recurrent {
+    /// A prompt's conv, norms, delta rule, gated norm and output gate: the
+    /// per-token loop's arithmetic, reordered. The conv and the norms fan
+    /// out over tokens; then each value head walks every token against its
+    /// own state as one task, so the state stays in that core's cache and
+    /// the pool is woken once a layer rather than once a token. Each head's
+    /// sums run in the per-token loop's order, so the result is the same
+    /// bit for bit. `attn_all` is the layer's `[n_tokens, value_dim]` output.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_prompt(
+        &self,
+        dims: &Dims,
+        ssm_state: &mut crate::engine::kv_cache::RecurrentLayerState,
+        qkv_mixed: &[f32],
+        n_tokens: usize,
+        beta: &[f32],
+        decay: &[f32],
+        z: &[f32],
+        gate: OutputGate,
+        attn_all: &mut [f32],
+    ) {
+        let eps = dims.rms_eps;
+        let key_dim = dims.key_dim();
+        let value_dim = dims.value_dim();
+        let head_dim = dims.ssm_head_dim;
+        let n_k_heads = dims.ssm_n_group;
+        let n_v_heads = dims.ssm_dt_rank;
+        let q_scale = 1.0 / (head_dim as f32).sqrt();
+        let channels = 2 * key_dim + value_dim;
+
+        let mut conv = ssm_state.conv_sequence(qkv_mixed, n_tokens, &self.ssm_conv1d);
+        conv.par_chunks_mut(channels).for_each(|row| {
+            for v in row.iter_mut() {
+                *v = tensor::silu(*v);
+            }
+            let (q, rest) = row.split_at_mut(key_dim);
+            let k = &mut rest[..key_dim];
+            for h in 0..n_k_heads {
+                tensor::l2_norm_inplace(&mut q[h * head_dim..(h + 1) * head_dim], eps);
+                tensor::l2_norm_inplace(&mut k[h * head_dim..(h + 1) * head_dim], eps);
+            }
+            for v in q.iter_mut() {
+                *v *= q_scale;
+            }
+        });
+        let conv = &conv;
+
+        let grouped = dims.grouped_v_heads;
+        let rep = dims.ssm_dt_rank / dims.ssm_n_group;
+        let (states, state_size) = ssm_state.delta_states_mut();
+        // `[n_v, n_tokens, head_dim]`: each head's rows are its own task's.
+        let mut by_head = vec![0f32; n_v_heads * n_tokens * head_dim];
+        states
+            .par_chunks_mut(state_size)
+            .zip(by_head.par_chunks_mut(n_tokens * head_dim))
+            .enumerate()
+            .for_each(|(vh, (state, outs))| {
+                let kh = if grouped { vh / rep } else { vh % n_k_heads };
+                let mut sk = vec![0f32; head_dim];
+                let mut d = vec![0f32; head_dim];
+                for (t, out) in outs.chunks_exact_mut(head_dim).enumerate() {
+                    let row = &conv[t * channels..(t + 1) * channels];
+                    let k_off = key_dim + kh * head_dim;
+                    let v_off = 2 * key_dim + vh * head_dim;
+                    delta_head_step(
+                        state,
+                        &row[kh * head_dim..(kh + 1) * head_dim],
+                        &row[k_off..k_off + head_dim],
+                        &row[v_off..v_off + head_dim],
+                        beta[t * n_v_heads + vh],
+                        decay[t * n_v_heads + vh],
+                        out,
+                        &mut sk,
+                        &mut d,
+                    );
+                    tensor::rmsnorm_inplace(out, &self.ssm_norm, 1, head_dim, eps);
+                    let z_h =
+                        &z[t * value_dim + vh * head_dim..t * value_dim + (vh + 1) * head_dim];
+                    for (o, zv) in out.iter_mut().zip(z_h.iter()) {
+                        *o *= gate.apply(*zv);
+                    }
+                }
+            });
+        let by_head = &by_head;
+        attn_all
+            .par_chunks_mut(value_dim)
+            .enumerate()
+            .for_each(|(t, row)| {
+                for (vh, dst) in row.chunks_exact_mut(head_dim).enumerate() {
+                    let src = (vh * n_tokens + t) * head_dim;
+                    dst.copy_from_slice(&by_head[src..src + head_dim]);
+                }
+            });
+    }
+
     /// One token's delta rule, gated norm and output gate for every head —
     /// the host form, a fan-out over the heads. `attn_out` is this token's
     /// `[n_v, head_dim]` slice of the layer's output.
@@ -1798,13 +1933,128 @@ fn attend_selected(
     scale: f32,
 ) -> Vec<f32> {
     // A prompt over (token, kv head) pairs; decode — one token, a few kv
-    // heads — over (token, head) pairs, which keeps every core busy.
+    // heads — over (token, kv head, key chunk) triples, which keeps every
+    // core busy and still reads each gathered row once per group.
     let group = dims.n_head / dims.n_head_kv;
     if group > 1 && chosen.len() * dims.n_head_kv >= rayon::current_num_threads() {
         attend_selected_grouped(q, cache, chosen, dims, scale)
+    } else if group > 1 {
+        attend_selected_split(q, cache, chosen, dims, scale)
     } else {
         attend_selected_per_head(q, cache, chosen, dims, scale)
     }
+}
+
+/// The fewest keys a chunk of [`attend_selected_split`] takes: below this a
+/// task's fixed cost outweighs its share of the rows.
+const SPLIT_MIN_KEYS: usize = 64;
+
+/// [`attend_selected`] over (token, kv head, key chunk) triples, for a pass
+/// with too few (token, kv head) pairs to fill the pool. Each task scores
+/// its chunk of gathered keys for all `group` query heads that share the kv
+/// head, reading each key and value row once, and keeps per head the
+/// chunk's running maximum, its sum of `exp(score - max)` and the values
+/// weighted by those; the chunks of a pair are then merged rescaled to a
+/// common maximum. The same softmax-weighted sum as
+/// [`attend_selected_per_head`], summed in a different order.
+fn attend_selected_split(
+    q: &[f32],
+    cache: &LayerCache,
+    chosen: &[Vec<usize>],
+    dims: &Dims,
+    scale: f32,
+) -> Vec<f32> {
+    let head_dim = dims.head_dim;
+    let n_head = dims.n_head;
+    let n_head_kv = dims.n_head_kv;
+    let group = n_head / n_head_kv;
+    let pairs = chosen.len() * n_head_kv;
+    let longest = chosen.iter().map(Vec::len).max().unwrap_or(0);
+    let want = (2 * rayon::current_num_threads()).div_ceil(pairs.max(1));
+    let chunk = longest.div_ceil(want.max(1)).max(SPLIT_MIN_KEYS);
+    let n_chunks = longest.div_ceil(chunk).max(1);
+    // Per (pair, chunk): for each head of the group, `[max, sum, acc..]`.
+    let stride = group * (head_dim + 2);
+    let mut partials = vec![0f32; pairs * n_chunks * stride];
+    partials.par_chunks_mut(stride).enumerate().for_each_init(
+        Vec::new,
+        |scores: &mut Vec<f32>, (i, part)| {
+            let (pair, c) = (i / n_chunks, i % n_chunks);
+            let (t, kv_head) = (pair / n_head_kv, pair % n_head_kv);
+            let keys = &chosen[t];
+            let lo = (c * chunk).min(keys.len());
+            let hi = ((c + 1) * chunk).min(keys.len());
+            let keys = &keys[lo..hi];
+            let n = keys.len();
+            if n == 0 {
+                for g in 0..group {
+                    part[g * (head_dim + 2)] = f32::NEG_INFINITY;
+                }
+                return;
+            }
+            let q_t = &q[(t * n_head + kv_head * group) * head_dim..];
+            scores.clear();
+            scores.resize(group * n, 0.0);
+            for (j, &p) in keys.iter().enumerate() {
+                let k = cache.key_at(p, kv_head, head_dim);
+                for g in 0..group {
+                    scores[g * n + j] =
+                        tensor::dot(&q_t[g * head_dim..(g + 1) * head_dim], k) * scale;
+                }
+            }
+            for (g, head) in part.chunks_exact_mut(head_dim + 2).enumerate() {
+                let row = &mut scores[g * n..(g + 1) * n];
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                for v in row.iter_mut() {
+                    *v = (*v - max).exp();
+                    sum += *v;
+                }
+                head[0] = max;
+                head[1] = sum;
+            }
+            for (j, &p) in keys.iter().enumerate() {
+                let v = cache.value_at(p, kv_head, head_dim);
+                for (g, head) in part.chunks_exact_mut(head_dim + 2).enumerate() {
+                    tensor::axpy_inplace(&mut head[2..], v, scores[g * n + j]);
+                }
+            }
+        },
+    );
+
+    let mut out = vec![0f32; chosen.len() * n_head * head_dim];
+    out.par_chunks_mut(group * head_dim)
+        .enumerate()
+        .for_each(|(pair, dst)| {
+            let parts = &partials[pair * n_chunks * stride..(pair + 1) * n_chunks * stride];
+            for (g, dst_g) in dst.chunks_exact_mut(head_dim).enumerate() {
+                let head = |c: usize| {
+                    let at = c * stride + g * (head_dim + 2);
+                    &parts[at..at + head_dim + 2]
+                };
+                let max = (0..n_chunks)
+                    .map(|c| head(c)[0])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if max == f32::NEG_INFINITY {
+                    continue;
+                }
+                let mut sum = 0f32;
+                for c in 0..n_chunks {
+                    let h = head(c);
+                    if h[0] == f32::NEG_INFINITY {
+                        continue;
+                    }
+                    let w = (h[0] - max).exp();
+                    sum += h[1] * w;
+                    tensor::axpy_inplace(dst_g, &h[2..], w);
+                }
+                let inv = 1.0 / sum;
+                for v in dst_g.iter_mut() {
+                    *v *= inv;
+                }
+            }
+        });
+    out
 }
 
 /// [`attend_selected`] over (token, kv head) pairs: each gathered key and
@@ -3595,6 +3845,90 @@ mod tests {
     /// the two agree bit for bit — over ragged, overlapping selections of
     /// different lengths and more than one kv head.
     #[test]
+    fn the_by_head_prompt_delta_rule_is_the_per_token_loop_exactly() {
+        use crate::engine::kv_cache::RecurrentSpec;
+        use crate::engine::loader::QuantMatrix;
+        const N_EMBD: usize = 8;
+        const HEAD: usize = 4;
+        const N_K: usize = 2;
+        const N_V: usize = 4;
+        const D_CONV: usize = 4;
+        const N_TOKENS: usize = 11;
+        let value = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| ((i * 7 + seed * 13) as f32 * 0.31).sin() * 0.6)
+                .collect()
+        };
+        let matrix =
+            |seed, out: usize| QuantMatrix::from_f32_rows(value(seed, out * N_EMBD), N_EMBD, out);
+        let channels = 2 * N_K * HEAD + N_V * HEAD;
+        for (grouped, gate) in [(true, OutputGate::Sigmoid), (false, OutputGate::Silu)] {
+            let dims = Dims {
+                n_embd: N_EMBD,
+                n_head: 2,
+                n_head_kv: 1,
+                head_dim: 4,
+                rope_dim: 4,
+                rope_freq_base: 10_000.0,
+                rms_eps: 1e-6,
+                ssm_d_conv: D_CONV,
+                ssm_head_dim: HEAD,
+                ssm_n_group: N_K,
+                ssm_dt_rank: N_V,
+                grouped_v_heads: grouped,
+            };
+            let layer = Recurrent {
+                wqkv: matrix(1, channels),
+                wqkv_gate: matrix(2, N_V * HEAD),
+                beta_alpha: BetaAlpha::Split {
+                    beta: matrix(3, N_V),
+                    alpha: matrix(4, N_V),
+                },
+                ssm_conv1d: value(5, channels * D_CONV),
+                ssm_dt_bias: value(6, N_V),
+                ssm_a: value(7, N_V).iter().map(|a| -a.abs() - 0.1).collect(),
+                ssm_norm: value(8, HEAD).iter().map(|w| w + 1.0).collect(),
+                ssm_out: QuantMatrix::from_f32_rows(
+                    value(9, N_EMBD * N_V * HEAD),
+                    N_V * HEAD,
+                    N_EMBD,
+                ),
+                qkv_in: None,
+                ba_in: None,
+                out_in: None,
+                cache_index: 0,
+            };
+            let spec = RecurrentSpec::delta_net(channels, D_CONV, N_V, HEAD);
+            let normed = value(10, N_TOKENS * N_EMBD);
+            let run = |keep_rows: bool| {
+                let mut cache = KvCache::new_mixed(32, &[], &[spec]);
+                // A warm-up prompt, so the window and the states are not zero.
+                layer.forward(
+                    &CpuBackend,
+                    &dims,
+                    &mut cache,
+                    &value(11, 3 * N_EMBD),
+                    3,
+                    gate,
+                    0,
+                );
+                if keep_rows {
+                    cache.keep_verify_rows();
+                }
+                let out = layer.forward(&CpuBackend, &dims, &mut cache, &normed, N_TOKENS, gate, 0);
+                let snap = cache.recurrent[0].host_snapshot();
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                (bits(&out), bits(&snap.state), bits(&snap.conv))
+            };
+            let by_head = run(false);
+            let per_token = run(true);
+            assert_eq!(by_head.0, per_token.0, "outputs, grouped {grouped}");
+            assert_eq!(by_head.1, per_token.1, "states, grouped {grouped}");
+            assert_eq!(by_head.2, per_token.2, "conv window, grouped {grouped}");
+        }
+    }
+
+    #[test]
     fn grouped_selected_attention_is_the_per_head_form_exactly() {
         let (n_head, n_head_kv, head_dim) = (8usize, 2usize, 16usize);
         let dims = test_dims(n_head, n_head_kv, head_dim);
@@ -3626,6 +3960,52 @@ mod tests {
         let grouped = attend_selected_grouped(&q, &cache.layers[0], &selection, &dims, scale);
         let per_head = attend_selected_per_head(&q, &cache.layers[0], &selection, &dims, scale);
         assert_eq!(grouped, per_head);
+    }
+
+    /// The key-chunked form is the per-head softmax-weighted sum to within
+    /// rounding: over many chunks, ragged selections (so some chunks of a
+    /// short one are empty), and scores large enough that the chunks'
+    /// maxima differ by far more than `exp` can span.
+    #[test]
+    fn split_selected_attention_is_the_per_head_form() {
+        let (n_head, n_head_kv, head_dim) = (8usize, 2usize, 16usize);
+        let dims = test_dims(n_head, n_head_kv, head_dim);
+        let kv_dim = n_head_kv * head_dim;
+        let n_pos = 700usize;
+        let mut cache = KvCache::new(1, 1024, kv_dim);
+        for p in 0..n_pos {
+            let k: Vec<f32> = (0..kv_dim)
+                .map(|i| ((p * 7 + i) as f32 * 0.37).sin())
+                .collect();
+            let v: Vec<f32> = (0..kv_dim)
+                .map(|i| ((p * 5 + i) as f32 * 0.23).cos())
+                .collect();
+            cache.layers[0].push(&k, &v);
+        }
+        for scale in [0.25f32, 6.0] {
+            for n_tokens in [1usize, 3] {
+                let q: Vec<f32> = (0..n_tokens * n_head * head_dim)
+                    .map(|i| (i as f32 * 0.113).sin())
+                    .collect();
+                let selection: Vec<Vec<usize>> = (0..n_tokens)
+                    .map(|t| {
+                        (0..n_pos)
+                            .filter(|p| (p * (t + 2)) % 5 != 1)
+                            .take([600, 70, 1][t % 3])
+                            .collect()
+                    })
+                    .collect();
+                let split = attend_selected_split(&q, &cache.layers[0], &selection, &dims, scale);
+                let per_head =
+                    attend_selected_per_head(&q, &cache.layers[0], &selection, &dims, scale);
+                let worst = split
+                    .iter()
+                    .zip(&per_head)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(worst < 1e-5, "scale {scale}, {n_tokens} tokens: {worst}");
+            }
+        }
     }
 
     #[test]
@@ -3852,5 +4232,130 @@ mod tests {
         let (beta, alpha) = split_beta_alpha(&mixed, 2, 1, 1);
         assert_eq!(beta, vec![0.0, 1.0]);
         assert_eq!(alpha, vec![5.0, 6.0]);
+    }
+
+    /// A pass that takes the host route after fused device decode steps
+    /// reads every earlier row on the host. The fused step writes its K/V
+    /// rows to the device alone, so the host route has to bring them home
+    /// before it appends behind them — past the indexer's threshold a
+    /// decode step carries a selection and takes exactly this route. Device
+    /// steps, then a gathered two-token pass, against the same sequence on
+    /// the host throughout.
+    #[test]
+    fn a_host_pass_after_device_steps_reads_the_device_rows() {
+        use crate::engine::backend::vulkan::{NO_GPU_SKIP, gpu_test_lock, shared_test_backend};
+        use crate::engine::loader::QuantMatrix;
+        let _gpu_lock = gpu_test_lock();
+        let Some(vulkan) = shared_test_backend() else {
+            eprintln!("{NO_GPU_SKIP}");
+            return;
+        };
+        let (n_head, n_head_kv, head_dim) = (8usize, 2usize, 128usize);
+        let n_embd = 1024usize;
+        let attn_width = n_head * head_dim;
+        let kv_dim = n_head_kv * head_dim;
+        let dims = Dims {
+            n_embd,
+            rope_dim: 64,
+            ..test_dims(n_head, n_head_kv, head_dim)
+        };
+        let value = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| ((i * 7 + seed * 13) as f32 * 0.31).sin() * 0.05)
+                .collect()
+        };
+        let matrix = |seed, in_dim: usize, out_dim: usize| {
+            QuantMatrix::from_f32_rows(value(seed, in_dim * out_dim), in_dim, out_dim)
+        };
+        // The device caches uploads by address: the weights live as long
+        // as the shared backend.
+        let layer: &'static FullAttn = Box::leak(Box::new(FullAttn {
+            wq: matrix(1, n_embd, attn_width),
+            wgate: matrix(2, n_embd, attn_width),
+            attn_q_norm: value(3, head_dim).iter().map(|w| w + 1.0).collect(),
+            wk: matrix(4, n_embd, kv_dim),
+            attn_k_norm: value(5, head_dim).iter().map(|w| w + 1.0).collect(),
+            wv: matrix(6, n_embd, kv_dim),
+            wo: matrix(7, attn_width, n_embd),
+            qkv_in: None,
+            o_in: None,
+            cache_index: 0,
+        }));
+        let prompt = 3usize;
+        let steps = 2usize;
+        let start = prompt + steps;
+        let selection: Vec<Vec<usize>> = (0..2)
+            .map(|t| {
+                (0..=start + t)
+                    .filter(|p| p % 3 != 1 || *p == start + t)
+                    .collect()
+            })
+            .collect();
+        let run = |backend: &dyn Backend| {
+            let mut cache = KvCache::new(1, 32, kv_dim);
+            layer.forward(
+                backend,
+                &dims,
+                &mut cache,
+                &value(10, prompt * n_embd),
+                prompt,
+                0,
+                None,
+                0,
+            );
+            for s in 0..steps {
+                layer.forward(
+                    backend,
+                    &dims,
+                    &mut cache,
+                    &value(11 + s, n_embd),
+                    1,
+                    prompt + s,
+                    None,
+                    0,
+                );
+            }
+            let device_only = cache.layers[0].has_device_only_rows();
+            let out = layer.forward(
+                backend,
+                &dims,
+                &mut cache,
+                &value(20, 2 * n_embd),
+                2,
+                start,
+                Some(&selection),
+                0,
+            );
+            (out, cache, device_only)
+        };
+        let (expected, reference, _) = run(&CpuBackend);
+        let (got, cache, device_only) = run(vulkan);
+        assert!(
+            device_only,
+            "the device steps left their rows on the device alone"
+        );
+        assert_eq!(cache.layers[0].len, start + 2);
+        for p in 0..start + 2 {
+            for h in 0..n_head_kv {
+                let (a, b) = (
+                    reference.layers[0].key_at(p, h, head_dim),
+                    cache.layers[0].key_at(p, h, head_dim),
+                );
+                let scale = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+                for (x, y) in a.iter().zip(b) {
+                    assert!(
+                        (x - y).abs() <= 1e-3 * scale.max(1e-6),
+                        "key row {p} head {h}: host={x} device={y}"
+                    );
+                }
+            }
+        }
+        let scale = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
+        for (i, (a, b)) in expected.iter().zip(&got).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-2 * scale,
+                "output {i}: host={a} device={b} (row scale {scale})"
+            );
+        }
     }
 }

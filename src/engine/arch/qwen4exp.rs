@@ -801,6 +801,18 @@ pub(super) fn hc_mix(
         tensor::mul_inplace(row, &mixer.norm);
     });
 
+    // A prompt's rows: the rest of the mix on the device, so the streams
+    // cross the bus once and only the collapsed rows come back.
+    if n_tokens > 1
+        && let (Some(merged), Some(_)) = (&mixer.down_inject, &mixer.inject)
+        && crate::engine::env::flag_on_unless_disabled("ORANGU_HC_PREFILL_DEVICE")
+        && let Some(vulkan) = backend.as_wgpu_on(merged.device())
+        && let Some((mixed, inject)) =
+            vulkan.hc_mix_prefill(&normed, n_tokens, hc, merged, &mixer.up)
+    {
+        return (mixed, Some(inject));
+    }
+
     // `down` and `inject` over the same input: one matmul when the file
     // keeps them as one tensor, split per token after.
     let (mut low, inject) = match (&mixer.down_inject, &mixer.inject) {
@@ -933,27 +945,21 @@ impl Qwen4ExpModel {
 
         // One block key per *complete* block of `ratio` positions: the mean
         // of its members' raw keys, then normed, then rotated at the
-        // block's own first position. Built once for the batch rather than
-        // once per token; every query below reads a prefix of it.
-        //
-        // Recomputed each call rather than cached alongside the raw keys: a
-        // strided cache slot would hold whole blocks only, which would put
-        // this architecture's *recurrent* state up to `ratio - 1` positions
-        // ahead of what the attention slots report as committed, and prefix
-        // reuse reads that number. The pooling is `n_pos / ratio` short
-        // vector sums against a step that reads every routed expert it
-        // selected, so keeping the two lengths honest is worth more here
-        // than the arithmetic it saves.
+        // block's own first position. Kept beside the raw keys and built
+        // only for the blocks completed since the last call; every query
+        // below reads a prefix of them. The slot cuts them back with the
+        // keys, so a rollback or a reused prefix never reads a block built
+        // from positions it no longer holds.
         let n_blocks = n_pos / ratio;
-        let slot = &cache.layers[indexer.cache_index];
-        let mut blocks = vec![0f32; n_blocks * dim];
-        blocks.par_chunks_mut(dim).enumerate().for_each(|(b, dst)| {
-            for p in b * ratio..(b + 1) * ratio {
-                tensor::axpy_inplace(dst, slot.key_at(p, 0, dim), 1.0 / ratio as f32);
-            }
-            tensor::rmsnorm_inplace(dst, &indexer.k_norm, 1, dim, eps);
-            tensor::rope_apply_inplace(dst, 1, dim, rope_dim, b * ratio, rope_base);
-        });
+        let blocks =
+            cache.layers[indexer.cache_index].derived_rows(ratio, dim, n_blocks, |slot, b, dst| {
+                dst.fill(0.0);
+                for p in b * ratio..(b + 1) * ratio {
+                    tensor::axpy_inplace(dst, slot.key_at(p, 0, dim), 1.0 / ratio as f32);
+                }
+                tensor::rmsnorm_inplace(dst, &indexer.k_norm, 1, dim, eps);
+                tensor::rope_apply_inplace(dst, 1, dim, rope_dim, b * ratio, rope_base);
+            });
 
         let mut queries = backend.matmul(cur, n_tokens, &indexer.q_proj);
         tensor::rmsnorm_inplace(&mut queries, &indexer.q_norm, n_tokens * n_head, dim, eps);

@@ -12509,6 +12509,81 @@ fn main(
 }
 "#;
 
+/// A hyper-connection mixer's low-rank activation over a prompt's rows:
+/// `y[t * aux + k] = silu(x[t * stride + k] * extra)`, the first `aux` of
+/// each `stride`-wide row of the merged down-and-inject projection (`len` =
+/// rows × `aux`, `extra` = `1 / hc`, `out_scale` = the stride, a small
+/// integer carried exactly). `elem3` bindings: the projection, the low-rank
+/// rows, the meta.
+const HC_LOW_ROWS_SHADER_BODY: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32>;
+@group(0) @binding(2) var<uniform> em: ElemMeta;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let stride = u32(em.out_scale);
+    var i: u32 = gid.x;
+    loop {
+        if (i >= em.len) {
+            break;
+        }
+        let t = i / em.aux;
+        let k = i % em.aux;
+        let v = x[t * stride + k] * em.extra;
+        y[i] = v / (1.0 + exp(-v));
+        i = i + nwg.x * 64u;
+    }
+}
+"#;
+
+pub fn shader_source_hc_low_rows() -> String {
+    format!("{ELEM_META}\n{HC_LOW_ROWS_SHADER_BODY}")
+}
+
+/// A hyper-connection mixer's gate and collapse over a prompt's rows:
+/// `y[t * len + i] = sum over streams c, in order, of sigmoid(gate[a]) *
+/// normed[a] * extra` with `a = (t * aux + c) * len + i` (`aux` = hc,
+/// `extra` = `1 / hc`, `out_scale` = the row count). `elem4` bindings: the
+/// gate projection, the normed streams, the collapsed rows, the meta.
+const HC_GATE_MEAN_ROWS_SHADER_BODY: &str = r#"
+@group(0) @binding(0) var<storage, read> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> normed: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> em: ElemMeta;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let total = em.len * u32(em.out_scale);
+    var j: u32 = gid.x;
+    loop {
+        if (j >= total) {
+            break;
+        }
+        let t = j / em.len;
+        let i = j % em.len;
+        var acc: f32 = 0.0;
+        for (var c: u32 = 0u; c < em.aux; c = c + 1u) {
+            let a = (t * em.aux + c) * em.len + i;
+            let g = 1.0 / (1.0 + exp(-gate[a]));
+            acc = acc + g * normed[a] * em.extra;
+        }
+        y[j] = acc;
+        j = j + nwg.x * 64u;
+    }
+}
+"#;
+
+pub fn shader_source_hc_gate_mean_rows() -> String {
+    format!("{ELEM_META}\n{HC_GATE_MEAN_ROWS_SHADER_BODY}")
+}
+
 pub fn shader_source_rmsnorm_rows() -> String {
     format!("{ELEM_META}\n{RMSNORM_ROWS_SHADER_BODY}")
 }
@@ -17968,6 +18043,17 @@ fn() {
         };
         let src = shader_source_mmq_q4k_wide(MMQ_MID_TILE_ROWS);
         std::fs::write(&path, msl_of("q4k", &src)).expect("write the translation");
+    }
+
+    /// The prompt-wide hyper-connection mixer kernels translate to Metal.
+    #[test]
+    fn the_hc_mixer_row_kernels_translate_to_metal() {
+        for (label, src) in [
+            ("hc low rows", shader_source_hc_low_rows()),
+            ("hc gate mean rows", shader_source_hc_gate_mean_rows()),
+        ] {
+            assert!(msl_of(label, &src).contains("kernel"), "{label}");
+        }
     }
 
     /// The subgroup width probe is built on Metal devices only.

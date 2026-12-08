@@ -458,6 +458,25 @@ pub fn pass_of<T>(n_tokens: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// [`pass_of`] for a speculative verify: a pass of `n_rows` positions that
+/// belongs to decode however wide it is. Counted, rows and all, when decode
+/// is measured; subtracted when prefill is.
+pub fn verify_pass<T>(n_rows: usize, f: impl FnOnce() -> T) -> T {
+    if !enabled() {
+        return f();
+    }
+    if which() == Which::Prefill {
+        let before = CounterSnapshot::take();
+        let out = scope(Stage::Forward, f);
+        before.restore();
+        return out;
+    }
+    let out = scope(Stage::Forward, f);
+    PASSES.fetch_add(1, Ordering::Relaxed);
+    TOKENS.fetch_add(n_rows as u64, Ordering::Relaxed);
+    out
+}
+
 /// Every counter as it stood, so a pass whose contribution is not wanted can
 /// put them back — see [`pass_of`].
 struct CounterSnapshot {

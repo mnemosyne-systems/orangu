@@ -941,6 +941,10 @@ pub struct VulkanBackend {
             (wgpu::Buffer, wgpu::BindGroup),
         >,
     >,
+    /// [`Self::hc_mix_prefill`]'s collapsed-rows buffer, metas and bind
+    /// groups, per (down-and-inject, up, token count).
+    #[allow(clippy::type_complexity)]
+    hc_mix_prefill_cache: Mutex<HashMap<((usize, usize), (usize, usize), usize), Arc<HcMixRows>>>,
     /// `vulkan_shaders::shader_source_hadamard`, one per block size, built
     /// on first use. See [`Self::record_hadamard`].
     hadamard_pipelines: Mutex<HashMap<u32, wgpu::ComputePipeline>>,
@@ -990,6 +994,10 @@ pub struct VulkanBackend {
     /// Row-strided (`n_tokens` workgroups) norms, used only by the fused
     /// prefill chain — see `vulkan_shaders::RMSNORM_ROWS_SHADER_BODY`.
     rmsnorm_rows_pipeline: wgpu::ComputePipeline,
+    /// A hyper-connection mixer's prompt-wide low-rank activation and its
+    /// gate-and-collapse ([`Self::hc_mix_prefill`]).
+    hc_low_rows_pipeline: wgpu::ComputePipeline,
+    hc_gate_mean_rows_pipeline: wgpu::ComputePipeline,
     /// A convolution's `im2col` rows built on the device
     /// ([`Self::conv_gather_matmul`]).
     conv_gather_pipeline: wgpu::ComputePipeline,
@@ -5517,6 +5525,14 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             &elem4_pipeline_layout,
             vulkan_shaders::shader_source_rmsnorm_rows(),
         );
+        let hc_low_rows_pipeline = build_elem_pipeline(
+            &elem3_pipeline_layout,
+            vulkan_shaders::shader_source_hc_low_rows(),
+        );
+        let hc_gate_mean_rows_pipeline = build_elem_pipeline(
+            &elem4_pipeline_layout,
+            vulkan_shaders::shader_source_hc_gate_mean_rows(),
+        );
         let conv_gather_pipeline = build_elem_pipeline(
             &elem4_pipeline_layout,
             vulkan_shaders::shader_source_conv_gather(),
@@ -6484,6 +6500,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             ffn_decode_bind_groups: Mutex::new(HashMap::new()),
             gated_delta_resources: Mutex::new(HashMap::new()),
             fused_ffn_activation_cache: Mutex::new(HashMap::new()),
+            hc_mix_prefill_cache: Mutex::new(HashMap::new()),
             hadamard_pipelines: Mutex::new(HashMap::new()),
             hadamard_q8_pipelines: Mutex::new(HashMap::new()),
             hadamard_signs: Mutex::new(HashMap::new()),
@@ -6510,6 +6527,8 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             add_rmsnorm_wide_pipeline,
             rmsnorm_add_pipeline,
             rmsnorm_rows_pipeline,
+            hc_low_rows_pipeline,
+            hc_gate_mean_rows_pipeline,
             conv_gather_pipeline,
             rmsnorm_add_rows_pipeline,
             rmsnorm_add_scale_rows_pipeline,
@@ -11399,6 +11418,18 @@ struct PendingReadback {
     bytes: u64,
     wait: std::sync::Arc<MapWait>,
     keep: usize,
+}
+
+/// [`VulkanBackend::hc_mix_prefill`]'s resources for one (mixer, width):
+/// the collapsed rows and the two kernels' bind groups, with the op regions
+/// they were built against so a moved region rebuilds them.
+struct HcMixRows {
+    mixed: wgpu::Buffer,
+    _low_meta: wgpu::Buffer,
+    _gate_meta: wgpu::Buffer,
+    low: wgpu::BindGroup,
+    gate: wgpu::BindGroup,
+    regions: [(wgpu::Buffer, u64); 4],
 }
 
 /// [`VulkanBackend::conv_gather_matmul`]'s operands: the feature map
@@ -20586,6 +20617,236 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         Some(pending)
     }
 
+    /// A hyper-connection in-mix over a prompt's rows, from its normed
+    /// streams on: the merged down-and-inject projection, the low-rank
+    /// activation, the up projection, and the gate-and-collapse, as one
+    /// submission a stripe. `normed` is `[n_tokens, hc * n_embd]`; returns
+    /// the collapsed rows (`[n_tokens, n_embd]`) and the injection logits
+    /// (`[n_tokens, hc]`). The streams cross the bus once, and the collapsed
+    /// rows and the projection come back. `None`, with nothing submitted,
+    /// where a shape or a weight type does not fit.
+    pub fn hc_mix_prefill(
+        &self,
+        normed: &[f32],
+        n_tokens: usize,
+        hc: usize,
+        down_inject: &QuantMatrix,
+        up: &QuantMatrix,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let hc_dim = up.out_dim;
+        let low_rank = up.in_dim;
+        if self.q4_k_mmvq
+            || hc == 0
+            || !hc_dim.is_multiple_of(hc)
+            || down_inject.in_dim != hc_dim
+            || down_inject.out_dim != low_rank + hc
+            || normed.len() != n_tokens * hc_dim
+            || !self.supports_type(down_inject.ggml_type())
+            || !self.supports_type(up.ggml_type())
+        {
+            return None;
+        }
+        let n_embd = hc_dim / hc;
+        let stripe_tokens =
+            max_matmul_tokens_per_submission().min(self.max_stripe_tokens_for(hc_dim));
+        let mut mixed = Vec::with_capacity(n_tokens * n_embd);
+        let mut inject = Vec::with_capacity(n_tokens * hc);
+        let mut start = 0;
+        while start < n_tokens {
+            let end = (start + stripe_tokens).min(n_tokens);
+            let len = end - start;
+            let padded = if n_tokens > stripe_tokens {
+                padded_stripe_len(len, n_tokens)
+            } else {
+                len
+            };
+            let input = pad_rows(&normed[start * hc_dim..end * hc_dim], len, padded, hc_dim);
+            let (rows, proj) = self.hc_mix_stripe(&input, padded, hc, down_inject, up)?;
+            mixed.extend_from_slice(&rows[..len * n_embd]);
+            for row in proj.chunks_exact(low_rank + hc).take(len) {
+                inject.extend_from_slice(&row[low_rank..]);
+            }
+            start = end;
+        }
+        Some((mixed, inject))
+    }
+
+    /// One stripe of [`Self::hc_mix_prefill`]: `(collapsed rows, the
+    /// down-and-inject projection)`, both `n_tokens` rows.
+    fn hc_mix_stripe(
+        &self,
+        normed: &[f32],
+        n_tokens: usize,
+        hc: usize,
+        down_inject: &QuantMatrix,
+        up: &QuantMatrix,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let hc_dim = up.out_dim;
+        let low_rank = up.in_dim;
+        let n_embd = hc_dim / hc;
+        let di_op = MatmulOp {
+            x: normed,
+            n_tokens,
+            w: down_inject,
+        };
+        // `up`'s input is the activation's output, written on the device:
+        // its `x` here only keys and sizes the entry.
+        let up_op = MatmulOp {
+            x: &[],
+            n_tokens,
+            w: up,
+        };
+        let _region_guard = self.prefill_region_guard();
+        self.make_room_for_streamed(&[down_inject, up].map(|w| MatmulOp {
+            x: normed,
+            n_tokens,
+            w,
+        }));
+        let di_entry = self.op_entry_at(&di_op, 0, ROLE_FFN);
+        let up_entry = self.op_entry_at(&up_op, 0, ROLE_FFN + 1);
+        let di_g = di_entry.lock().unwrap_or_else(|p| p.into_inner());
+        let up_g = up_entry.lock().unwrap_or_else(|p| p.into_inner());
+
+        let x_bytes = ((n_tokens * hc_dim) as u64) * 4;
+        let low_bytes = ((n_tokens * low_rank) as u64) * 4;
+        let proj_len = n_tokens * (low_rank + hc);
+        let regions = [
+            (di_g.x_buffer.clone(), di_g.x_offset),
+            (di_g.output_buffer.clone(), di_g.output_offset),
+            (up_g.x_buffer.clone(), up_g.x_offset),
+            (up_g.output_buffer.clone(), up_g.output_offset),
+        ];
+        let res = {
+            let key = (down_inject.cache_key(), up.cache_key(), n_tokens);
+            let mut cache = self
+                .hc_mix_prefill_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match cache.get(&key) {
+                Some(res) if res.regions == regions => res.clone(),
+                _ => {
+                    let inv_hc = 1.0 / hc as f32;
+                    let mixed = self.fresh_buffer(n_tokens * n_embd);
+                    let low_meta = self.elem_meta_buffer_of(ElemMeta {
+                        len: (n_tokens * low_rank) as u32,
+                        aux: low_rank as u32,
+                        extra: inv_hc,
+                        out_scale: (low_rank + hc) as f32,
+                    });
+                    let gate_meta = self.elem_meta_buffer_of(ElemMeta {
+                        len: n_embd as u32,
+                        aux: hc as u32,
+                        extra: inv_hc,
+                        out_scale: n_tokens as f32,
+                    });
+                    let low = self.elem3_bind_group(
+                        BindSrc::Slice(
+                            &di_g.output_buffer,
+                            di_g.output_offset,
+                            (proj_len as u64) * 4,
+                        ),
+                        BindSrc::Slice(&up_g.x_buffer, up_g.x_offset, low_bytes),
+                        &low_meta,
+                    );
+                    let gate = self.elem4_bind_group(
+                        BindSrc::Slice(&up_g.output_buffer, up_g.output_offset, x_bytes),
+                        BindSrc::Slice(&di_g.x_buffer, di_g.x_offset, x_bytes),
+                        &mixed,
+                        &gate_meta,
+                    );
+                    let res = Arc::new(HcMixRows {
+                        mixed,
+                        _low_meta: low_meta,
+                        _gate_meta: gate_meta,
+                        low,
+                        gate,
+                        regions: regions.clone(),
+                    });
+                    cache.insert(key, res.clone());
+                    res
+                }
+            }
+        };
+
+        let mmq_di = self.mmq_for(down_inject, n_tokens).then(|| {
+            let (q8, qbg, qwg, qmeta) = self.mmq_stage(
+                BindSrc::Slice(&di_g.x_buffer, di_g.x_offset, x_bytes),
+                n_tokens,
+                hc_dim,
+            );
+            let op = self.mmq_op(down_inject, &di_g, &q8);
+            (q8, qbg, qwg, qmeta, op)
+        });
+        let mmq_up = self.mmq_for(up, n_tokens).then(|| {
+            let (q8, qbg, qwg, qmeta) = self.mmq_stage(
+                BindSrc::Slice(&up_g.x_buffer, up_g.x_offset, low_bytes),
+                n_tokens,
+                low_rank,
+            );
+            let op = self.mmq_op(up, &up_g, &q8);
+            (q8, qbg, qwg, qmeta, op)
+        });
+
+        self.queue
+            .write_buffer(&di_g.x_buffer, di_g.x_offset, bytemuck::cast_slice(normed));
+        let mut encoder = self.new_encoder("orangu-server hc mix prefill encoder");
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("orangu-server hc mix prefill pass"),
+                timestamp_writes: None,
+            });
+            match &mmq_di {
+                Some((_, qbg, qwg, _, op)) => {
+                    self.record_mmq_quantize(&mut pass, qbg, *qwg);
+                    self.record_mmq(&mut pass, &op.0, op.1, op.2);
+                }
+                None => self.record_matmul(&mut pass, down_inject, &di_g),
+            }
+            pass.set_pipeline(&self.hc_low_rows_pipeline);
+            pass.set_bind_group(0, &res.low, &[]);
+            pass.dispatch_workgroups(self.strided_workgroups(n_tokens * low_rank), 1, 1);
+            match &mmq_up {
+                Some((_, qbg, qwg, _, op)) => {
+                    self.record_mmq_quantize(&mut pass, qbg, *qwg);
+                    self.record_mmq(&mut pass, &op.0, op.1, op.2);
+                }
+                None => self.record_matmul(&mut pass, up, &up_g),
+            }
+            pass.set_pipeline(&self.hc_gate_mean_rows_pipeline);
+            pass.set_bind_group(0, &res.gate, &[]);
+            pass.dispatch_workgroups(self.strided_workgroups(n_tokens * n_embd), 1, 1);
+        }
+        // Both results into one readback: the collapsed rows, then the
+        // projection the injection logits are read from.
+        let rows_bytes = ((n_tokens * n_embd) as u64) * 4;
+        let proj_bytes = (proj_len as u64) * 4;
+        let bytes = rows_bytes + proj_bytes;
+        let buffer = self.take_readback(bytes);
+        encoder.copy_buffer_to_buffer(&res.mixed, 0, &buffer, 0, rows_bytes);
+        encoder.copy_buffer_to_buffer(
+            &di_g.output_buffer,
+            di_g.output_offset,
+            &buffer,
+            rows_bytes,
+            proj_bytes,
+        );
+        self.queue.submit(Some(encoder.finish()));
+        self.submission_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::engine::decode_stages::record_submission();
+        let wait = self.map_read(&buffer);
+        drop(di_g);
+        drop(up_g);
+        let mut all = self.finish_readback(PendingReadback {
+            buffer,
+            bytes,
+            wait,
+            keep: n_tokens * n_embd + proj_len,
+        });
+        let proj = all.split_off(n_tokens * n_embd);
+        Some((all, proj))
+    }
+
     /// Copies `len_f32` values at `src` into a pooled readback, submits the
     /// encoder and starts the map — the first half of
     /// [`Self::submit_and_readback_split`], for a caller with more work to
@@ -20840,6 +21101,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             .prefill_attn_scratch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// [`Self::fetch_kv_rows`] for one layer.
+    pub fn fetch_layer_kv_rows(&self, layer: &mut crate::engine::kv_cache::LayerCache) -> bool {
+        layer.fetch_device_rows(&self.device, &self.queue)
     }
 
     /// Brings home the rows only `cache`'s device mirrors hold — see

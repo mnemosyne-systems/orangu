@@ -206,6 +206,37 @@ pub struct LayerCache {
     /// behind the first of them is still in the ring when the last one
     /// attends — the ring's rows less the window it was asked to keep.
     mirror_ring_slack: Option<usize>,
+    /// Rows an architecture derives from this layer's keys and keeps beside
+    /// them — see [`Self::derived_rows`]. Cut back with the keys, so a row
+    /// never outlives the positions it was built from.
+    derived: DerivedRows,
+}
+
+/// Rows built from whole runs of a layer's keys: row `r` is a function of
+/// the keys at positions `[r * per_row, (r + 1) * per_row)` and nothing else.
+/// Host-only, and not part of what the layer reports as committed: its
+/// length, prefix reuse and slot save never read it, and a layer that loses
+/// it builds it again.
+#[derive(Debug, Default)]
+struct DerivedRows {
+    rows: Vec<f32>,
+    width: usize,
+    per_row: usize,
+}
+
+impl DerivedRows {
+    fn count(&self) -> usize {
+        self.rows.len().checked_div(self.width).unwrap_or(0)
+    }
+
+    /// Keeps the rows wholly inside the first `positions` positions.
+    fn cut(&mut self, positions: usize) {
+        if self.per_row == 0 {
+            return;
+        }
+        let keep = (positions / self.per_row).min(self.count());
+        self.rows.truncate(keep * self.width);
+    }
 }
 
 /// The pages of **one sequence**, shared by every layer of it.
@@ -1189,6 +1220,7 @@ impl LayerCache {
             deferred_rows: 0,
             mirror_ring: None,
             mirror_ring_slack: None,
+            derived: DerivedRows::default(),
         }
     }
 
@@ -1219,6 +1251,7 @@ impl LayerCache {
             deferred_rows: 0,
             mirror_ring: None,
             mirror_ring_slack: None,
+            derived: DerivedRows::default(),
         }
     }
 
@@ -1247,6 +1280,7 @@ impl LayerCache {
             deferred_rows: 0,
             mirror_ring: None,
             mirror_ring_slack: None,
+            derived: DerivedRows::default(),
         }
     }
 
@@ -1285,6 +1319,7 @@ impl LayerCache {
     /// [`Self::stride`]: a block-compressed slot keeps only the blocks that
     /// are wholly inside the retained tokens.
     pub fn truncate(&mut self, new_len: usize) {
+        self.derived.cut(new_len);
         let new_len = new_len / self.stride;
         if new_len >= self.len {
             return;
@@ -1330,6 +1365,7 @@ impl LayerCache {
         self.k = std::mem::take(&mut src.k);
         self.v = std::mem::take(&mut src.v);
         self.len = src.len;
+        self.derived = std::mem::take(&mut src.derived);
         // One reallocation now, at a known point, rather than one during
         // whichever decode step first runs past the old request's ceiling.
         let want = self.capacity * self.kv_dim;
@@ -2602,6 +2638,7 @@ impl LayerCache {
         paged.full_pages = paged.pages.len();
         let rows = paged.pages.len() * paged.rows_per_page;
         self.len = rows;
+        self.derived = DerivedRows::default();
         Some(rows)
     }
 
@@ -2714,6 +2751,46 @@ impl LayerCache {
     /// device that wrote them while this is true.
     pub fn has_device_only_rows(&self) -> bool {
         self.len > self.host_len()
+    }
+
+    /// The first `n_rows` rows derived from this layer's keys, each `width`
+    /// floats over `per_row` consecutive positions, building only the ones
+    /// not already kept. `build(r, dst)` writes row `r` from the keys at
+    /// `[r * per_row, (r + 1) * per_row)`, which must all be on the host;
+    /// rows are built in parallel. A different `width` or `per_row` from the
+    /// kept rows' starts over.
+    pub fn derived_rows(
+        &mut self,
+        per_row: usize,
+        width: usize,
+        n_rows: usize,
+        build: impl Fn(&Self, usize, &mut [f32]) + Sync,
+    ) -> &[f32] {
+        use rayon::prelude::*;
+        assert!(per_row > 0 && width > 0, "a derived row covers something");
+        assert!(
+            n_rows * per_row <= self.host_len() * self.stride,
+            "a derived row is built from keys the host holds"
+        );
+        let mut derived = std::mem::take(&mut self.derived);
+        if derived.width != width || derived.per_row != per_row {
+            derived = DerivedRows {
+                rows: Vec::new(),
+                width,
+                per_row,
+            };
+        }
+        let have = derived.count();
+        if have < n_rows {
+            derived.rows.resize(n_rows * width, 0.0);
+            let this = &*self;
+            derived.rows[have * width..]
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(i, dst)| build(this, have + i, dst));
+        }
+        self.derived = derived;
+        &self.derived.rows[..n_rows * width]
     }
 
     /// The key vector at cached position `pos` for KV head `kv_head`
@@ -2965,6 +3042,7 @@ impl LayerCache {
         self.k = k;
         self.v = v;
         self.len = len;
+        self.derived = DerivedRows::default();
         self.gpu = None;
         self.pool_backed = false;
     }
@@ -3336,6 +3414,7 @@ impl KvCache {
             layer.k.clear();
             layer.v.clear();
             layer.len = 0;
+            layer.derived = DerivedRows::default();
             layer.gpu = None;
             // The pool serves a ring layer's rows on the host only — its
             // device copy stays this request's ring. Any other layer's
@@ -4983,6 +5062,66 @@ impl RecurrentLayerState {
         {
             rows.push((self.conv_history.clone(), self.delta_state.clone()));
         }
+    }
+
+    /// Whether a verify's rows are being kept ([`Self::keep_row`] stores
+    /// the state behind each row), which needs the state between rows.
+    pub fn keeps_rows(&self) -> bool {
+        self.kept_rows.is_some()
+    }
+
+    /// [`Self::conv_step`] for `n_tokens` inputs at once (`inputs` is
+    /// `[n_tokens, conv_channels]`), the same sums in the same order: each
+    /// output reads only inputs and the window as it stood before the
+    /// call, so the tokens are independent and fan out. The window ends
+    /// where `n_tokens` single steps would leave it.
+    pub fn conv_sequence(&mut self, inputs: &[f32], n_tokens: usize, kernel: &[f32]) -> Vec<f32> {
+        use rayon::prelude::*;
+        self.ensure_host();
+        self.fresh = Fresh::Host;
+        let channels = self.conv_channels;
+        debug_assert_eq!(inputs.len(), n_tokens * channels);
+        debug_assert_eq!(kernel.len(), channels * self.d_conv);
+        let hist_w = self.d_conv - 1;
+        let history = &self.conv_history;
+        let mut out = vec![0f32; n_tokens * channels];
+        out.par_chunks_mut(channels)
+            .enumerate()
+            .for_each(|(t, row)| {
+                for (c, o) in row.iter_mut().enumerate() {
+                    let hist = &history[c * hist_w..(c + 1) * hist_w];
+                    let ker = &kernel[c * self.d_conv..(c + 1) * self.d_conv];
+                    let mut sum = 0f32;
+                    // Tap `tap` reads position `t - hist_w + tap`: the
+                    // window before the first token, the inputs after it.
+                    for (tap, &k) in ker[..hist_w].iter().enumerate() {
+                        let back = hist_w - tap;
+                        let h = if back > t {
+                            hist[hist_w - (back - t)]
+                        } else {
+                            inputs[(t - back) * channels + c]
+                        };
+                        sum += h * k;
+                    }
+                    sum += inputs[t * channels + c] * ker[hist_w];
+                    *o = sum;
+                }
+            });
+        if hist_w > 0 {
+            for c in 0..channels {
+                let base = c * hist_w;
+                for i in 0..hist_w {
+                    // Slot `i` holds position `n_tokens - hist_w + i`.
+                    let back = hist_w - i;
+                    self.conv_history[base + i] = if back > n_tokens {
+                        self.conv_history[base + i + n_tokens]
+                    } else {
+                        inputs[(n_tokens - back) * channels + c]
+                    };
+                }
+            }
+        }
+        out
     }
 
     /// The rolling window [`Self::conv_step`] reads, `[conv_channels,
@@ -6873,6 +7012,71 @@ mod tests {
         // last tap: 0*1 + 0*10 + 5*100 = 500.
         let out = state.conv_step(&[5.0], &kernel);
         assert_eq!(out, vec![500.0]);
+    }
+
+    /// Derived rows follow their keys: a rollback cuts the rows over the
+    /// positions it drops, and the rows built after new keys replace them
+    /// are the new keys' rows, as a slot that never held the old ones builds.
+    #[test]
+    fn derived_rows_are_cut_back_with_their_keys() {
+        let sum = |slot: &LayerCache, r: usize, dst: &mut [f32]| {
+            dst[0] = (r * 4..r * 4 + 4).map(|p| slot.key_at(p, 0, 2)[0]).sum();
+        };
+        let fill = |cache: &mut LayerCache, from: usize, to: usize, base: f32| {
+            for p in from..to {
+                let row = [base + p as f32, 0.0];
+                cache.push(&row, &row);
+            }
+        };
+        let mut cache = LayerCache::new(16, 2);
+        fill(&mut cache, 0, 12, 0.0);
+        assert_eq!(cache.derived_rows(4, 1, 3, sum), &[6.0, 22.0, 38.0]);
+
+        cache.truncate(6);
+        fill(&mut cache, 6, 12, 100.0);
+        let mut fresh = LayerCache::new(16, 2);
+        fill(&mut fresh, 0, 6, 0.0);
+        fill(&mut fresh, 6, 12, 100.0);
+        let want = fresh.derived_rows(4, 1, 3, sum).to_vec();
+        assert_eq!(cache.derived_rows(4, 1, 3, sum), want.as_slice());
+        assert_eq!(want, [6.0, 222.0, 438.0]);
+    }
+
+    /// A prompt's conv in one call is `n` single steps bit for bit, outputs
+    /// and the window it leaves, from a non-zero window and for prompts
+    /// shorter and longer than the window.
+    #[test]
+    fn a_conv_sequence_is_the_single_steps_exactly() {
+        const CHANNELS: usize = 5;
+        const D_CONV: usize = 4;
+        let kernel: Vec<f32> = (0..CHANNELS * D_CONV)
+            .map(|i| ((i as f32) * 0.37).sin())
+            .collect();
+        for n in [1usize, 2, 3, 4, 9] {
+            let inputs: Vec<f32> = (0..n * CHANNELS)
+                .map(|i| ((i as f32) * 0.71 + 0.3).cos() * 1.7)
+                .collect();
+            let mut stepped =
+                RecurrentLayerState::new(RecurrentSpec::delta_net(CHANNELS, D_CONV, 1, 2));
+            for warm in 0..2 {
+                let x: Vec<f32> = (0..CHANNELS)
+                    .map(|c| (c + warm) as f32 * 0.9 - 1.1)
+                    .collect();
+                stepped.conv_step(&x, &kernel);
+            }
+            let mut sequenced = stepped.duplicate();
+            let mut expected = Vec::new();
+            for row in inputs.as_chunks::<CHANNELS>().0 {
+                expected.extend(stepped.conv_step(row, &kernel));
+            }
+            let got = sequenced.conv_sequence(&inputs, n, &kernel);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{n} tokens"
+            );
+            assert_eq!(sequenced.conv_history, stepped.conv_history, "{n} tokens");
+        }
     }
 
     /// A host-stepped verify keeps the state behind each row while armed, so

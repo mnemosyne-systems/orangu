@@ -5963,69 +5963,73 @@ fn speculative_next(
     // the same pass — the next draft reads the state behind whichever token
     // the verification below goes on to accept last, and only this forward
     // ever computes it.
-    let rows: Vec<ForwardOutcome> = if drafter.verifies_with_states() {
-        let (logits, states) =
-            model.forward_all_logits_with_states(cache, &input, start_pos, slot_id)?;
-        drafter.observe_states(start_pos, &states);
-        logits.into_iter().map(ForwardOutcome::Logits).collect()
-    } else {
-        // Every non-empty draft verified at the step's full width (one of
-        // two: the drafter's own and its echo width): a device keeps
-        // resources per pass width, and a draft cut short near the end of
-        // the history would otherwise add a width — and its share of device
-        // memory — for each length it happened to have. The padding rows are computed, never read, and rolled off
-        // with the rejected tail below.
-        // Not for a recurrent cache: a padding row would step its state too,
-        // and every verify that padded would have to be run again.
-        let real = input.len();
-        let width = 1 + room;
-        if real > 1 && real < width && checkpoint.is_none() {
-            input.resize(width, current);
-        }
-        ran = input.len();
-        // A solo verify whose sampler the device can run samples each row
-        // where its logits are and reads back a token or a few candidates a
-        // row (`ModelForward::forward_verify_sampled`): the greedy token, or
-        // the `top_k` a sampled step looks at. Only where the sampler is the
-        // same at every row but for its position — no repeat penalty, whose
-        // window moves with each accepted token — and needs nothing else of
-        // the logits.
-        let device_top_k = sampler.device_top_k();
-        let sampled_on_device = batch.is_none()
-            && sampler.repeat_penalty() == 1.0
-            && !sampler.needs_host_logits()
-            && (sampler.is_greedy() || device_top_k > 0)
-            && input.len() <= crate::engine::arch::MAX_VERIFY_ROWS;
-        let sampled = if sampled_on_device {
-            let params = crate::engine::arch::GreedySampleParams {
-                recent_tokens: &[],
-                repeat_penalty: 1.0,
-                top_k: if sampler.is_greedy() { 0 } else { device_top_k },
-            };
-            let rows = vec![params; input.len()];
-            model.forward_verify_sampled(cache, &input, start_pos, slot_id, &rows)?
-        } else {
-            None
-        };
-        // A slot in the batch verifies as rows of the batched step, so the
-        // other slots step with it rather than wait for it.
-        let mut rows = match (sampled, batch) {
-            (Some(outcomes), _) => outcomes,
-            (None, Some((batcher, registration))) => batcher
-                .verify(Some(registration), model, cache, &input, start_pos, slot_id)?
-                .into_iter()
-                .map(ForwardOutcome::Logits)
-                .collect(),
-            (None, None) => model
-                .forward_verify(cache, &input, start_pos, slot_id)?
-                .into_iter()
-                .map(ForwardOutcome::Logits)
-                .collect(),
-        };
-        rows.truncate(real);
-        input.truncate(real);
-        rows
-    };
+    let n_rows = input.len();
+    let rows: Vec<ForwardOutcome> =
+        crate::engine::decode_stages::verify_pass(n_rows, || -> Result<_> {
+            Ok(if drafter.verifies_with_states() {
+                let (logits, states) =
+                    model.forward_all_logits_with_states(cache, &input, start_pos, slot_id)?;
+                drafter.observe_states(start_pos, &states);
+                logits.into_iter().map(ForwardOutcome::Logits).collect()
+            } else {
+                // Every non-empty draft verified at the step's full width (one of
+                // two: the drafter's own and its echo width): a device keeps
+                // resources per pass width, and a draft cut short near the end of
+                // the history would otherwise add a width — and its share of device
+                // memory — for each length it happened to have. The padding rows are computed, never read, and rolled off
+                // with the rejected tail below.
+                // Not for a recurrent cache: a padding row would step its state too,
+                // and every verify that padded would have to be run again.
+                let real = input.len();
+                let width = 1 + room;
+                if real > 1 && real < width && checkpoint.is_none() {
+                    input.resize(width, current);
+                }
+                ran = input.len();
+                // A solo verify whose sampler the device can run samples each row
+                // where its logits are and reads back a token or a few candidates a
+                // row (`ModelForward::forward_verify_sampled`): the greedy token, or
+                // the `top_k` a sampled step looks at. Only where the sampler is the
+                // same at every row but for its position — no repeat penalty, whose
+                // window moves with each accepted token — and needs nothing else of
+                // the logits.
+                let device_top_k = sampler.device_top_k();
+                let sampled_on_device = batch.is_none()
+                    && sampler.repeat_penalty() == 1.0
+                    && !sampler.needs_host_logits()
+                    && (sampler.is_greedy() || device_top_k > 0)
+                    && input.len() <= crate::engine::arch::MAX_VERIFY_ROWS;
+                let sampled = if sampled_on_device {
+                    let params = crate::engine::arch::GreedySampleParams {
+                        recent_tokens: &[],
+                        repeat_penalty: 1.0,
+                        top_k: if sampler.is_greedy() { 0 } else { device_top_k },
+                    };
+                    let rows = vec![params; input.len()];
+                    model.forward_verify_sampled(cache, &input, start_pos, slot_id, &rows)?
+                } else {
+                    None
+                };
+                // A slot in the batch verifies as rows of the batched step, so the
+                // other slots step with it rather than wait for it.
+                let mut rows = match (sampled, batch) {
+                    (Some(outcomes), _) => outcomes,
+                    (None, Some((batcher, registration))) => batcher
+                        .verify(Some(registration), model, cache, &input, start_pos, slot_id)?
+                        .into_iter()
+                        .map(ForwardOutcome::Logits)
+                        .collect(),
+                    (None, None) => model
+                        .forward_verify(cache, &input, start_pos, slot_id)?
+                        .into_iter()
+                        .map(ForwardOutcome::Logits)
+                        .collect(),
+                };
+                rows.truncate(real);
+                input.truncate(real);
+                rows
+            })
+        })?;
 
     // Verify with the request's own sampler, row by row. `recent` mirrors
     // what `history` would be as accepted tokens are committed, so the repeat
