@@ -10929,6 +10929,10 @@ pub struct FusedAttentionLayerInput<'a> {
     pub wo: &'a QuantMatrix,
     pub cache: &'a mut crate::engine::kv_cache::LayerCache,
     pub batch_slot: usize,
+    /// The cached positions this token attends, ascending and ending at
+    /// `pos` — a sparse key set picked on the host — or `None` for every
+    /// position up to `pos`.
+    pub selection: Option<&'a [usize]>,
 }
 
 /// What `VulkanBackend::record_ffn_decode` builds once per FFN: the
@@ -11967,6 +11971,11 @@ pub struct FusedAttnInput<'a> {
     /// everything after them (biases, norms, RoPE, the cache write,
     /// attention) and not the matmuls themselves.
     pub projections_ready: bool,
+    /// The positions this token attends, ascending, when they are a
+    /// selection rather than the window — read through a table the split
+    /// kernel addresses as one-position pages. Only where
+    /// [`VulkanBackend::gathers_attention`] holds.
+    pub gathered: Option<&'a [usize]>,
 }
 
 /// [`VulkanBackend::fused_layer`]'s parameters — the union of
@@ -14640,6 +14649,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             attn_outs.push(self.record_fused_attention(
                 &mut cursor,
                 FusedAttnInput {
+                    gathered: None,
                     projections_ready: true,
                     normalize_v: input.normalize_v,
                     attn_gate: input.attn_gate,
@@ -18033,8 +18043,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             wo,
             cache,
             batch_slot,
+            selection,
         } = input;
         if self.q4_k_mmvq {
+            return None;
+        }
+        if let Some(chosen) = selection
+            && !self.gathers_attention(cache, pos, chosen)
+        {
             return None;
         }
         let attn_width = n_head * head_dim;
@@ -18089,6 +18105,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 batch_slot,
                 attn_ts: None,
                 projections_ready: false,
+                gathered: selection,
             },
         );
         // The tail's bind groups, once per (layer, output buffer).
@@ -25364,6 +25381,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             attn_ts,
             projections_ready,
             attn_gate,
+            gathered,
         } = input;
 
         // `pos` is the one field in these cached meta buffers that
@@ -25730,6 +25748,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     reduce_meta_buf,
                     partial_ml,
                     partial_acc,
+                    gather: std::sync::OnceLock::new(),
                 }
             });
             cache.set_attn_dispatch(
@@ -25771,9 +25790,78 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 _pad2: 0,
             }),
         );
+        // A selection is read as one-position pages: the table names each
+        // attended row in order, and the kernel's window is the table.
+        let gather = match (gathered, &dispatch.split) {
+            (Some(chosen), Some(split)) => {
+                let (table, bind_group) = split.gather.get_or_init(|| {
+                    let table = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("orangu-server attention selection table"),
+                        size: (capacity.max(1) as u64) * 4,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let entries = [
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wq_g.output_src().resource(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: BindSrc::Slice(&k_buf, k_off, k_size).resource(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: BindSrc::Slice(&v_buf, v_off, v_size).resource(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: split.partial_ml.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: split.partial_acc.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: split.split_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: table.as_entire_binding(),
+                        },
+                    ];
+                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("orangu-server attention selection bind group"),
+                        layout: self.attn_bind_layout_for(true),
+                        entries: &entries,
+                    });
+                    (table, bind_group)
+                });
+                let rows: Vec<u32> = chosen.iter().map(|&p| p as u32).collect();
+                self.queue
+                    .write_buffer(table, 0, bytemuck::cast_slice(&rows));
+                Some((bind_group.clone(), chosen.len() as u32))
+            }
+            _ => None,
+        };
+        // The positions the split kernel walks: the window's, or the
+        // selection's count.
+        let split_n_pos = gather
+            .as_ref()
+            .map_or((pos - window_start + 1) as u32, |(_, n)| *n);
         if let Some(split) = &dispatch.split {
-            let n_pos = (pos - window_start + 1) as u32;
+            let n_pos = split_n_pos;
             let split_k = self.adaptive_split_k(n_pos);
+            let (meta_window_start, page_base, page_tokens) = if gather.is_some() {
+                (0, 0, 1)
+            } else {
+                (
+                    window_start as u32,
+                    paged.as_ref().map_or(0, |p| p.table_base),
+                    paged.as_ref().map_or(0, |p| p.page_tokens),
+                )
+            };
             self.queue.write_buffer(
                 &split.split_meta_buf,
                 0,
@@ -25781,12 +25869,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     n_head: n_head as u32,
                     n_head_kv: n_head_kv as u32,
                     head_dim: head_dim as u32,
-                    window_start: window_start as u32,
+                    window_start: meta_window_start,
                     n_pos,
                     k_num: split_k,
                     scale,
-                    kv_page_base: paged.as_ref().map_or(0, |p| p.table_base),
-                    kv_page_tokens: paged.as_ref().map_or(0, |p| p.page_tokens),
+                    kv_page_base: page_base,
+                    kv_page_tokens: page_tokens,
                     kv_ring_rows: ring_rows.unwrap_or(0),
                     _pad1: 0,
                     _pad2: 0,
@@ -26274,7 +26362,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let split_pipeline = self.attn_split_pipeline_for(
                 head_dim,
                 group,
-                Self::kv_paging_for(paged.is_some(), ring_rows),
+                Self::kv_paging_for(paged.is_some() || gather.is_some(), ring_rows),
             );
             // GQA groups the query heads of each KV head into one workgroup, so
             // phase-1 covers `n_head_kv` (not `n_head`); phase-2 still merges per
@@ -26286,9 +26374,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             };
             let pass = cursor.pass();
             pass.set_pipeline(&split_pipeline);
-            pass.set_bind_group(0, &split.split_bind_group, &[]);
+            pass.set_bind_group(
+                0,
+                gather
+                    .as_ref()
+                    .map_or(&split.split_bind_group, |(bg, _)| bg),
+                &[],
+            );
             // Must match the `k_num` written into the split/reduce metas above.
-            let split_k = self.adaptive_split_k((pos - window_start + 1) as u32);
+            let split_k = self.adaptive_split_k(split_n_pos);
             pass.dispatch_workgroups(phase1_x, split_k, 1);
             self.op_stamp(pass, "attn.split");
             pass.set_pipeline(&self.attn_split_reduce_pipeline);
@@ -26304,7 +26398,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let use_coop =
                 lanes > 0 && (head_dim as u32).is_multiple_of(lanes) && !use_flash && !use_gqa;
             let coop_lanes = if use_coop { lanes } else { 0 };
-            if !use_flash && !use_gqa {
+            if !use_flash && !use_gqa && gather.is_none() {
                 let k_num = self.attn_split_k;
                 self.capture_push(|| {
                     attn_split_capture_step(
@@ -26451,6 +26545,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let copy = *COPY.get_or_init(|| crate::engine::env::flag_on("ORANGU_COPY_INPUTS"));
         !copy && !Self::capture_active()
+    }
+
+    /// Whether a decode step's attention can read `chosen`, a selection of
+    /// `cache`'s positions ending at this token's `pos`, through the split
+    /// kernel's page table: the rows are this request's own contiguous
+    /// mirror (not the pool's pages, not a ring), split-k is on, and no
+    /// replay capture is open — the capture describes the windowed form.
+    pub fn gathers_attention(
+        &self,
+        cache: &crate::engine::kv_cache::LayerCache,
+        pos: usize,
+        chosen: &[usize],
+    ) -> bool {
+        self.attn_split
+            && !cache.is_pool_backed()
+            && !cache.holds_pages()
+            && cache.ring_rows().is_none()
+            && chosen.last() == Some(&pos)
+            && chosen.windows(2).all(|w| w[0] < w[1])
+            && !Self::capture_active()
     }
 
     /// Whether a raw-replay capture is being recorded on this thread. The
@@ -26882,6 +26996,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let attn_out_buf = self.record_fused_attention(
             cursor,
             FusedAttnInput {
+                gathered: None,
                 projections_ready: false,
                 normalize_v,
                 attn_gate,

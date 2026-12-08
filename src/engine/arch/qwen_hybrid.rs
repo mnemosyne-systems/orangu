@@ -496,8 +496,16 @@ impl FullAttn {
         // (`VulkanBackend::fused_attention_layer`). The host sequence
         // below is what it replaces, and what runs when the device
         // declines.
+        // A selected key set rides along as the step's gather table.
+        let gathered = match selection {
+            None => Some(None),
+            Some([chosen]) if crate::engine::env::flag_on_unless_disabled("ORANGU_ATTN_GATHER") => {
+                Some(Some(chosen.as_slice()))
+            }
+            Some(_) => None,
+        };
         if n_tokens == 1
-            && selection.is_none()
+            && let Some(gathered) = gathered
             && crate::engine::env::flag_on_unless_disabled("ORANGU_FUSED_ATTN_LAYER")
             && let Some(vulkan) = backend.as_wgpu_on(self.wo.device())
         {
@@ -522,6 +530,7 @@ impl FullAttn {
                         wo: &self.wo,
                         cache: &mut cache.layers[self.cache_index],
                         batch_slot: slot,
+                        selection: gathered,
                     },
                 )
             });
@@ -3525,6 +3534,7 @@ impl<F: HybridFfn> Trunk<F> {
                                 wo: &a.wo,
                                 cache: &mut cache.layers[a.cache_index],
                                 batch_slot: slot_id,
+                                selection: None,
                             },
                             Some(&w.post_attention_norm),
                         );

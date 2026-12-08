@@ -4980,6 +4980,19 @@ pub fn speculation_enabled() -> bool {
     speculative_config().is_some()
 }
 
+/// Whether a request on `model` verifies drafts — the condition each
+/// request applies (speculation on, and for a model with recurrent layers,
+/// [`spec_recurrent`] with a cache that rolls back), asked before any
+/// request so start-up can time the passes decode will run.
+pub fn verifies_drafts(model: &dyn ModelForward) -> bool {
+    if !speculation_enabled() || NO_VERIFY.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let cache = model.new_kv_cache(1);
+    !cache.has_recurrent()
+        || (spec_recurrent(model, model.mtp_state_width().is_some()) && cache.can_roll_back())
+}
+
 fn trace_tokens() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::engine::env::flag_on("ORANGU_TRACE_TOKENS"))

@@ -88,7 +88,7 @@ pub fn seconds_per_token_unless(
     steps: usize,
     give_up_above: f64,
 ) -> Option<f64> {
-    let times = step_times(model, warmup, steps, give_up_above)?;
+    let times = step_times(model, 1, warmup, steps, give_up_above)?;
     Some(times[times.len() / 2])
 }
 
@@ -102,23 +102,34 @@ pub fn seconds_per_token_unless(
 /// medians, and two kernels a few percent apart read as a tie. The fastest
 /// step is the one it missed.
 pub fn fastest_step_seconds(model: &Arc<dyn ModelForward>) -> Option<f64> {
-    let times = step_times(model, WARMUP, STEPS, f64::INFINITY)?;
+    let times = step_times(model, 1, WARMUP, STEPS, f64::INFINITY)?;
     times.first().copied()
 }
 
-/// The timed steps behind [`seconds_per_token_unless`] and
-/// [`fastest_step_seconds`], sorted, fastest first.
+/// [`fastest_step_seconds`] for a pass of `width` tokens at a time — the
+/// shape of a verify, which runs the same narrow kernels as a step but
+/// over several rows.
+pub fn fastest_pass_seconds(model: &Arc<dyn ModelForward>, width: usize) -> Option<f64> {
+    let times = step_times(model, width.max(1), WARMUP, STEPS, f64::INFINITY)?;
+    times.first().copied()
+}
+
+/// The timed passes of `width` tokens behind [`seconds_per_token_unless`],
+/// [`fastest_step_seconds`] and [`fastest_pass_seconds`], sorted, fastest
+/// first.
 fn step_times(
     model: &Arc<dyn ModelForward>,
+    width: usize,
     warmup: usize,
     steps: usize,
     give_up_above: f64,
 ) -> Option<Vec<f64>> {
     let (warmup_steps, timed) = (warmup, steps.max(1));
     let cap = warmup_steps.max(WARMUP_CAP);
-    let mut cache = model.new_kv_cache(cap + timed + 1);
+    let mut cache = model.new_kv_cache((cap + timed) * width + 1);
     // A token every vocabulary has; its value does not change the cost.
     let token = 1u32.min(model.config().n_vocab.saturating_sub(1) as u32);
+    let tokens = vec![token; width];
     // **Warm until the step time stops falling, not for a fixed count.** A
     // discrete card idles at a low clock and ramps under the probe's own
     // load, so a fixed warm-up times whatever the governor happened to have
@@ -135,12 +146,14 @@ fn step_times(
     let mut best = f64::INFINITY;
     let mut steady = 0usize;
     let mut pos = 0usize;
-    while pos < cap {
+    let mut passes = 0usize;
+    while passes < cap {
         let started = Instant::now();
-        model.forward(&mut cache, &[token], pos, 0).ok()?;
+        model.forward(&mut cache, &tokens, pos, 0).ok()?;
         let took = started.elapsed().as_secs_f64();
-        pos += 1;
-        if pos >= warmup_steps {
+        pos += width;
+        passes += 1;
+        if passes >= warmup_steps {
             if took < best * (1.0 - SETTLE) {
                 steady = 0;
             } else {
@@ -153,9 +166,11 @@ fn step_times(
         best = best.min(took);
     }
     let mut times = Vec::with_capacity(timed);
-    for pos in pos..pos + timed {
+    for pass in 0..timed {
         let started = Instant::now();
-        model.forward(&mut cache, &[token], pos, 0).ok()?;
+        model
+            .forward(&mut cache, &tokens, pos + pass * width, 0)
+            .ok()?;
         times.push(started.elapsed().as_secs_f64());
         if times.iter().filter(|&&t| t > give_up_above).count() >= 2 {
             break;

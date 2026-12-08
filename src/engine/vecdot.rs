@@ -3856,6 +3856,59 @@ unsafe fn dot_k_rows_avx2(
                     for j in 0..SUBS {
                         let b = s * SUBS + j;
                         let xb = b * MM_TILE * 32;
+                        // `Q4_K`/`Q5_K` rows: unsigned weights (`0..=31`)
+                        // and one scale for both halves of a block. The
+                        // weights need no sign transfer, and the two
+                        // halves' `i16` pair sums add before the one
+                        // `vpmaddwd` that widens and scales them: each is
+                        // at most 2 · 31 · 127, two at most 15 748, so the
+                        // `i16` add is exact and the `i32` sums are the
+                        // two-step form's.
+                        if mins {
+                            // Safety (the block): as below — 32-byte loads
+                            // inside a pair's 64 of block `b` and the tile,
+                            // and one `[i16; 16]` scale vector per pair.
+                            unsafe {
+                                let mut w = [[_mm256_setzero_si256(); 2]; 2];
+                                let mut sv = [_mm256_setzero_si256(); 2];
+                                for pi in 0..2 {
+                                    let p = quad * 2 + pi;
+                                    let base = wq.as_ptr().add((p * n_block + b) * 64);
+                                    w[pi][0] = _mm256_loadu_si256(base as *const __m256i);
+                                    w[pi][1] = _mm256_loadu_si256(base.add(32) as *const __m256i);
+                                    sv[pi] = _mm256_loadu_si256(
+                                        scv[p * n_block + b].as_ptr() as *const __m256i
+                                    );
+                                }
+                                for qi in 0..2 {
+                                    let tp = token_half * 2 + qi;
+                                    let xp = qtile.as_ptr().add(xb + tp * 64);
+                                    let x0 = _mm256_loadu_si256(xp as *const __m256i);
+                                    let x1 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+                                    let s0 = _mm256_shuffle_epi32(x0, 0b01_00_11_10);
+                                    let s1 = _mm256_shuffle_epi32(x1, 0b01_00_11_10);
+                                    for pi in 0..2 {
+                                        let direct = _mm256_madd_epi16(
+                                            _mm256_add_epi16(
+                                                _mm256_maddubs_epi16(w[pi][0], x0),
+                                                _mm256_maddubs_epi16(w[pi][1], x1),
+                                            ),
+                                            sv[pi],
+                                        );
+                                        let cross = _mm256_madd_epi16(
+                                            _mm256_add_epi16(
+                                                _mm256_maddubs_epi16(w[pi][0], s0),
+                                                _mm256_maddubs_epi16(w[pi][1], s1),
+                                            ),
+                                            sv[pi],
+                                        );
+                                        iacc[pi][qi][0] = _mm256_add_epi32(iacc[pi][qi][0], direct);
+                                        iacc[pi][qi][1] = _mm256_add_epi32(iacc[pi][qi][1], cross);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         for half in 0..2 {
                             let g = if groups == 2 { b * 2 + half } else { b };
                             // Safety (the block): every load is 32 bytes
@@ -11085,6 +11138,7 @@ mod tests {
     ) -> (Vec<u8>, Vec<f32>, usize) {
         let (block_bytes, block_elems) = match ggml_type {
             GGML_TYPE_Q4_K => (144, 256),
+            GGML_TYPE_Q5_K => (176, 256),   // 2 + 2 + 12 + 32 + 128
             GGML_TYPE_IQ4_XS => (136, 256), // 2 + 2 + 4 + 128
             GGML_TYPE_IQ3_S => (110, 256),  // 2 + 64 + 8 + 32 + 4
             GGML_TYPE_PQ2_0 => (34, 128),
@@ -11095,7 +11149,7 @@ mod tests {
         let mut raw = pseudo_bytes(row_bytes * out_dim, seed);
         for (i, block) in raw.chunks_exact_mut(block_bytes).enumerate() {
             match ggml_type {
-                GGML_TYPE_Q4_K => {
+                GGML_TYPE_Q4_K | GGML_TYPE_Q5_K => {
                     block[0..2].copy_from_slice(&[0x00, 0x30]); // d = 0.125
                     block[2..4].copy_from_slice(&[0x00, 0x2c]); // dmin = 0.0625
                 }
@@ -11334,7 +11388,12 @@ mod tests {
         if !smmla {
             eprintln!("no K-quant tile on this core; the portable form alone is checked");
         }
-        for ggml_type in [GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS] {
+        for ggml_type in [
+            GGML_TYPE_Q4_K,
+            GGML_TYPE_Q5_K,
+            GGML_TYPE_Q6_K,
+            GGML_TYPE_IQ4_XS,
+        ] {
             for (in_dim, n_tokens) in [(256usize, 7usize), (2048, 4), (1024, 13)] {
                 // Two quads, so the per-task row loop runs more than once.
                 let out_dim = 2 * ROW_QUAD;
@@ -11384,6 +11443,54 @@ mod tests {
                 // And not trivially: the rows produce something.
                 assert!(expect.iter().any(|v| *v != 0.0));
             }
+        }
+    }
+
+    /// The `AVX2` tile adds the two halves of a `Q4_K`/`Q5_K` block in
+    /// `i16` before widening. At the widest weights (`Q5_K`, every quant
+    /// 31) against activations that all quantize to +127 or all to -127,
+    /// each lane holds its largest sum, and the tile must still be the
+    /// pair kernel's to the bit.
+    #[test]
+    fn the_widest_q5_k_rows_do_not_overflow_the_tile() {
+        let (in_dim, n_tokens, out_dim) = (512usize, 9usize, 2 * ROW_QUAD);
+        let (mut raw, _, row_bytes) = k_fixture(GGML_TYPE_Q5_K, in_dim, out_dim, n_tokens, 31);
+        for block in raw.as_chunks_mut::<176>().0 {
+            // High-bit plane and nibbles all set: every quant is 31.
+            block[16..].fill(0xFF);
+        }
+        let mut rows: Vec<KRow> = (0..out_dim).map(|_| KRow::new()).collect();
+        for (o, row) in rows.iter_mut().enumerate() {
+            unpack_k_row(
+                GGML_TYPE_Q5_K,
+                &raw[o * row_bytes..(o + 1) * row_bytes],
+                in_dim,
+                row,
+            );
+        }
+        assert!(rows.iter().all(|r| r.q.iter().all(|&q| q == 31)));
+        for sign in [1.0f32, -1.0] {
+            let x = vec![sign; in_dim * n_tokens];
+            let acts = ActQ8K::quantize(&x, in_dim, n_tokens);
+            let mut expect = vec![0f32; out_dim * n_tokens];
+            for (pair, dst) in expect.chunks_mut(2 * n_tokens).enumerate() {
+                let (e0, e1) = dst.split_at_mut(n_tokens);
+                dot_k_pair(&rows[pair * 2], &rows[pair * 2 + 1], &acts, e0, e1);
+            }
+            let mm = ActQ8Mm::quantize(&x, in_dim, n_tokens);
+            let refs: Vec<&KRow> = rows.iter().collect();
+            let mut got = vec![0f32; out_dim * n_tokens];
+            {
+                let mut outs: Vec<&mut [f32]> = got.chunks_mut(n_tokens).collect();
+                dot_k_rows_tiles(&refs, &mm, 0..mm.n_tiles(), &mut outs);
+            }
+            assert!(
+                got.iter()
+                    .zip(&expect)
+                    .all(|(g, e)| g.to_bits() == e.to_bits()),
+                "sign {sign}: tile {got:?} != pair {expect:?}"
+            );
+            assert!(expect.iter().any(|v| *v != 0.0));
         }
     }
 

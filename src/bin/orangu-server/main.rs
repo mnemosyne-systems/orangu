@@ -4240,11 +4240,16 @@ fn gate(configured: bool) -> &'static str {
 /// and kept for later starts of this build on this device and file
 /// (`engine::probe_cache`). The integer dot keeps a tie.
 fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) {
-    /// How close the float kernels must be for the integer dot to keep it: two
-    /// kernels this close are one result, and each rounds differently, so a
-    /// choice that flipped between them would change a build's replies for
-    /// nothing.
-    const TIE: f64 = 1.02;
+    /// How close the float kernels must be for the integer GEMM to keep a
+    /// prompt: two kernels this close are one result, and each rounds
+    /// differently, so a choice that flipped between them would change a
+    /// build's replies for nothing.
+    const PROMPT_TIE: f64 = 1.02;
+    /// The same for the decode kernels, narrower: the probe ranks the
+    /// families as served decode does, but its gap is a fraction of the
+    /// served one, so a wider margin keeps a slower integer dot on a model
+    /// where the two time close.
+    const DECODE_TIE: f64 = 1.01;
     let Some(vulkan) = model.vulkan_backend() else {
         return;
     };
@@ -4253,11 +4258,18 @@ fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) 
     }
     let key = engine::backend::tuning_profile::device_key()
         .and_then(|device| engine::probe_cache::key(device, path));
+    /// The rows of the verify pass a decode that drafts is timed on beside
+    /// its one-token step: the narrow kernels the choice switches serve
+    /// both, and the two can rank the families differently.
+    const VERIFY_WIDTH: usize = 4;
+    let verifies = engine::generate::verifies_drafts(model.as_ref());
     /// One kernel-family choice: its probe-cache name, the log's name for
     /// it, whether it may be chosen, how to set it and how to time it.
     struct Choice<'a> {
         what: &'static str,
         layer: &'static str,
+        /// How much slower the integer dot may time and still be kept.
+        tie: f64,
         tunable: bool,
         set: &'a dyn Fn(bool),
         time: &'a dyn Fn() -> Option<f64>,
@@ -4266,14 +4278,30 @@ fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) 
         Choice {
             what: "i8",
             layer: "decode kernels",
+            tie: DECODE_TIE,
             tunable: vulkan.integer_dot_decode_tunable(),
             set: &|on| vulkan.set_integer_dot_decode(on),
             // The fastest step, not the median: see `fastest_step_seconds`.
-            time: &|| engine::decode_backend::fastest_step_seconds(model),
+            // A model that verifies drafts adds its fastest verify-shaped
+            // pass, so a family that ties on one row and loses on several
+            // is not chosen on the tie.
+            time: &|| {
+                let step = engine::decode_backend::fastest_step_seconds(model)?;
+                if !verifies {
+                    return Some(step);
+                }
+                // A model with no multi-row forward (prompt lookup is
+                // turned off for it later in start-up) is timed on its step.
+                Some(
+                    step + engine::decode_backend::fastest_pass_seconds(model, VERIFY_WIDTH)
+                        .unwrap_or(0.0),
+                )
+            },
         },
         Choice {
             what: "mmq",
             layer: "prompt kernels",
+            tie: PROMPT_TIE,
             tunable: vulkan.integer_dot_prefill_tunable(),
             set: &|on| vulkan.set_integer_dot_prefill(on),
             // The integer-dot GEMM's own token tile, not the narrow probe's
@@ -4284,6 +4312,7 @@ fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) 
     for Choice {
         what,
         layer,
+        tie,
         tunable,
         set,
         time,
@@ -4312,7 +4341,7 @@ fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) 
             set(true);
             continue;
         }
-        let on = on_s <= off_s * TIE;
+        let on = on_s <= off_s * tie;
         set(on);
         if let Some(k) = key.as_deref() {
             engine::probe_cache::keep_choice(what, k, on, on_s, off_s);
@@ -4322,7 +4351,9 @@ fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) 
             if on { "integer dot" } else { "float" }.to_string(),
             format!(
                 "{} took {:.1} ms on the integer dot, {:.1} ms on the float kernels",
-                if what == "i8" {
+                if what == "i8" && verifies {
+                    "a one-token decode step and a 4-token verify pass"
+                } else if what == "i8" {
                     "a one-token decode step"
                 } else {
                     "a prompt pass"

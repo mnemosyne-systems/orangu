@@ -985,6 +985,11 @@ pub struct AttnSplitDispatch {
     /// Only read by the replay path.
     pub partial_ml: wgpu::Buffer,
     pub partial_acc: wgpu::Buffer,
+    /// Phase 1 over a selection of positions rather than the window: the
+    /// table of the positions (as many as the layer has rows) and the
+    /// bind group that reads the rows through it. Built on the first step
+    /// that attends a selection.
+    pub gather: std::sync::OnceLock<(wgpu::Buffer, wgpu::BindGroup)>,
 }
 
 /// One cached `f32 -> f16` cast dispatch (`VulkanBackend::kv_cast_pipeline`)
@@ -2791,6 +2796,12 @@ impl LayerCache {
         }
         self.derived = derived;
         &self.derived.rows[..n_rows * width]
+    }
+
+    /// Whether this layer's rows live in pool pages rather than its own
+    /// buffers.
+    pub fn holds_pages(&self) -> bool {
+        self.paged.is_some()
     }
 
     /// The key vector at cached position `pos` for KV head `kv_head`
