@@ -4822,7 +4822,11 @@ with a clear message if its variable is unset when the test is run
 `http::mod` assembles the router and shared `AppState` (model, scheduler
 handle, config, workspace root, start time); `http::openai` and
 `http::native` hold the OpenAI-compatible and native handlers respectively;
-`http::files` holds the file-lifecycle API (see the next section);
+`http::responses` translates a Responses API request into a `/v1/messages`
+one, runs it with `http::anthropic::start` and `drive`, and writes the
+reply's pieces back as output items and their stream events
+(`responses::items::Items`), keeping stored responses as JSON files under
+`api_data/responses` (`responses::store`); `http::files` holds the file-lifecycle API (see the next section);
 `/v1/shutdown` lives in `http::mod` itself since it's neither. Ctrl+C,
 `SIGINT`, and `POST /v1/shutdown` all converge on the same shutdown path via
 `tokio::select!`, mirroring `orangu-coordinator`'s own pattern. What that

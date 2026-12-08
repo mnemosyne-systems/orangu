@@ -27,6 +27,7 @@ pub mod native;
 pub mod openai;
 pub mod peer;
 pub mod public_net;
+pub mod responses;
 pub mod videos;
 
 use crate::engine::backend::Backend;
@@ -128,7 +129,8 @@ const OPEN_PATHS: &[&str] = &["/health", "/ready"];
 const OPEN_WHILE_WORKING: &[&str] = &["/health", "/ready", "/metrics", "/v1/workers"];
 
 /// The requests a node on a workers channel may serve elsewhere: the ones
-/// that run the model.
+/// that run the model. `/v1/responses` is not one: the node that serves it
+/// keeps the response, and a later `previous_response_id` must find it.
 const ROUTED: &[&str] = &[
     "/completion",
     "/infill",
@@ -588,6 +590,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/models/{id}", get(openai::retrieve_model))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/completions", post(openai::completions))
+        .route(
+            "/v1/responses",
+            post(responses::create).layer(axum::extract::DefaultBodyLimit::max(
+                anthropic::REQUEST_BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/v1/responses/{id}",
+            get(responses::retrieve).delete(responses::delete),
+        )
+        .route(
+            "/v1/responses/{id}/input_items",
+            get(responses::input_items),
+        )
         // Anthropic's own request limit, for conversations carrying
         // documents and pictures inline.
         .route(

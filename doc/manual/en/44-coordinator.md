@@ -396,8 +396,8 @@ the first one pays the same cold start as any other request.
   `code: "context_length_exceeded"`, so a client that shortens its prompt on
   a `400` can do the same here; a server out of room is `overloaded_error`
   (`503`), and a swap that fails is `coordinator_error` (`502`). On the
-  Messages API (`/v1/messages`) the same failure is that API's own
-  `event: error`. Any client can also read the same progress from
+  Messages API (`/v1/messages`) and the Responses API (`/v1/responses`) the
+  same failure is that API's own `event: error`. Any client can also read the same progress from
   `GET /v1/coordinator` under `activating`.
 - **Crash recovery**: a profile whose `orangu-server` has stopped — it lost
   its GPU device to a driver reset (see the Server chapter), was OOM-killed,

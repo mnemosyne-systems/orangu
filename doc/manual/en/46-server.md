@@ -4,7 +4,7 @@
 
 `orangu-server` loads a GGUF model and serves an OpenAI-compatible HTTP
 API — both the OpenAI-compatible endpoints (`/v1/chat/completions`,
-`/v1/completions`, `/v1/embeddings`, `/v1/models`) and its own
+`/v1/responses`, `/v1/completions`, `/v1/embeddings`, `/v1/models`) and its own
 native ones (`/health`, `/props`, `/slots`, `/metrics`, `/completion`,
 `/tokenize`, `/detokenize`, `/embedding`, `/apply-template`). Every one of
 them is documented, field by field, in the _HTTP endpoints_ chapter.
