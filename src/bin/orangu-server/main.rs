@@ -3227,7 +3227,7 @@ fn prepare(args: Args) -> Result<Prepared> {
                     &path,
                     model.as_ref(),
                     &backend,
-                    draft_tokens(conf.draft_tokens),
+                    head_draft_tokens(model.as_ref(), &conf),
                 )?;
                 // Same probe, same reason as the draft-model pair below:
                 // verification is one multi-position forward, and an
@@ -3872,6 +3872,17 @@ fn listener_fd(listener: &tokio::net::TcpListener) -> i32 {
 /// overridden for one run by `ORANGU_SPEC_DRAFT` — the variable the
 /// prompt-lookup path already used, kept so a sweep of drafting depth reads
 /// the same whichever drafter is in play.
+/// How many tokens a model's own head drafts: [`draft_tokens`] where
+/// `ORANGU_SPEC_DRAFT` or the file sets it, the model's preferred length
+/// (`ModelForward::head_draft_tokens`) otherwise.
+fn head_draft_tokens(model: &dyn ModelForward, conf: &ServerConfiguration) -> usize {
+    let set = conf.draft_tokens_set || std::env::var_os("ORANGU_SPEC_DRAFT").is_some();
+    match model.head_draft_tokens() {
+        Some(n) if !set => n,
+        _ => draft_tokens(conf.draft_tokens),
+    }
+}
+
 fn draft_tokens(configured: usize) -> usize {
     std::env::var("ORANGU_SPEC_DRAFT")
         .ok()

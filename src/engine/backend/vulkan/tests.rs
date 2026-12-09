@@ -13826,6 +13826,160 @@ fn fused_recurrent_layer_check(ggml_type: u32) {
     }
 }
 
+/// A verify's rows through `recurrent_rows_from_host` give what the same
+/// tokens give one at a time through `fused_recurrent_layer` — the outputs
+/// and the state after the last row — and the state kept behind the first
+/// row is the state one step leaves, which is what a rollback restores.
+#[test]
+fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
+    let _gpu_lock = super::gpu_test_lock();
+    let Some(vulkan) = shared_vulkan() else {
+        eprintln!("{NO_GPU_SKIP}");
+        return;
+    };
+    if vulkan.q4_k_mmvq {
+        eprintln!("skipping: ORANGU_Q4K_MMVQ selects the unfused fallback path");
+        return;
+    }
+    use crate::engine::backend::vulkan::RecurrentLayerInput;
+    use crate::engine::kv_cache::{DeviceStateAccess, DeviceStateMirror, Fresh};
+
+    let (n_k, n_v, hd) = (2usize, 8usize, 128usize);
+    let key_dim = n_k * hd;
+    let value_dim = n_v * hd;
+    let conv_channels = 2 * key_dim + value_dim;
+    let d_conv = 4usize;
+    let n_embd = 1024usize;
+    let n_rows = 3usize;
+    let eps = 1e-6f32;
+    let mut seed = 0x0DD5_u64;
+    let matrix = |in_dim: usize, out_dim: usize, seed: &mut u64| {
+        let mut bytes = Vec::new();
+        for _ in 0..out_dim {
+            for _ in 0..(in_dim / block_elems(GGML_TYPE_Q4_K)) {
+                bytes.extend(build_block(GGML_TYPE_Q4_K, seed));
+            }
+        }
+        test_quant_matrix(&bytes, GGML_TYPE_Q4_K, in_dim, out_dim)
+    };
+    let wqkv = matrix(n_embd, conv_channels, &mut seed);
+    let wgate = matrix(n_embd, value_dim, &mut seed);
+    let wbeta = matrix(n_embd, n_v, &mut seed);
+    let walpha = matrix(n_embd, n_v, &mut seed);
+    let ssm_out = matrix(value_dim, n_embd, &mut seed);
+    let mut rnd = |scale: f32| (next_byte(&mut seed) as f32 - 128.0) / 128.0 * scale;
+    let ssm_norm: Vec<f32> = (0..hd).map(|_| 1.0 + rnd(0.3)).collect();
+    let conv_kernel: Vec<f32> = (0..conv_channels * d_conv).map(|_| rnd(0.5)).collect();
+    let dt_bias: Vec<f32> = (0..n_v).map(|_| rnd(1.0)).collect();
+    let ssm_a: Vec<f32> = (0..n_v).map(|_| -0.5 - rnd(0.4).abs()).collect();
+    let state0: Vec<f32> = (0..n_v * hd * hd).map(|_| rnd(0.05)).collect();
+    let conv0: Vec<f32> = (0..conv_channels * (d_conv - 1))
+        .map(|_| rnd(0.5))
+        .collect();
+    let rows: Vec<f32> = (0..n_rows * n_embd).map(|_| rnd(1.0)).collect();
+
+    struct Seq {
+        state: Vec<f32>,
+        conv: Vec<f32>,
+        mirror: Option<Box<dyn DeviceStateMirror>>,
+        fresh: Fresh,
+    }
+    let new_seq = || Seq {
+        state: state0.clone(),
+        conv: conv0.clone(),
+        mirror: None,
+        fresh: Fresh::Host,
+    };
+    // A macro rather than a closure: the input borrows both the sequence
+    // and the rows for as long as the call that takes it.
+    macro_rules! input {
+        ($seq:expr, $normed:expr) => {
+            RecurrentLayerInput {
+                normed: $normed,
+                qkv_rotation: None,
+                ba_rotation: None,
+                wqkv: &wqkv,
+                wgate: &wgate,
+                wbeta: &wbeta,
+                walpha: &walpha,
+                conv_kernel: &conv_kernel,
+                d_conv,
+                dt_bias: &dt_bias,
+                ssm_a: &ssm_a,
+                state: DeviceStateAccess {
+                    host: &mut $seq.state,
+                    conv: &mut $seq.conv,
+                    mirror: &mut $seq.mirror,
+                    fresh: &mut $seq.fresh,
+                },
+                ssm_norm: &ssm_norm,
+                eps,
+                sigmoid_gate: true,
+                grouped: false,
+                n_k,
+                n_v,
+                head_dim: hd,
+                out_rotation: None,
+                ssm_out: &ssm_out,
+                batch_slot: 0,
+            }
+        };
+    }
+    let download = |seq: &Seq| {
+        let mut state = vec![0f32; seq.state.len()];
+        let mut conv = vec![0f32; seq.conv.len()];
+        seq.mirror
+            .as_ref()
+            .expect("a mirror after a device step")
+            .download(&mut state, &mut conv);
+        (state, conv)
+    };
+    let close = |what: &str, want: &[f32], got: &[f32], rel: f32, floor: f32| {
+        assert_eq!(want.len(), got.len(), "{what}: length");
+        for (i, (a, b)) in want.iter().zip(got).enumerate() {
+            assert!(
+                (a - b).abs() <= rel * a.abs().max(floor),
+                "{what} {i}: one row at a time {a}, rows {b}"
+            );
+        }
+    };
+
+    // One token at a time, the state after the first kept aside.
+    let mut steps = new_seq();
+    let mut want = Vec::new();
+    let mut after_first = None;
+    for t in 0..n_rows {
+        let normed = &rows[t * n_embd..(t + 1) * n_embd];
+        let out = vulkan
+            .fused_recurrent_layer(input!(steps, normed))
+            .expect("the device takes this shape");
+        want.extend(out);
+        if t == 0 {
+            after_first = Some(download(&steps));
+        }
+    }
+    let (want_state, want_conv) = download(&steps);
+
+    let mut batch = new_seq();
+    let got = vulkan
+        .recurrent_rows_from_host(&rows, n_rows, true, input!(batch, &[]))
+        .expect("the device takes these rows");
+    assert_eq!(batch.fresh, Fresh::Device);
+    close("output", &want, &got, 6e-2, 1.0);
+    let (state, conv) = download(&batch);
+    close("state", &want_state, &state, 1e-2, 1e-2);
+    close("conv history", &want_conv, &conv, 1e-2, 1e-2);
+
+    assert!(
+        batch.mirror.as_ref().unwrap().restore_row(0),
+        "the state behind the first row is kept"
+    );
+    let (state, conv) = download(&batch);
+    let (first_state, first_conv) = after_first.unwrap();
+    close("state behind row 0", &first_state, &state, 1e-2, 1e-2);
+    close("conv history behind row 0", &first_conv, &conv, 1e-2, 1e-2);
+}
+
 /// The SwiGLU form with a Hadamard-folded `down`: the intermediate is
 /// rotated on the device before the down projection, and must match the
 /// CPU sequence that rotates it with `hadamard::Rotation::apply` — at one

@@ -941,10 +941,6 @@ pub struct VulkanBackend {
             (wgpu::Buffer, wgpu::BindGroup),
         >,
     >,
-    /// [`Self::hc_mix_prefill`]'s collapsed-rows buffer, metas and bind
-    /// groups, per (down-and-inject, up, token count).
-    #[allow(clippy::type_complexity)]
-    hc_mix_prefill_cache: Mutex<HashMap<((usize, usize), (usize, usize), usize), Arc<HcMixRows>>>,
     /// `vulkan_shaders::shader_source_hadamard`, one per block size, built
     /// on first use. See [`Self::record_hadamard`].
     hadamard_pipelines: Mutex<HashMap<u32, wgpu::ComputePipeline>>,
@@ -6500,7 +6496,6 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             ffn_decode_bind_groups: Mutex::new(HashMap::new()),
             gated_delta_resources: Mutex::new(HashMap::new()),
             fused_ffn_activation_cache: Mutex::new(HashMap::new()),
-            hc_mix_prefill_cache: Mutex::new(HashMap::new()),
             hadamard_pipelines: Mutex::new(HashMap::new()),
             hadamard_q8_pipelines: Mutex::new(HashMap::new()),
             hadamard_signs: Mutex::new(HashMap::new()),
@@ -11424,16 +11419,16 @@ struct PendingReadback {
     keep: usize,
 }
 
-/// [`VulkanBackend::hc_mix_prefill`]'s resources for one (mixer, width):
-/// the collapsed rows and the two kernels' bind groups, with the op regions
-/// they were built against so a moved region rebuilds them.
+/// [`VulkanBackend::hc_mix_prefill`]'s resources for one call: the
+/// collapsed rows and the two kernels' bind groups. Built per call rather
+/// than kept: they are sized by the stripe's width, and kept per mixer and
+/// width they would hold device memory for every width a prompt ever had.
 struct HcMixRows {
     mixed: wgpu::Buffer,
     _low_meta: wgpu::Buffer,
     _gate_meta: wgpu::Buffer,
     low: wgpu::BindGroup,
     gate: wgpu::BindGroup,
-    regions: [(wgpu::Buffer, u64); 4],
 }
 
 /// [`VulkanBackend::conv_gather_matmul`]'s operands: the feature map
@@ -19462,6 +19457,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// state behind every row but the last is kept on the mirror
     /// (`DeviceStateMirror::restore_row`).
     ///
+    /// An empty `attn_norm` takes `x`'s rows as they are: a caller whose
+    /// rows arrive already normed.
+    ///
     /// `others` are further sequences whose rows follow these in `x` — a
     /// batched step's other slots, each with its own state: the projections
     /// still run once over every row, and each sequence's conv step and
@@ -19516,7 +19514,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let key_dim = n_k * hd;
         let value_dim = n_v * hd;
         let conv_channels = 2 * key_dim + value_dim;
-        if attn_norm.len() != n_embd
+        if (!attn_norm.is_empty() && attn_norm.len() != n_embd)
             || wqkv.out_dim != conv_channels
             || [wgate, wbeta, walpha].iter().any(|w| w.in_dim != n_embd)
             || wgate.out_dim != value_dim
@@ -19640,14 +19638,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             .collect();
         let row_elems = total_rows * n_embd;
         let normed = self.scratch_buffer(row_elems);
-        let norm_w = self.upload_new(attn_norm);
-        let meta_embd = self.elem_meta_buffer(n_embd as u32, eps);
-        let bg_norm = self.elem4_bind_group(
-            BindSrc::Slice(x.0, x.1, (row_elems as u64) * 4),
-            &norm_w,
-            &normed,
-            &meta_embd,
-        );
+        let bg_norm = (!attn_norm.is_empty()).then(|| {
+            let norm_w = self.upload_new(attn_norm);
+            let meta_embd = self.elem_meta_buffer(n_embd as u32, eps);
+            self.elem4_bind_group(
+                BindSrc::Slice(x.0, x.1, (row_elems as u64) * 4),
+                &norm_w,
+                &normed,
+                &meta_embd,
+            )
+        });
         let stage = projections
             .iter()
             .any(|w| self.mmq_for(w, total_rows))
@@ -19720,15 +19720,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let (mut encoder, grouped_enc) =
             self.take_prefill_encoder("orangu-server recurrent rows encoder");
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("orangu-server recurrent rows norm pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(self.rmsnorm_rows_for(n_embd));
-            pass.set_bind_group(0, &bg_norm, &[]);
-            pass.dispatch_workgroups(total_rows as u32, 1, 1);
-            self.op_stamp(&mut pass, "rr.norm");
+        match &bg_norm {
+            Some(bg_norm) => {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("orangu-server recurrent rows norm pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(self.rmsnorm_rows_for(n_embd));
+                pass.set_bind_group(0, bg_norm, &[]);
+                pass.dispatch_workgroups(total_rows as u32, 1, 1);
+                self.op_stamp(&mut pass, "rr.norm");
+            }
+            None => encoder.copy_buffer_to_buffer(x.0, x.1, &normed, 0, (row_elems as u64) * 4),
         }
         // The float kernels read their entry's own input region.
         for (w, g) in projections.iter().zip(&guards) {
@@ -19812,6 +19815,77 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     .store(n - 1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        Some(out)
+    }
+
+    /// A recurrent layer over `n_rows` host rows that arrive already normed
+    /// (`[n_rows, n_embd]`), `ssm_out` included: [`Self::record_recurrent_rows`]
+    /// with the rows uploaded first and `ssm_out` recorded over its gated
+    /// rows, then one submission and the result `[n_rows, n_embd]` read back.
+    /// For a model that keeps its residual stream on the host between
+    /// layers, whose verify would otherwise take a prompt's host path. With
+    /// `keep_rows` the state behind every row is kept for a rollback, as
+    /// there. `None`, with nothing submitted, where the device declines.
+    pub fn recurrent_rows_from_host(
+        &self,
+        normed: &[f32],
+        n_rows: usize,
+        keep_rows: bool,
+        input: RecurrentLayerInput<'_>,
+    ) -> Option<Vec<f32>> {
+        let ssm_out = input.ssm_out;
+        let n_embd = input.wqkv.in_dim;
+        let n_out = ssm_out.out_dim;
+        debug_assert_eq!(normed.len(), n_rows * n_embd);
+        if PREFILL_ENCODER.with(|slot| slot.borrow().is_some()) {
+            return None;
+        }
+        let _lease = self.scratch_lease();
+        let x = self.scratch_buffer(n_rows * n_embd);
+        self.upload_rows(&x, normed);
+        self.begin_prefill_group();
+        let Some(gated) =
+            self.record_recurrent_rows((&x, 0), &[], n_rows, keep_rows, input, Vec::new())
+        else {
+            self.end_prefill_group();
+            return None;
+        };
+        let _region_guard = self.prefill_region_guard();
+        let entry = self.op_entry_at(
+            &MatmulOp {
+                x: &[],
+                n_tokens: n_rows,
+                w: ssm_out,
+            },
+            0,
+            ROLE_RECURRENT + 4,
+        );
+        let g = entry.lock().unwrap_or_else(|p| p.into_inner());
+        let in_bytes = (n_rows * ssm_out.in_dim) as u64 * 4;
+        let stage = self.mmq_for(ssm_out, n_rows).then(|| {
+            self.mmq_stage(
+                BindSrc::Slice(&gated.0, gated.1, in_bytes),
+                n_rows,
+                ssm_out.in_dim,
+            )
+        });
+        let (mut encoder, _) = self.take_prefill_encoder("orangu-server recurrent rows ssm_out");
+        if stage.is_none() {
+            encoder.copy_buffer_to_buffer(&gated.0, gated.1, &g.x_buffer, g.x_offset, in_bytes);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("orangu-server recurrent rows ssm_out pass"),
+                timestamp_writes: None,
+            });
+            if let Some((_, qbg, qwg, _)) = &stage {
+                self.record_mmq_quantize(&mut pass, qbg, *qwg);
+            }
+            self.record_projection(&mut pass, ssm_out, &g, stage.as_ref().map(|s| &s.0), n_rows);
+            self.op_stamp(&mut pass, "rr.out");
+        }
+        let out =
+            self.submit_and_readback(encoder, &g.output_buffer, g.output_offset, n_rows * n_out);
         Some(out)
     }
 
@@ -20727,61 +20801,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x_bytes = ((n_tokens * hc_dim) as u64) * 4;
         let low_bytes = ((n_tokens * low_rank) as u64) * 4;
         let proj_len = n_tokens * (low_rank + hc);
-        let regions = [
-            (di_g.x_buffer.clone(), di_g.x_offset),
-            (di_g.output_buffer.clone(), di_g.output_offset),
-            (up_g.x_buffer.clone(), up_g.x_offset),
-            (up_g.output_buffer.clone(), up_g.output_offset),
-        ];
         let res = {
-            let key = (down_inject.cache_key(), up.cache_key(), n_tokens);
-            let mut cache = self
-                .hc_mix_prefill_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match cache.get(&key) {
-                Some(res) if res.regions == regions => res.clone(),
-                _ => {
-                    let inv_hc = 1.0 / hc as f32;
-                    let mixed = self.fresh_buffer(n_tokens * n_embd);
-                    let low_meta = self.elem_meta_buffer_of(ElemMeta {
-                        len: (n_tokens * low_rank) as u32,
-                        aux: low_rank as u32,
-                        extra: inv_hc,
-                        out_scale: (low_rank + hc) as f32,
-                    });
-                    let gate_meta = self.elem_meta_buffer_of(ElemMeta {
-                        len: n_embd as u32,
-                        aux: hc as u32,
-                        extra: inv_hc,
-                        out_scale: n_tokens as f32,
-                    });
-                    let low = self.elem3_bind_group(
-                        BindSrc::Slice(
-                            &di_g.output_buffer,
-                            di_g.output_offset,
-                            (proj_len as u64) * 4,
-                        ),
-                        BindSrc::Slice(&up_g.x_buffer, up_g.x_offset, low_bytes),
-                        &low_meta,
-                    );
-                    let gate = self.elem4_bind_group(
-                        BindSrc::Slice(&up_g.output_buffer, up_g.output_offset, x_bytes),
-                        BindSrc::Slice(&di_g.x_buffer, di_g.x_offset, x_bytes),
-                        &mixed,
-                        &gate_meta,
-                    );
-                    let res = Arc::new(HcMixRows {
-                        mixed,
-                        _low_meta: low_meta,
-                        _gate_meta: gate_meta,
-                        low,
-                        gate,
-                        regions: regions.clone(),
-                    });
-                    cache.insert(key, res.clone());
-                    res
-                }
+            let inv_hc = 1.0 / hc as f32;
+            let mixed = self.fresh_buffer(n_tokens * n_embd);
+            let low_meta = self.elem_meta_buffer_of(ElemMeta {
+                len: (n_tokens * low_rank) as u32,
+                aux: low_rank as u32,
+                extra: inv_hc,
+                out_scale: (low_rank + hc) as f32,
+            });
+            let gate_meta = self.elem_meta_buffer_of(ElemMeta {
+                len: n_embd as u32,
+                aux: hc as u32,
+                extra: inv_hc,
+                out_scale: n_tokens as f32,
+            });
+            let low = self.elem3_bind_group(
+                BindSrc::Slice(
+                    &di_g.output_buffer,
+                    di_g.output_offset,
+                    (proj_len as u64) * 4,
+                ),
+                BindSrc::Slice(&up_g.x_buffer, up_g.x_offset, low_bytes),
+                &low_meta,
+            );
+            let gate = self.elem4_bind_group(
+                BindSrc::Slice(&up_g.output_buffer, up_g.output_offset, x_bytes),
+                BindSrc::Slice(&di_g.x_buffer, di_g.x_offset, x_bytes),
+                &mixed,
+                &gate_meta,
+            );
+            HcMixRows {
+                mixed,
+                _low_meta: low_meta,
+                _gate_meta: gate_meta,
+                low,
+                gate,
             }
         };
 

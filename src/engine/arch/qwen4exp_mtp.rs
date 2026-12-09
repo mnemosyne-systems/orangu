@@ -182,7 +182,15 @@ impl Qwen4ExpMtpHead {
             let embd = loaded
                 .matrix("token_embd.weight")
                 .context("loading the draft head's token_embd.weight")?;
-            let out = if loaded.has_tensor("output.weight") {
+            // The output projection is the served model's even so: it is
+            // the same projection, already on the device, where the head's
+            // own copy would take a vocabulary's worth of device memory the
+            // budget never set aside — and a draft only proposes, so its
+            // quantization cannot change what the verify accepts.
+            // `ORANGU_MTP_OWN_OUTPUT=1` keeps the head's own.
+            let out = if !crate::engine::env::flag_on("ORANGU_MTP_OWN_OUTPUT") {
+                target.output_weight().clone()
+            } else if loaded.has_tensor("output.weight") {
                 loaded
                     .matrix("output.weight")
                     .context("loading the draft head's output.weight")?
@@ -217,7 +225,14 @@ impl Qwen4ExpMtpHead {
             hc_ffn: HcMixer::load(loaded, &format!("{prefix}.hc_ffn"), true)?,
             // The one attention layer this head has, so cache slot 0.
             attn,
-            ffn: MoeFfn::load(&t, n_expert_used)?,
+            // On the host at every width, as the served model's are: a
+            // prompt's catch-up through the head is as wide as the prompt,
+            // and the card path streams the head's expert stacks through
+            // staging the device budget never set aside.
+            ffn: MoeFfn {
+                streamed_expert_gemm: false,
+                ..MoeFfn::load(&t, n_expert_used)?
+            },
             head: HcMixer::load(loaded, &format!("{prefix}.nextn.hc_head"), false)?,
             tok_embeddings,
             output_weight,

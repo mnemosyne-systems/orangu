@@ -342,6 +342,17 @@ fn expand_dilated_kernel(w: &[f32], channels: usize, kernel: usize, dilation: us
 /// mechanism a *generalization* of the residual add it replaces rather than
 /// a different thing: an all-zero injection projection reproduces
 /// `x += sub(x)` exactly, per stream.
+/// The shortest prompt [`Qwen4ExpModel::trunk_pipelined`] splits: below it
+/// each half's device calls are too small to hide the host's work behind.
+const PIPELINE_MIN_TOKENS: usize = 64;
+
+/// Whether a prompt's halves overlap their device and host work
+/// ([`Qwen4ExpModel::trunk_pipelined`]); on unless `ORANGU_PREFILL_PIPELINE=0`.
+fn prefill_pipeline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::env::flag_on_unless_disabled("ORANGU_PREFILL_PIPELINE"))
+}
+
 fn hc_scatter_weight(inject: f32, hc: usize) -> f32 {
     2.0 * tensor::sigmoid(inject / hc as f32)
 }
@@ -1014,16 +1025,15 @@ impl Qwen4ExpModel {
         layer: &PleLayer,
         cache: &mut KvCache,
         x: &mut [f32],
-        tokens: &[u32],
+        rows: &[usize],
     ) {
         let n_embd = self.dims.n_embd;
         let hc = self.hc;
         let hc_dim = hc * n_embd;
         let eps = self.dims.rms_eps;
-        let n_tokens = tokens.len();
+        let n_tokens = rows.len() / ple.hash.n_heads;
 
-        let rows = ple.hash.rows(tokens, &cache.recent_tokens);
-        let embd = ple.gather(&rows, n_tokens);
+        let embd = ple.gather(rows, n_tokens);
 
         let key = super::matmul_host_fallback(backend, &embd, n_tokens, &layer.key);
         let value = super::matmul_host_fallback(backend, &embd, n_tokens, &layer.value);
@@ -1100,6 +1110,7 @@ impl ModelForward for Qwen4ExpModel {
         start_pos: usize,
         slot_id: usize,
     ) -> Result<Vec<f32>> {
+        let _clock = self.hold_clock();
         let x = self.trunk(cache, tokens, start_pos, slot_id)?;
         Ok(scope(Stage::Head, || {
             self.last_logits(self.backend.as_ref(), &x, tokens.len())
@@ -1116,6 +1127,7 @@ impl ModelForward for Qwen4ExpModel {
         start_pos: usize,
         slot_id: usize,
     ) -> Result<Vec<Vec<f32>>> {
+        let _clock = self.hold_clock();
         let x = self.trunk(cache, tokens, start_pos, slot_id)?;
         Ok(self.all_logits(self.backend.as_ref(), &x, tokens.len()))
     }
@@ -1136,6 +1148,7 @@ impl ModelForward for Qwen4ExpModel {
         if rows.len() < 2 || tokens.len() != rows.len() {
             return Ok(None);
         }
+        let _clock = self.hold_clock();
         let x = self.trunk_rows(rows, tokens)?;
         Ok(Some(self.all_logits(
             &crate::engine::backend::DecodeKernels::for_batch(self.backend.as_ref(), true),
@@ -1144,12 +1157,19 @@ impl ModelForward for Qwen4ExpModel {
         )))
     }
 
-    /// A verify runs on the host and reads the routed experts every one of
-    /// its rows selected, while a one-token step runs each recurrent and
-    /// attention layer as one device submission: the verify costs several
-    /// steps and its drafts do not pay for it.
+    /// A verify runs every recurrent layer over its rows as one device
+    /// submission, keeping the state behind each row for a rollback
+    /// (`RecurrentLayer::forward_verify_rows`), so it costs little more than
+    /// a step beyond the routed experts its rows add.
     fn head_verify_pays(&self) -> bool {
-        false
+        true
+    }
+
+    /// One: each further row adds its own routed experts on the host, and
+    /// a second drafted token is accepted too rarely to pay for them on
+    /// short contexts.
+    fn head_draft_tokens(&self) -> Option<usize> {
+        Some(1)
     }
 
     fn mtp_state_width(&self) -> Option<usize> {
@@ -1163,6 +1183,7 @@ impl ModelForward for Qwen4ExpModel {
         start_pos: usize,
         slot_id: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let _clock = self.hold_clock();
         let x = self.trunk(cache, tokens, start_pos, slot_id)?;
         let logits = scope(Stage::Head, || {
             self.last_logits(self.backend.as_ref(), &x, tokens.len())
@@ -1177,6 +1198,7 @@ impl ModelForward for Qwen4ExpModel {
         start_pos: usize,
         slot_id: usize,
     ) -> Result<(Vec<Vec<f32>>, Vec<f32>)> {
+        let _clock = self.hold_clock();
         let x = self.trunk(cache, tokens, start_pos, slot_id)?;
         let logits = self.all_logits(self.backend.as_ref(), &x, tokens.len());
         Ok((logits, x))
@@ -1216,6 +1238,20 @@ impl Qwen4ExpModel {
         start_pos: usize,
         slot: usize,
     ) -> Result<Vec<f32>> {
+        let split = self.pipeline_split(cache, tokens.len());
+        self.trunk_split(cache, tokens, start_pos, slot, split)
+    }
+
+    /// [`Self::trunk`] with the prompt split at `split` for
+    /// [`Self::trunk_pipelined`], or run in order on `None`.
+    fn trunk_split(
+        &self,
+        cache: &mut KvCache,
+        tokens: &[u32],
+        start_pos: usize,
+        slot: usize,
+        split: Option<usize>,
+    ) -> Result<Vec<f32>> {
         let n_tokens = tokens.len();
         let backend = self.backend.as_ref();
         let n_embd = self.dims.n_embd;
@@ -1238,58 +1274,23 @@ impl Qwen4ExpModel {
             }
         }
 
-        for (il, layer) in self.layers.iter().enumerate() {
-            if let (Some(ple), Some(layer_ple)) = (self.ple.as_ref(), layer.ple.as_ref()) {
-                scope(Stage::Ple, || {
-                    self.forward_ple(backend, ple, layer_ple, cache, &mut x, tokens)
-                });
-            }
-
-            let (cur, inject) = scope(Stage::HcMix, || {
-                self.hc_mix(backend, &layer.hc_attn, &x, n_tokens)
-            });
-            let inject = inject.expect("a per-layer mixer always carries its injection weights");
-            let sub_out = match &layer.mixer {
-                Mixer::FullAttn { attn, indexer } => {
-                    let selection = scope(Stage::Indexer, || {
-                        self.indexer_selection(backend, indexer, cache, &cur, n_tokens, start_pos)
-                    });
-                    attn.forward(
-                        backend,
-                        &self.dims,
-                        cache,
-                        &cur,
-                        n_tokens,
-                        start_pos,
-                        selection.as_deref(),
-                        slot,
-                    )
+        // The per-layer embedding's table rows hang on the tokens alone, and
+        // on the history before this batch: one set serves every layer.
+        let ple_rows = self
+            .ple
+            .as_ref()
+            .map(|ple| ple.hash.rows(tokens, &cache.recent_tokens))
+            .unwrap_or_default();
+        match split {
+            Some(split) => self.trunk_pipelined(cache, &mut x, &ple_rows, split, start_pos, slot),
+            None => {
+                for (il, layer) in self.layers.iter().enumerate() {
+                    let (cur, inject) = self.layer_chain(
+                        backend, layer, cache, &mut x, &ple_rows, n_tokens, start_pos, slot,
+                    );
+                    self.layer_ffn(backend, il, layer, &mut x, &cur, &inject, n_tokens);
                 }
-                Mixer::Recurrent(recurrent) => recurrent.forward(
-                    backend,
-                    &self.dims,
-                    cache,
-                    &cur,
-                    n_tokens,
-                    OutputGate::Sigmoid,
-                    slot,
-                ),
-            };
-            scope(Stage::HcMix, || {
-                self.hc_combine(&mut x, &sub_out, &inject, n_tokens)
-            });
-
-            let (cur, inject) = scope(Stage::HcMix, || {
-                self.hc_mix(backend, &layer.hc_ffn, &x, n_tokens)
-            });
-            let inject = inject.expect("a per-layer mixer always carries its injection weights");
-            let ffn_out = {
-                use qwen_hybrid::HybridFfn as _;
-                layer.ffn.forward(backend, n_embd, &cur, n_tokens, il)
-            };
-            scope(Stage::HcMix, || {
-                self.hc_combine(&mut x, &ffn_out, &inject, n_tokens)
-            });
+            }
         }
 
         if let Some(ple) = self.ple.as_ref() {
@@ -1298,6 +1299,207 @@ impl Qwen4ExpModel {
             }
         }
         Ok(x)
+    }
+
+    /// Holds the card's clock up for one pass of any width. Every pass, a
+    /// prompt's included, alternates between the host's stream mixes and
+    /// routed experts and the card's layer steps, which leaves the card idle
+    /// long enough to drop its clock between them; the hold is asked for as
+    /// a one-token step for that reason. Holds do not nest: one per pass.
+    fn hold_clock(&self) -> Option<super::ClockHoldGuard<'_>> {
+        super::hold_clock_for_step(self.backend.as_ref(), 1)
+    }
+
+    /// Where a prompt is split in two for [`Self::trunk_pipelined`], or
+    /// `None` to run it in order: a prompt short of [`PIPELINE_MIN_TOKENS`],
+    /// a model with no device to wait on, a pass keeping its recurrent rows
+    /// (a verify), or `ORANGU_PREFILL_PIPELINE=0`.
+    fn pipeline_split(&self, cache: &KvCache, n_tokens: usize) -> Option<usize> {
+        (n_tokens >= PIPELINE_MIN_TOKENS
+            && self.backend.as_wgpu().is_some()
+            && !cache.recurrent.iter().any(|s| s.keeps_rows())
+            && prefill_pipeline())
+        .then_some(n_tokens / 2)
+    }
+
+    /// The part of a layer that runs in token order: the per-layer
+    /// embedding, the attention or recurrent mixer between its stream mixes,
+    /// and the FFN's in-mix. Returns the FFN's input rows and its injection
+    /// weights. `x` holds this call's `n_tokens` rows from `start_pos`, and
+    /// `ple_rows` their table rows.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_chain(
+        &self,
+        backend: &dyn Backend,
+        layer: &Qwen4ExpLayer,
+        cache: &mut KvCache,
+        x: &mut [f32],
+        ple_rows: &[usize],
+        n_tokens: usize,
+        start_pos: usize,
+        slot: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if let (Some(ple), Some(layer_ple)) = (self.ple.as_ref(), layer.ple.as_ref()) {
+            scope(Stage::Ple, || {
+                self.forward_ple(backend, ple, layer_ple, cache, x, ple_rows)
+            });
+        }
+
+        let (cur, inject) = scope(Stage::HcMix, || {
+            self.hc_mix(backend, &layer.hc_attn, x, n_tokens)
+        });
+        let inject = inject.expect("a per-layer mixer always carries its injection weights");
+        let sub_out = match &layer.mixer {
+            Mixer::FullAttn { attn, indexer } => {
+                let selection = scope(Stage::Indexer, || {
+                    self.indexer_selection(backend, indexer, cache, &cur, n_tokens, start_pos)
+                });
+                attn.forward(
+                    backend,
+                    &self.dims,
+                    cache,
+                    &cur,
+                    n_tokens,
+                    start_pos,
+                    selection.as_deref(),
+                    slot,
+                )
+            }
+            Mixer::Recurrent(recurrent) => recurrent
+                .forward_verify_rows(
+                    backend,
+                    &self.dims,
+                    cache,
+                    &cur,
+                    n_tokens,
+                    OutputGate::Sigmoid,
+                    slot,
+                )
+                .unwrap_or_else(|| {
+                    recurrent.forward(
+                        backend,
+                        &self.dims,
+                        cache,
+                        &cur,
+                        n_tokens,
+                        OutputGate::Sigmoid,
+                        slot,
+                    )
+                }),
+        };
+        scope(Stage::HcMix, || {
+            self.hc_combine(x, &sub_out, &inject, n_tokens)
+        });
+
+        let (cur, inject) = scope(Stage::HcMix, || {
+            self.hc_mix(backend, &layer.hc_ffn, x, n_tokens)
+        });
+        let inject = inject.expect("a per-layer mixer always carries its injection weights");
+        (cur, inject)
+    }
+
+    /// The part of layer `il` every token runs on its own: the FFN over
+    /// [`Self::layer_chain`]'s rows, added back into the streams. It reads
+    /// and writes `x` alone, never the cache.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_ffn(
+        &self,
+        backend: &dyn Backend,
+        il: usize,
+        layer: &Qwen4ExpLayer,
+        x: &mut [f32],
+        cur: &[f32],
+        inject: &[f32],
+        n_tokens: usize,
+    ) {
+        let ffn_out = {
+            use qwen_hybrid::HybridFfn as _;
+            layer
+                .ffn
+                .forward(backend, self.dims.n_embd, cur, n_tokens, il)
+        };
+        scope(Stage::HcMix, || {
+            self.hc_combine(x, &ffn_out, inject, n_tokens)
+        });
+    }
+
+    /// [`Self::trunk`]'s layers over a prompt split at `split` into halves
+    /// `a` and `b`, with the device's work for one half overlapping the
+    /// host's for the other.
+    ///
+    /// A layer's chain ([`Self::layer_chain`]) waits on the device for most
+    /// of its time — the stream mixes, the projections around the mixer —
+    /// while its FFN ([`Self::layer_ffn`]) is mostly the routed experts on
+    /// the host. So while the host runs `a`'s FFN, `b`'s chain runs on a
+    /// thread of its own, and while it runs `b`'s FFN, `a`'s chain for the
+    /// next layer does.
+    ///
+    /// Every value is the one the in-order trunk computes: each token's FFN
+    /// reads only that token's rows, and a layer's chain for `a` — which
+    /// writes that layer's cache rows and recurrent state — always completes
+    /// before the chain for `b` that reads them starts.
+    fn trunk_pipelined(
+        &self,
+        cache: &mut KvCache,
+        x: &mut [f32],
+        ple_rows: &[usize],
+        split: usize,
+        start_pos: usize,
+        slot: usize,
+    ) {
+        let backend = self.backend.as_ref();
+        let hc_dim = self.hc * self.dims.n_embd;
+        let n_tokens = x.len() / hc_dim;
+        let (n_a, n_b) = (split, n_tokens - split);
+        let heads = self.ple.as_ref().map_or(0, |ple| ple.hash.n_heads);
+        let (rows_a, rows_b) = ple_rows.split_at((n_a * heads).min(ple_rows.len()));
+        let (x_a, x_b) = x.split_at_mut(n_a * hc_dim);
+        let n_layers = self.layers.len();
+
+        let chain_a = |cache: &mut KvCache, x_a: &mut [f32], il: usize| {
+            self.layer_chain(
+                backend,
+                &self.layers[il],
+                cache,
+                x_a,
+                rows_a,
+                n_a,
+                start_pos,
+                slot,
+            )
+        };
+        let chain_b = |cache: &mut KvCache, x_b: &mut [f32], il: usize| {
+            self.layer_chain(
+                backend,
+                &self.layers[il],
+                cache,
+                x_b,
+                rows_b,
+                n_b,
+                start_pos + n_a,
+                slot,
+            )
+        };
+
+        let mut next_a = Some(chain_a(cache, x_a, 0));
+        for il in 0..n_layers {
+            let layer = &self.layers[il];
+            let (cur_a, inject_a) = next_a.take().expect("a's chain runs ahead of its FFN");
+            let (cur_b, inject_b) = std::thread::scope(|s| {
+                let b = s.spawn(|| chain_b(cache, x_b, il));
+                self.layer_ffn(backend, il, layer, x_a, &cur_a, &inject_a, n_a);
+                b.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            next_a = std::thread::scope(|s| {
+                let a = (il + 1 < n_layers).then(|| s.spawn(|| chain_a(cache, x_a, il + 1)));
+                self.layer_ffn(backend, il, layer, x_b, &cur_b, &inject_b, n_b);
+                a.map(|a| {
+                    a.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+            });
+        }
     }
 
     /// [`Self::trunk`] for one token in each of a batch's rows: each row's
@@ -1328,14 +1530,10 @@ impl Qwen4ExpModel {
         for (il, layer) in self.layers.iter().enumerate() {
             if let (Some(ple), Some(layer_ple)) = (self.ple.as_ref(), layer.ple.as_ref()) {
                 for ((row, x), tok) in rows.iter_mut().zip(x.chunks_exact_mut(hc_dim)).zip(tokens) {
-                    self.forward_ple(
-                        backend,
-                        ple,
-                        layer_ple,
-                        row.cache,
-                        x,
-                        std::slice::from_ref(tok),
-                    );
+                    let table_rows = ple
+                        .hash
+                        .rows(std::slice::from_ref(tok), &row.cache.recent_tokens);
+                    self.forward_ple(backend, ple, layer_ple, row.cache, x, &table_rows);
                 }
             }
 
@@ -1759,6 +1957,45 @@ mod real_model_tests {
     /// test --release --bin orangu-server qwen4exp::real_model_tests --
     /// --ignored`. Expect minutes, not seconds: this is a 125B-parameter
     /// MoE read through a scalar host path.
+    /// A pipelined pass over two halves computes exactly what two in-order
+    /// passes over the same halves do: the overlap reorders work between
+    /// the halves, never the arithmetic within one.
+    #[test]
+    #[ignore]
+    fn a_pipelined_pass_is_its_two_halves_in_order_exactly() {
+        let path = std::env::var("ORANGU_TEST_QWEN4EXP_MODEL")
+            .expect("set ORANGU_TEST_QWEN4EXP_MODEL to a qwen4exp GGUF");
+        let loaded = LoadedModel::open(std::path::Path::new(&path)).expect("load model");
+        let model =
+            Qwen4ExpModel::load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+                .expect("build model");
+        let tokens: Vec<u32> = (0..12u32).map(|i| 1000 + 37 * i).collect();
+        let split = 5;
+
+        let mut in_order = model.new_kv_cache(64);
+        let mut want = model
+            .trunk_split(&mut in_order, &tokens[..split], 0, 0, None)
+            .expect("first half");
+        want.extend(
+            model
+                .trunk_split(&mut in_order, &tokens[split..], split, 0, None)
+                .expect("second half"),
+        );
+
+        let mut pipelined = model.new_kv_cache(64);
+        let got = model
+            .trunk_split(&mut pipelined, &tokens, 0, 0, Some(split))
+            .expect("pipelined");
+        assert_eq!(got.len(), want.len());
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "the pipelined pass differs from its halves run in order"
+        );
+        assert_eq!(pipelined.recent_tokens, in_order.recent_tokens);
+    }
+
     #[test]
     #[ignore]
     fn qwen4exp_predicts_paris_after_capital_of_france() {

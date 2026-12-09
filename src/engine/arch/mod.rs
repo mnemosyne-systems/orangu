@@ -4429,6 +4429,13 @@ pub trait ModelForward: Send + Sync {
         true
     }
 
+    /// How many tokens this model's own multi-token-prediction head drafts
+    /// a verify when `draft_tokens` is not configured; `None` takes the
+    /// server's default.
+    fn head_draft_tokens(&self) -> Option<usize> {
+        None
+    }
+
     /// Whether a model with recurrent layers verifies a draft on its device,
     /// reading the weights once for every row and keeping the state behind
     /// each — the case where speculating pays for it. `false` here: such a

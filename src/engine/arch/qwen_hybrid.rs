@@ -822,6 +822,64 @@ impl Recurrent {
         })
     }
 
+    /// [`Self::forward`] for a verify's rows on the device
+    /// (`VulkanBackend::recurrent_rows_from_host`): the projections once over
+    /// every row, the conv step and the delta rule walking the rows in one
+    /// dispatch each, `ssm_out`, and one readback, with the state behind each
+    /// row kept for a rollback. Only while the cache keeps a verify's rows;
+    /// `None`, with nothing stepped, otherwise or where the device declines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_verify_rows(
+        &self,
+        backend: &dyn Backend,
+        dims: &Dims,
+        cache: &mut KvCache,
+        normed: &[f32],
+        n_tokens: usize,
+        gate: OutputGate,
+        slot: usize,
+    ) -> Option<Vec<f32>> {
+        if n_tokens < 2 || !cache.recurrent[self.cache_index].keeps_rows() {
+            return None;
+        }
+        let vulkan = backend.as_wgpu_on(self.ssm_out.device())?;
+        let BetaAlpha::Split { beta, alpha } = &self.beta_alpha else {
+            return None;
+        };
+        let conv_channels = 2 * dims.key_dim() + dims.value_dim();
+        decode_stages::scope(Stage::RecurrentOut, || {
+            vulkan.recurrent_rows_from_host(
+                normed,
+                n_tokens,
+                true,
+                crate::engine::backend::vulkan::RecurrentLayerInput {
+                    normed: &[],
+                    qkv_rotation: self.qkv_in.as_ref(),
+                    ba_rotation: self.ba_in.as_ref(),
+                    wqkv: &self.wqkv,
+                    wgate: &self.wqkv_gate,
+                    wbeta: beta,
+                    walpha: alpha,
+                    conv_kernel: &self.ssm_conv1d,
+                    d_conv: self.ssm_conv1d.len() / conv_channels,
+                    dt_bias: &self.ssm_dt_bias,
+                    ssm_a: &self.ssm_a,
+                    state: cache.recurrent[self.cache_index].device_step(),
+                    ssm_norm: &self.ssm_norm,
+                    eps: dims.rms_eps,
+                    sigmoid_gate: gate == OutputGate::Sigmoid,
+                    grouped: dims.grouped_v_heads,
+                    n_k: dims.ssm_n_group,
+                    n_v: dims.ssm_dt_rank,
+                    head_dim: dims.ssm_head_dim,
+                    out_rotation: self.out_in.as_ref(),
+                    ssm_out: &self.ssm_out,
+                    batch_slot: slot,
+                },
+            )
+        })
+    }
+
     /// The sub-layer itself: `normed` (`[n_tokens, n_embd]`) in, the vector
     /// to add back into the residual stream out. `gate` picks the output
     /// gate's nonlinearity — see [`OutputGate`]; `slot` is the request's,

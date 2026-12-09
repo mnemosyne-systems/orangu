@@ -365,6 +365,7 @@ pub fn bundled_configuration(
         // "the server and a model as one file".
         draft_model: None,
         draft_tokens: DEFAULT_DRAFT_TOKENS,
+        draft_tokens_set: false,
         // A bundle carries one model and no companions, so it can never be
         // a qwen_image model; these are never read.
         text_encoder: None,
@@ -938,6 +939,10 @@ pub struct ServerConfiguration {
     /// verification when the pair agrees, and more wasted draft forwards when
     /// it does not. Overridden for one run by `ORANGU_SPEC_DRAFT`.
     pub draft_tokens: usize,
+    /// Whether `draft_tokens` was set in the file rather than defaulted: a
+    /// model's own multi-token-prediction head drafts the model's preferred
+    /// length (`ModelForward::head_draft_tokens`) unless it was.
+    pub draft_tokens_set: bool,
     /// *Which device* within [`backend`](Self::backend) — an enumeration
     /// index, a substring of the device's name, or (the default) the
     /// ranking policy in `engine::backend::device`.
@@ -1531,6 +1536,7 @@ pub fn load_server_configuration(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
+    let draft_tokens_set = section.contains_key("draft_tokens");
     let draft_tokens = match section.get("draft_tokens") {
         Some(value) => {
             let tokens = value.trim().parse::<usize>().map_err(|err| {
@@ -1860,6 +1866,7 @@ pub fn load_server_configuration(
         context,
         draft_model,
         draft_tokens,
+        draft_tokens_set,
         text_encoder,
         vision,
         vision_tokens,

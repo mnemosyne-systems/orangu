@@ -2415,11 +2415,12 @@ what plain decoding emits, up to the same rounding. A draft
 model that is itself hybrid is not used — its state cannot be cut back to an
 accepted prefix — and prompt lookup drafts in its place. A hybrid model's own
 multi-token-prediction head is used (`qwen4exp`, and a dense `qwen35` that is
-split across devices or on the CPU, see `ORANGU_QWEN35_MTP`). A dense `qwen35`
-speculates with it by default; `qwen4exp` only with `ORANGU_SPEC_RECURRENT=1`,
-since its host verify reads the routed experts every drafted row selects
-while its one-token step runs each recurrent and attention layer on the
-card. The head's own cache is attention rows alone, and while
+split across devices or on the CPU, see `ORANGU_QWEN35_MTP`). Both speculate
+with it by default. On a Vulkan card `qwen4exp` verifies each recurrent layer
+over a draft's rows as one device submission, keeping the state behind every
+row there, and its head drafts one token a verify unless `draft_tokens` or
+`ORANGU_SPEC_DRAFT` says otherwise: each further row adds its own routed
+experts on the host. The head's own cache is attention rows alone, and while
 a verify runs on the host each recurrent layer keeps its state behind every
 row, so a partly rejected draft returns to the last accepted row instead of
 running the accepted tokens again. No drafter is built for a model split
@@ -2500,7 +2501,12 @@ around 1.3 GB smaller, and what the download picks. A self-contained one
 carries its own copies and drafts identically.
 
 `draft_tokens` sets how many tokens a head proposes per verification, the same
-knob a `draft_model` uses; `ORANGU_SPEC_DRAFT` overrides it for one run. A
+knob a `draft_model` uses; `ORANGU_SPEC_DRAFT` overrides it for one run. Left
+unset, a model may prefer its own length for its head (`qwen4exp` drafts one).
+A head drafts through the served model's output projection, its own copy
+left unread: the two are the same projection, the served one is already on
+the device, and a draft only proposes (`ORANGU_MTP_OWN_OUTPUT=1` uses the
+head's own). A
 configured `draft_model` takes precedence over the head, and the head takes
 precedence over prompt lookup — all three guess at the same tokens, so running
 more than one only turns the loser's misses into a second wasted verification.
@@ -5505,9 +5511,10 @@ here, so its ~26 GiB of the file is never resident: sixteen rows per token
 are all that is ever touched. It does mean the on-disk size overstates what
 the forward pass streams, and understates nothing.
 
-Like every recurrent family here it has no per-position history, so it
-speculates only with `ORANGU_SPEC_RECURRENT`, and a cached prompt prefix is
-reusable only in full. The
+Like every recurrent family here it has no per-position history, so a
+cached prompt prefix is reusable only in full; it speculates with its
+multi-token-prediction head where one ships beside it, and otherwise only
+with `ORANGU_SPEC_RECURRENT`. The
 multi-section RoPE these files declare (`rope.dimension_sections`) is run
 as plain rope, which is exact for text-only input; image and video input is
 out of scope, and with it `ple.image_token_id`, which only names the
