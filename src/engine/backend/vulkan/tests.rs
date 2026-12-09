@@ -17592,6 +17592,32 @@ fn every_integer_dot_pipeline_builds() {
     );
 }
 
+/// `build_every_mmq_pipeline_for_test` has to skip on the runtime switch, not
+/// on the `q8` quantizer's existence: an adapter whose integer dot is
+/// emulated still builds the quantizer for start-up timing while
+/// `prefill_mmq` stays off. Checking the quantizer alone returned `Some(0)`
+/// there and failed `every_integer_dot_pipeline_builds` — #460.
+#[test]
+fn integer_dot_pipeline_helper_skips_where_the_runtime_is_off() {
+    let _gpu_lock = super::gpu_test_lock();
+    let Some(vulkan) = shared_vulkan() else {
+        eprintln!("{NO_GPU_SKIP}");
+        return;
+    };
+    let built = vulkan.build_every_mmq_pipeline_for_test();
+    if vulkan.prefill_mmq() {
+        assert!(
+            built.is_some_and(|n| n > 0),
+            "the family is on and yet not one kernel built: {built:?}"
+        );
+    } else {
+        assert!(
+            built.is_none(),
+            "the helper tried to build the family while the runtime has it off: {built:?}"
+        );
+    }
+}
+
 /// **The cooperative decode kernel reads a `q8_0` cache a word at a time,
 /// and gets what reading it an element at a time gets.** Run straight from
 /// its source over hand-built `q8_0` rows — the shared test backend's KV

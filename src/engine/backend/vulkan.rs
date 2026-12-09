@@ -14697,9 +14697,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     /// Builds every integer-dot GEMM pipeline this backend can build, and
-    /// answers how many — or `None` where this adapter has the family
-    /// switched off, which is not a kernel that failed to build. For the
-    /// test that runs on each platform's own backend.
+    /// answers how many — or `None` where the runtime has the family switched
+    /// off (an adapter whose integer dot is emulated, or
+    /// `ORANGU_PREFILL_MMQ=0`), which is not a kernel that failed to build.
+    /// For the test that runs on each platform's own backend.
     ///
     /// A kernel is written once in WGSL and translated per backend, so one
     /// that every other platform accepts can still be refused by this one's
@@ -14708,9 +14709,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// pipelines are built on first use.
     #[cfg(test)]
     pub fn build_every_mmq_pipeline_for_test(&self) -> Option<usize> {
-        // An adapter whose integer dot is emulated rather than accelerated
-        // runs no `q8` quantizer and therefore no integer-dot GEMM at all —
-        // see `mmq_pipeline`. Nothing to build, and nothing wrong.
+        // The runtime switch, not the `q8` quantizer's existence, says
+        // whether there is an integer-dot GEMM to build: an adapter whose
+        // integer dot is emulated still builds the quantizer for start-up
+        // timing while `prefill_mmq` stays off, and only that switch decides
+        // whether `mmq_pipeline` hands out a kernel — see `mmq_pipeline`.
+        // Switched off is nothing to build, and nothing wrong.
+        if !self.prefill_mmq() {
+            return None;
+        }
+        // Defensive: every kernel reads the quantizer's output, and it is
+        // built wherever the runtime switch can be on.
         self.quantize_q8_rows_pipeline.as_ref()?;
         let mut built = 0;
         for rows in [
