@@ -1823,7 +1823,9 @@ pub async fn chat_completions(
         }
         yield Ok(axum::response::sse::Event::default().data("[DONE]"));
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// `/v1/chat/completions` on a `qwen_image` model: the last user message is
@@ -1963,7 +1965,9 @@ async fn image_chat(state: Arc<AppState>, req: ChatCompletionRequest) -> axum::r
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// A chat turn on a video model: the last user message is the prompt, and
@@ -2062,7 +2066,9 @@ async fn video_chat(state: Arc<AppState>, req: ChatCompletionRequest) -> axum::r
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// A chat turn on a speech model: the last user message spoken, in the
@@ -2153,7 +2159,9 @@ async fn audio_chat(state: Arc<AppState>, req: ChatCompletionRequest) -> axum::r
         );
         yield Ok(axum::response::sse::Event::default().data("[DONE]"));
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// The sampler fields an HTTP request may override, gathered so the two
@@ -2484,7 +2492,9 @@ pub async fn completions(
             }
             yield Ok(axum::response::sse::Event::default().data("[DONE]"));
         };
-        return axum::response::sse::Sse::new(stream).into_response();
+        return axum::response::sse::Sse::new(stream)
+            .keep_alive(axum::response::sse::KeepAlive::default())
+            .into_response();
     }
 
     let mut choices = Vec::with_capacity(n);

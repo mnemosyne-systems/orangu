@@ -2233,17 +2233,21 @@ pub async fn messages(
     let prompt_tokens = prepared.first.tokens.len();
     let container = prepared.prompt.container.clone();
     // The reply is driven on a task of its own and handed over a piece at a
-    // time; a client that goes away drops the receiver, which ends the task
-    // at its next piece — and the generation with it.
+    // time; a client that goes away drops the receiver, which drops the
+    // driver — and with it the engine's receiver, so the generation stops.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let driver_state = state.clone();
     tokio::spawn(async move {
         let mut prepared = prepared;
         let pieces = tx.clone();
-        let outcome = drive(&driver_state, &mut prepared, &mut |piece| {
+        let mut forward = |piece| {
             let _ = pieces.send(Driven::Piece(piece));
-        })
-        .await;
+        };
+        let driving = drive(&driver_state, &mut prepared, &mut forward);
+        let outcome = tokio::select! {
+            outcome = driving => outcome,
+            () = tx.closed() => return,
+        };
         let _ = tx.send(match outcome {
             Ok(outcome) => Driven::Done(outcome),
             Err(response) => Driven::Failed(error_of(*response).await),
@@ -2329,7 +2333,9 @@ pub async fn messages(
         }
     };
     with_request_id(
-        axum::response::sse::Sse::new(stream).into_response(),
+        axum::response::sse::Sse::new(stream)
+            .keep_alive(axum::response::sse::KeepAlive::default())
+            .into_response(),
         &request_id,
     )
 }

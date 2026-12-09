@@ -872,23 +872,28 @@ impl Engine {
         let id_slot = req.id_slot;
         tokio::spawn(async move {
             let _workers_request = workers_request;
-            let guard = match id_slot {
-                // A pinned request is waiting for one specific slot's warm
-                // cache and is not competing for admission, so the queue limit
-                // does not apply to it — the same reason it bypasses the
-                // ticket queue entirely.
-                Some(index) => slots.acquire_slot(index).await,
-                None => match slots.try_acquire().await {
-                    Some(guard) => guard,
-                    None => {
-                        // Refused, not queued. The caller gets an answer in
-                        // microseconds instead of joining a pile — see
-                        // `SlotPool::with_queue_limit`.
-                        metrics.observe_refusal();
-                        let _ = tx.send(StreamEvent::Overloaded);
-                        return;
-                    }
-                },
+            let acquiring = async {
+                match id_slot {
+                    // A pinned request is waiting for one specific slot's warm
+                    // cache and is not competing for admission, so the queue
+                    // limit does not apply to it — the same reason it bypasses
+                    // the ticket queue entirely.
+                    Some(index) => Some(slots.acquire_slot(index).await),
+                    None => slots.try_acquire().await,
+                }
+            };
+            // A client that leaves while queued gives up its place.
+            let acquired = tokio::select! {
+                acquired = acquiring => acquired,
+                () = tx.closed() => return,
+            };
+            let Some(guard) = acquired else {
+                // Refused, not queued. The caller gets an answer in
+                // microseconds instead of joining a pile — see
+                // `SlotPool::with_queue_limit`.
+                metrics.observe_refusal();
+                let _ = tx.send(StreamEvent::Overloaded);
+                return;
             };
             // Only for a request that actually queued. A pinned request waits
             // for one named slot's warm cache rather than for capacity, so
@@ -10095,6 +10100,65 @@ mod tests {
         }
         assert!(rx.recv().await.is_none());
         assert_eq!(*model.asked.lock().unwrap(), Some(4));
+    }
+
+    /// A client that leaves while its request waits for a slot gives up its
+    /// place at once, not when a slot frees and the prompt starts to run.
+    #[tokio::test]
+    async fn a_queued_request_leaves_the_queue_with_its_client() {
+        let slots = SlotPool::new(1);
+        let busy = slots.acquire().await;
+        let engine = Engine {
+            mtp: None,
+            paged_kv: None,
+            metrics: Arc::new(crate::engine::metrics::ServerMetrics::new()),
+            draft: None,
+            model: Arc::new(PanickingModel::new()),
+            tokenizer: Arc::new(letter_tokenizer(8)),
+            chat_template_source: None,
+            chat_template: None,
+            recurrent: false,
+            slots: slots.clone(),
+            prefix_cache: None,
+            decode_batcher: Arc::new(crate::engine::decode_batch::DecodeBatcher::new()),
+            slot_store: None,
+            role: crate::engine::settings::Role::default(),
+            reasoning_effort: None,
+            live_stats: false,
+            context_shift: None,
+            image: None,
+            video: None,
+            audio: None,
+            vision: None,
+            switch: None,
+        };
+        let rx = engine
+            .generate(GenerateRequest {
+                prompt_tokens: vec![1, 2, 3],
+                sampling: greedy_params(),
+                max_tokens: 4,
+                ..Default::default()
+            })
+            .await;
+        let settle = |depth: usize| {
+            let slots = slots.clone();
+            async move {
+                for _ in 0..500 {
+                    if slots.queued() == depth {
+                        return true;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                false
+            }
+        };
+        assert!(settle(1).await, "the request never queued");
+        drop(rx);
+        assert!(
+            settle(0).await,
+            "the request stayed queued after its client left"
+        );
+        drop(busy);
     }
 
     /// An ordinary panic keeps its full detail (the test above proves that

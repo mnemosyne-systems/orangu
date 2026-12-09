@@ -1161,7 +1161,9 @@ pub(super) async fn serve_generation(
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 pub fn finish_reason_str(reason: FinishReason) -> &'static str {
