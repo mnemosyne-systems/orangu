@@ -355,15 +355,19 @@ pub async fn create(
     }
 
     // As `/v1/messages` does: the reply is driven on a task of its own, and a
-    // client that goes away ends it at its next piece.
+    // client that goes away drops the driver and the generation with it.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let driver_state = state.clone();
     tokio::spawn(async move {
         let pieces = tx.clone();
-        let outcome = anthropic::drive(&driver_state, &mut prepared, &mut |piece| {
+        let mut forward = |piece| {
             let _ = pieces.send(Driven::Piece(piece));
-        })
-        .await;
+        };
+        let driving = anthropic::drive(&driver_state, &mut prepared, &mut forward);
+        let outcome = tokio::select! {
+            outcome = driving => outcome,
+            () = tx.closed() => return,
+        };
         let _ = tx.send(match outcome {
             Ok(outcome) => Driven::Done(outcome),
             Err(response) => Driven::Failed(anthropic::error_of(*response).await),
@@ -421,7 +425,9 @@ pub async fn create(
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 pub async fn retrieve(

@@ -1394,7 +1394,9 @@ async fn send_message(
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// Serializes terminal `StreamEvent` failures in the `{"type": "error", "message": ...}`
@@ -1520,7 +1522,9 @@ async fn send_image_message(
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// A console turn on a video model: the message is the prompt, the reply is
@@ -1614,7 +1618,9 @@ async fn send_video_message(
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// A console turn on a speech model: the message is the text, the reply is
@@ -1726,7 +1732,9 @@ async fn send_audio_message(
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// Serves a file kept beside a session's transcript — an attached or a

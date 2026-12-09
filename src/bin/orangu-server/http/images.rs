@@ -661,7 +661,9 @@ pub async fn generations(
             }
         }
     };
-    axum::response::sse::Sse::new(stream).into_response()
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 #[cfg(test)]

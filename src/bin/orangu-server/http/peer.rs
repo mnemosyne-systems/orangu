@@ -17,6 +17,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 /// Where a node serves [`generate`].
 pub const PATH: &str = "/v1/workers/generate";
 
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
 /// A prompt, already tokenized, and how to sample its answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PeerGenerate {
@@ -160,12 +162,35 @@ pub async fn generate(
     axum::Json(req): axum::Json<PeerGenerate>,
 ) -> axum::response::Response {
     let stop_token_ids = state.engine.tokenizer.stop_token_ids();
-    let mut rx = state
+    let rx = state
         .engine
         .generate(generate_request(req, stop_token_ids))
         .await;
-    let lines = async_stream::stream! {
-        while let Some(event) = rx.recv().await {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+        lines(rx, KEEP_ALIVE),
+    )
+        .into_response()
+}
+
+/// The answer a line at a time, with a blank line every `every` of silence
+/// while the prompt is read, so an asker that has gone shows up as a failed
+/// write and the request is dropped.
+fn lines(mut rx: UnboundedReceiver<StreamEvent>, every: Duration) -> axum::body::Body {
+    let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    axum::body::Body::from_stream(async_stream::stream! {
+        loop {
+            let event = tokio::select! {
+                event = rx.recv() => Some(event),
+                _ = beat.tick() => None,
+            };
+            let Some(event) = event else {
+                yield Ok::<_, Infallible>(String::from("\n"));
+                continue;
+            };
+            let Some(event) = event else {
+                break;
+            };
             let Some(event) = PeerEvent::from_event(event) else {
                 continue;
             };
@@ -177,12 +202,13 @@ pub async fn generate(
                 break;
             }
         }
-    };
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
-        axum::body::Body::from_stream(lines),
-    )
-        .into_response()
+    })
+}
+
+/// One line of an answer, `None` for a keep-alive or a line this node
+/// does not read.
+fn read_line(line: &[u8]) -> Option<PeerEvent> {
+    serde_json::from_slice(line).ok()
 }
 
 /// Asks the node whose API is at `base` to run `req`, and hands back its
@@ -214,7 +240,13 @@ pub async fn generate_on(
     tokio::spawn(async move {
         let mut pending: Vec<u8> = Vec::new();
         loop {
-            let chunk = match answer.chunk().await {
+            // Whoever asked has gone: dropping the answer closes the
+            // connection, and the serving node stops at its next write.
+            let read = tokio::select! {
+                read = answer.chunk() => read,
+                () = tx.closed() => return,
+            };
+            let chunk = match read {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(e) => {
@@ -227,7 +259,7 @@ pub async fn generate_on(
             pending.extend_from_slice(&chunk);
             while let Some(end) = pending.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = pending.drain(..=end).collect();
-                let Ok(event) = serde_json::from_slice::<PeerEvent>(&line) else {
+                let Some(event) = read_line(&line) else {
                     continue;
                 };
                 let ends = event.ends();
@@ -315,5 +347,31 @@ mod tests {
             elapsed: Duration::ZERO,
         };
         assert!(PeerEvent::from_event(progress).is_none());
+    }
+
+    async fn next_line(body: &mut axum::body::Body) -> Option<String> {
+        use http_body::Body as _;
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx))
+            .await?
+            .unwrap();
+        Some(String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_silent_prompt_is_kept_alive_with_blank_lines() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut body = lines(rx, Duration::from_millis(10));
+        assert_eq!(next_line(&mut body).await.as_deref(), Some("\n"));
+        assert_eq!(next_line(&mut body).await.as_deref(), Some("\n"));
+        tx.send(StreamEvent::Token("Hi".into())).unwrap();
+        let line = next_line(&mut body).await.unwrap();
+        assert!(matches!(read_line(line.as_bytes()), Some(PeerEvent::Token(t)) if t == "Hi"));
+        drop(tx);
+        assert_eq!(next_line(&mut body).await, None);
+    }
+
+    #[test]
+    fn a_blank_line_is_not_an_event() {
+        assert!(read_line(b"\n").is_none());
     }
 }
