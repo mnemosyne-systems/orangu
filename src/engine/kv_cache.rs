@@ -1486,13 +1486,16 @@ impl LayerCache {
     /// the ones [`Self::advance_gpu_only`] counted — so a pass that reads
     /// this layer on the host sees every position. One copy and one wait;
     /// `true` once the host holds every row. `false`, with nothing changed,
-    /// for a paged layer (its pages come home through the pool), a mirror
-    /// whose ring has already written over the rows, or a storage this does
-    /// not decode (`Q8_0`).
+    /// for a mirror whose ring has already written over the rows, a
+    /// contiguous mirror in a storage this does not decode (`Q8_0`), or a
+    /// paged layer whose pool keeps a ring.
     pub fn fetch_device_rows(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         use crate::engine::backend::vulkan_shaders::KvStorage;
-        if self.paged.is_some() || self.pending_rows > 0 {
+        if self.pending_rows > 0 {
             return false;
+        }
+        if self.paged.is_some() {
+            return self.fetch_device_page_rows(device, queue);
         }
         let kv_dim = self.kv_dim.max(1);
         let host_rows = self.k.len() / kv_dim;
@@ -1570,6 +1573,125 @@ impl LayerCache {
             self.v.extend_from_slice(&v);
         }
         staging.unmap();
+        true
+    }
+
+    /// Whether [`Self::fetch_device_rows`] would bring this layer's
+    /// device-only rows home, without fetching them.
+    pub fn can_fetch_device_rows(&self) -> bool {
+        use crate::engine::backend::vulkan_shaders::KvStorage;
+        let missing = self.len.saturating_sub(self.host_len());
+        if missing == 0 {
+            return true;
+        }
+        if self.pending_rows > 0 {
+            return false;
+        }
+        if let Some(paged) = self.paged.as_ref() {
+            let pool = &paged.seq.pool;
+            return self.stride == 1
+                && paged.rows_per_page == pool.page_tokens()
+                && pool.layers()[paged.layer].ring.is_none()
+                && paged.pages.len() * paged.rows_per_page >= self.len
+                && pool.device_pages().is_some();
+        }
+        self.gpu.as_ref().is_some_and(|gpu| {
+            !matches!(gpu.kv_storage, KvStorage::Q8_0)
+                && self.mirror_ring().is_none_or(|ring| missing <= ring)
+        })
+    }
+
+    /// [`Self::fetch_device_rows`] for a paged layer: the missing rows sit in
+    /// the pool's device pages, found through the block table, and come home
+    /// to the tail, sealing each page they complete. The device already holds
+    /// them, so the tail counts as uploaded.
+    fn fetch_device_page_rows(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let kv_dim = self.kv_dim.max(1);
+        let host_rows = self.host_len();
+        let missing = self.len.saturating_sub(host_rows);
+        if missing == 0 {
+            return true;
+        }
+        let Some(paged) = self.paged.as_ref() else {
+            return false;
+        };
+        let pool = &paged.seq.pool;
+        let rows_per_page = paged.rows_per_page;
+        if self.stride != 1
+            || rows_per_page != pool.page_tokens()
+            || pool.layers()[paged.layer].ring.is_some()
+            || paged.pages.len() * rows_per_page < self.len
+        {
+            return false;
+        }
+        let Some(pages) = pool.device_pages() else {
+            return false;
+        };
+        let storage = pages.storage;
+        // One run per page the missing rows touch, keys and values each.
+        let mut runs = Vec::new();
+        let mut pos = host_rows;
+        while pos < self.len {
+            let in_page = pos % rows_per_page;
+            let rows = (rows_per_page - in_page).min(self.len - pos);
+            let Some((k_off, v_off, _)) =
+                pool.device_page_offsets(paged.layer, paged.pages[pos / rows_per_page])
+            else {
+                return false;
+            };
+            let at = row_bytes(in_page, kv_dim, storage);
+            runs.push((k_off + at, v_off + at, row_bytes(rows, kv_dim, storage)));
+            pos += rows;
+        }
+        let half: u64 = runs.iter().map(|r| r.2).sum();
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("orangu-server kv page rows home"),
+            size: (2 * half).max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("orangu-server kv page rows home"),
+        });
+        let buffer = &pages.layers[paged.layer];
+        let mut at = 0u64;
+        for &(k, v, bytes) in &runs {
+            encoder.copy_buffer_to_buffer(buffer, k, &staging, at, bytes);
+            encoder.copy_buffer_to_buffer(buffer, v, &staging, half + at, bytes);
+            at += bytes;
+        }
+        queue.submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        const CONTEXT: &str = "bringing a paged layer's device-only rows home";
+        if let Err(err) = device.poll(wgpu::PollType::wait_indefinitely()) {
+            crate::device_lost::fail(CONTEXT, err);
+        }
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            return false;
+        }
+        let (k, v) = {
+            let view = staging
+                .slice(..)
+                .get_mapped_range()
+                .unwrap_or_else(|err| crate::device_lost::fail(CONTEXT, err));
+            let half = half as usize;
+            (
+                device_rows_to_f32(&view[..half], storage),
+                device_rows_to_f32(&view[half..2 * half], storage),
+            )
+        };
+        staging.unmap();
+        for (k, v) in k.chunks_exact(kv_dim).zip(v.chunks_exact(kv_dim)) {
+            self.append_host_row(k, v);
+        }
+        if let Some(paged) = self.paged.as_mut() {
+            paged.tail_uploaded = self.k.len() / kv_dim;
+        }
         true
     }
 
@@ -1884,6 +2006,12 @@ impl LayerCache {
             self.k.len() + self.kv_dim,
             (self.len - self.sealed_rows() - self.pending_rows) * self.kv_dim
         );
+        self.append_host_row(k, v);
+    }
+
+    /// Appends one row behind the host's last, sealing the page it completes;
+    /// `len` is untouched.
+    fn append_host_row(&mut self, k: &[f32], v: &[f32]) {
         if let Some(paged) = self.paged.as_mut()
             && !paged.joined
         {
@@ -4247,6 +4375,14 @@ impl KvCache {
         self.layers
             .iter()
             .all(|layer| layer.kv_dim == 0 || layer.host_len() >= rows)
+    }
+
+    /// Whether [`Self::fetch_device_rows`] would bring every attention
+    /// layer's device-only rows home, without fetching any.
+    pub fn can_fetch_device_rows(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|layer| layer.kv_dim == 0 || layer.can_fetch_device_rows())
     }
 
     /// [`LayerCache::fetch_device_rows`] on every attention layer: `true`

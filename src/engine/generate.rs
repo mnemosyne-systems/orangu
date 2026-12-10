@@ -2433,12 +2433,21 @@ fn run_leg(
                     )
             });
         // A verify that would run on the host, over rows the devices of a split
-        // model are keeping, has nothing to read: this step is a plain one.
-        let rows_in_reach = model.vulkan_backend().is_some()
-            || model.verifies_rows_on_split_devices()
-            || cache
-                .as_ref()
-                .is_some_and(|cache| cache.host_holds_rows(start_pos));
+        // model are keeping, has nothing to read: this step is a plain one. So
+        // is one whose verify reads the host's rows on a device that has left
+        // some there alone, unless they can be brought home — which the
+        // verify does, so a step that drafts nothing fetches nothing.
+        let rows_in_reach = if model.verify_reads_host_rows() {
+            cache.as_ref().is_some_and(|cache| {
+                cache.host_holds_rows(start_pos) || cache.can_fetch_device_rows()
+            })
+        } else {
+            model.vulkan_backend().is_some()
+                || model.verifies_rows_on_split_devices()
+                || cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.host_holds_rows(start_pos))
+        };
         // The draft's length: an echo's and a head's own, else the one the
         // control expects the most tokens a millisecond from — `None` for a
         // plain step.
@@ -2461,7 +2470,6 @@ fn run_leg(
         {
             let control = &draft_control;
             let cut = |bins: &[u8]| control.cut(bins);
-            let started = Instant::now();
             let reasoning = sampler.watches_reasoning().then(|| ReasoningProbe {
                 tokenizer,
                 header: header.clone(),
@@ -2495,6 +2503,7 @@ fn run_leg(
                     yielded,
                     bins,
                     rows: ran,
+                    took,
                 })) => {
                     if !drafter.verifies_with_states() || echo {
                         draft_control.verified(
@@ -2502,7 +2511,7 @@ fn run_leg(
                             bins.len(),
                             &bins,
                             ran,
-                            started.elapsed(),
+                            took,
                             echo.then_some(wide),
                             sharing,
                             in_batch,
@@ -5504,14 +5513,22 @@ impl Drafter<'_> {
 
     /// How sure the drafter was of each token of the `len`-token draft it
     /// just made, in `engine::draft_control`'s bins: prompt lookup by how
-    /// far back its match runs, a draft model by the probability it gave
-    /// each token, a head in the middle bin.
+    /// far back its match runs and whether the earlier occurrences of its
+    /// window agree on each token, a draft model by the probability it gave
+    /// each token, a head in the middle bin (a head's draft is verified
+    /// whole, so its bins cut nothing).
     fn confidence_bins(&mut self, history: &[u32], len: usize) -> Vec<u8> {
-        use super::draft_control::{bin_of_match, bin_of_probability};
+        use super::draft_control::{bin_of_lookup, bin_of_probability};
         match self {
             Drafter::PromptLookup { index, .. } => {
                 let context = index.find(history).map_or(0, |(c, _)| c);
-                vec![bin_of_match(context); len]
+                let support = index.support(history, len);
+                (0..len)
+                    .map(|i| {
+                        let (agree, total) = support.get(i).copied().unwrap_or((0, 0));
+                        bin_of_lookup(context, agree, total)
+                    })
+                    .collect()
             }
             Drafter::Model { .. } => DRAFT_PROBABILITIES.with(|p| {
                 let p = p.borrow();
@@ -5891,6 +5908,10 @@ struct SpeculativeStep {
     bins: Vec<u8>,
     /// Rows the verify ran, padding included: what its time is the price of.
     rows: usize,
+    /// The verify's own compute: its pass (in the batch, the batch's compute
+    /// without the wait for the other rows) and a recurrent state's rollback,
+    /// not the drafting before it.
+    took: std::time::Duration,
 }
 
 /// One speculative step. Takes a draft from `drafter`, verifies the whole of
@@ -5948,7 +5969,8 @@ fn speculative_next(
         && !draft.is_empty()
         && cut(&bins) < draft.len()
     {
-        let keep = cut(&bins).max(1);
+        // Zero when no width beats the plain step.
+        let keep = cut(&bins);
         draft.truncate(keep);
         bins.truncate(keep);
         room = super::draft_control::LENGTHS
@@ -5959,8 +5981,11 @@ fn speculative_next(
             .min(room);
     }
     // Nothing to verify: the plain decode step is the cheaper way to the
-    // same token. A head-based drafter still needs this pass's states.
+    // same token. A head-based drafter still needs this pass's states. A
+    // draft model's cache took in the draft it made; the plain step keeps
+    // only `current`, so the cache goes back to that.
     if draft.is_empty() && !drafter.verifies_with_states() {
+        drafter.commit(start_pos + 1)?;
         return Ok(None);
     }
     let mut input = Vec::with_capacity(1 + draft.len());
@@ -5984,6 +6009,20 @@ fn speculative_next(
     // the verification below goes on to accept last, and only this forward
     // ever computes it.
     let n_rows = input.len();
+    // Cleared first: a step that runs alone leaves no batch compute behind,
+    // and a value an earlier step left would be read as this one's.
+    if let Some((batcher, _)) = batch {
+        batcher.take_last_compute();
+    }
+    // Not on a recurrent cache, whose rejected rows are taken back from a
+    // checkpoint: a row no candidate settles stops the verify early, which
+    // only a cache cut back by length can do.
+    let constrained_k = if checkpoint.is_none() {
+        sampler.device_constrained_k()
+    } else {
+        0
+    };
+    let verify_started = Instant::now();
     let rows: Vec<ForwardOutcome> =
         crate::engine::decode_stages::verify_pass(n_rows, || -> Result<_> {
             Ok(if drafter.verifies_with_states() {
@@ -6006,39 +6045,58 @@ fn speculative_next(
                     input.resize(width, current);
                 }
                 ran = input.len();
-                // A solo verify whose sampler the device can run samples each row
-                // where its logits are and reads back a token or a few candidates a
-                // row (`ModelForward::forward_verify_sampled`): the greedy token, or
+                // A verify whose sampler the device can run samples each row where
+                // its logits are and reads back a token or a few candidates a row
+                // (`ModelForward::forward_verify_sampled`, or as rows of the batched
+                // step): the greedy token, or
                 // the `top_k` a sampled step looks at. Only where the sampler is the
                 // same at every row but for its position — no repeat penalty, whose
                 // window moves with each accepted token — and needs nothing else of
                 // the logits.
-                let device_top_k = sampler.device_top_k();
-                let sampled_on_device = batch.is_none()
-                    && sampler.repeat_penalty() == 1.0
-                    && !sampler.needs_host_logits()
-                    && (sampler.is_greedy() || device_top_k > 0)
-                    && input.len() <= crate::engine::arch::MAX_VERIFY_ROWS;
-                let sampled = if sampled_on_device {
-                    let params = crate::engine::arch::GreedySampleParams {
+                // A row held to a constraint reads back the candidates the
+                // grammar is checked against (`Sampler::sample_constrained`).
+                let device_top_k = if constrained_k > 0 {
+                    constrained_k
+                } else {
+                    sampler.device_top_k()
+                };
+                let device_sample = (sampler.repeat_penalty() == 1.0
+                    && (constrained_k > 0
+                        || (!sampler.needs_host_logits()
+                            && (sampler.is_greedy() || device_top_k > 0)))
+                    && input.len() <= crate::engine::arch::MAX_VERIFY_ROWS)
+                    .then_some(crate::engine::arch::GreedySampleParams {
                         recent_tokens: &[],
                         repeat_penalty: 1.0,
-                        top_k: if sampler.is_greedy() { 0 } else { device_top_k },
-                    };
-                    let rows = vec![params; input.len()];
-                    model.forward_verify_sampled(cache, &input, start_pos, slot_id, &rows)?
-                } else {
-                    None
+                        top_k: if sampler.is_greedy() && constrained_k == 0 {
+                            0
+                        } else {
+                            device_top_k
+                        },
+                    });
+                // Alone in the batch is alone: its verify runs by itself.
+                let alone = batch.is_none_or(|(batcher, _)| batcher.rows() <= 1);
+                let sampled = match device_sample {
+                    Some(params) if alone => {
+                        let rows = vec![params; input.len()];
+                        model.forward_verify_sampled(cache, &input, start_pos, slot_id, &rows)?
+                    }
+                    _ => None,
                 };
                 // A slot in the batch verifies as rows of the batched step, so the
-                // other slots step with it rather than wait for it.
+                // other slots step with it rather than wait for it — sampled there
+                // too, each row in a scratch of its own.
                 let mut rows = match (sampled, batch) {
                     (Some(outcomes), _) => outcomes,
-                    (None, Some((batcher, registration))) => batcher
-                        .verify(Some(registration), model, cache, &input, start_pos, slot_id)?
-                        .into_iter()
-                        .map(ForwardOutcome::Logits)
-                        .collect(),
+                    (None, Some((batcher, registration))) => batcher.verify(
+                        Some(registration),
+                        model,
+                        cache,
+                        &input,
+                        start_pos,
+                        device_sample,
+                        slot_id,
+                    )?,
                     (None, None) => model
                         .forward_verify(cache, &input, start_pos, slot_id)?
                         .into_iter()
@@ -6050,6 +6108,9 @@ fn speculative_next(
                 rows
             })
         })?;
+    let mut took = batch
+        .and_then(|(batcher, _)| batcher.take_last_compute())
+        .unwrap_or_else(|| verify_started.elapsed());
 
     // Verify with the request's own sampler, row by row. `recent` mirrors
     // what `history` would be as accepted tokens are committed, so the repeat
@@ -6064,16 +6125,28 @@ fn speculative_next(
     let rl = sampler.repeat_last_n();
     let mut recent: Vec<u32> = history[history.len().saturating_sub(rl)..].to_vec();
     // A row as the device left it: a picked token, candidates for the
-    // sampler's own draw, or the logits it samples from in full.
+    // sampler's own draw, or the logits it samples from in full. `None` for
+    // a constrained row whose candidates the grammar allows none of.
     let pick = |sampler: &mut Sampler, row: &ForwardOutcome, recent: &[u32], pos: usize| match row {
         ForwardOutcome::Token(t) => {
             sampler.note_device_pick(*t);
-            *t
+            Some(*t)
         }
-        ForwardOutcome::Candidates(c) => sampler.sample_from_candidates(c.clone(), pos),
-        ForwardOutcome::Logits(l) => sampler.sample(l, recent, pos),
+        ForwardOutcome::Candidates(c) if constrained_k > 0 => {
+            sampler.sample_constrained(c.clone(), pos)
+        }
+        ForwardOutcome::Candidates(c) => Some(sampler.sample_from_candidates(c.clone(), pos)),
+        ForwardOutcome::Logits(l) => Some(sampler.sample(l, recent, pos)),
     };
-    let mut chosen = vec![pick(sampler, &rows[0], &recent, start_pos + 1)];
+    let Some(first) = pick(sampler, &rows[0], &recent, start_pos + 1) else {
+        // Not even the first row is settled: the verify's rows go, and the
+        // plain step, which reads every logit when it has to, takes it.
+        cache.truncate(start_pos)?;
+        cache.end_verify_rows();
+        drafter.commit(start_pos + 1)?;
+        return Ok(None);
+    };
+    let mut chosen = vec![first];
     recent.push(chosen[0]);
     let mut matched = 0usize;
     while matched < draft.len() && draft[matched] == chosen[matched] {
@@ -6082,12 +6155,16 @@ fn speculative_next(
         if let Some(probe) = reasoning.as_mut() {
             sampler.set_reasoning(probe.after(chosen[matched]));
         }
-        let next = pick(
+        // A row no candidate settles ends the verify there: the draft token
+        // it would judge is the next step's input instead.
+        let Some(next) = pick(
             sampler,
             &rows[matched + 1],
             &recent,
             start_pos + 2 + matched,
-        );
+        ) else {
+            break;
+        };
         recent.push(next);
         chosen.push(next);
         matched += 1;
@@ -6098,6 +6175,7 @@ fn speculative_next(
     // prefix — its key/value is not committed (it was never an accepted input),
     // so it becomes the next frontier the loop forwards.
     let committed_tokens = start_pos + chosen.len();
+    let rollback_started = Instant::now();
     match &checkpoint {
         // The state has taken in the rejected tokens too: back to the one
         // the verify left behind its last accepted token where the device
@@ -6114,6 +6192,7 @@ fn speculative_next(
         Some(_) => {}
         None => cache.truncate(committed_tokens)?,
     }
+    took += rollback_started.elapsed();
     cache.end_verify_rows();
     // The draft's cache follows the target's exactly, which is what keeps the
     // two models looking at the same context. A drafter with no cache of its
@@ -6129,6 +6208,7 @@ fn speculative_next(
         yielded: chosen.len(),
         bins,
         rows: ran,
+        took,
     }))
 }
 
@@ -6774,6 +6854,11 @@ mod tests {
         /// Exports a state row per position, for a paired MTP head — see
         /// [`StatefulModel::states`].
         states: bool,
+        /// Verifies as a device does, reading back the `n` largest logits a
+        /// row (`ModelForward::forward_verify_sampled`); `0` reads every one.
+        verify_candidates: usize,
+        /// Verifies answered with candidates.
+        candidate_verifies: AtomicUsize,
     }
 
     impl DeterministicModel {
@@ -6804,6 +6889,8 @@ mod tests {
                 started: AtomicUsize::new(0),
                 batches: false,
                 states: false,
+                verify_candidates: 0,
+                candidate_verifies: AtomicUsize::new(0),
             }
         }
 
@@ -6939,6 +7026,37 @@ mod tests {
             }
             let winner = self.winner(cache);
             Ok(self.logits_for(winner))
+        }
+
+        fn forward_verify_sampled(
+            &self,
+            cache: &mut KvCache,
+            tokens: &[u32],
+            start_pos: usize,
+            slot_id: usize,
+            samples: &[crate::engine::arch::GreedySampleParams<'_>],
+        ) -> Result<Option<Vec<ForwardOutcome>>> {
+            if self.verify_candidates == 0 {
+                return Ok(None);
+            }
+            self.candidate_verifies.fetch_add(1, Ordering::Relaxed);
+            let rows = self.forward_all_logits(cache, tokens, start_pos, slot_id)?;
+            Ok(Some(
+                rows.iter()
+                    .zip(samples)
+                    .map(|(logits, sample)| {
+                        // Largest first, ties by id, as the host orders them.
+                        let mut order: Vec<(u32, f32)> = logits
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| (i as u32, v))
+                            .collect();
+                        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        order.truncate(self.verify_candidates.min(sample.top_k as usize));
+                        ForwardOutcome::Candidates(order)
+                    })
+                    .collect(),
+            ))
         }
 
         /// Per-position logits, each identical to what `forward` would have
@@ -10779,6 +10897,48 @@ mod tests {
         drain(rx)
     }
 
+    /// A constrained verify that reads back a few candidates a row emits
+    /// what plain decoding does, including where the grammar allows none of
+    /// a row's candidates: at the first row (the step is a plain one) and
+    /// past it (the verify stops there).
+    #[test]
+    fn a_constrained_verify_from_candidates_emits_what_plain_decoding_does() {
+        let prompt = vec![1u32, 2, 3, 4, 1, 2];
+        let plain = run_request_json(
+            &DeterministicModel::new(9),
+            None,
+            prompt.clone(),
+            greedy_params(),
+        );
+        assert!(plain.1, "the baseline run must finish");
+        for candidates in [1usize, 2, 9] {
+            for disagree_every in [0usize, 2, 3] {
+                for draft_tokens in [2usize, 4] {
+                    let model = DeterministicModel {
+                        verify_candidates: candidates,
+                        ..DeterministicModel::new(9)
+                    };
+                    let draft = Arc::new(DeterministicModel::drafting(9, disagree_every));
+                    let drafted = run_request_json(
+                        &model,
+                        Some((draft, draft_tokens)),
+                        prompt.clone(),
+                        greedy_params(),
+                    );
+                    assert_eq!(
+                        drafted, plain,
+                        "{candidates} candidates, disagree_every {disagree_every}, \
+                         {draft_tokens}-token drafts"
+                    );
+                    assert!(
+                        model.candidate_verifies.load(Ordering::Relaxed) > 0,
+                        "no verify read candidates"
+                    );
+                }
+            }
+        }
+    }
+
     /// Under a JSON constraint a draft still changes nothing that is emitted:
     /// the draft model proposes unconstrained tokens, and verification picks
     /// each position under the constraint as plain decoding does, so the
@@ -10938,6 +11098,63 @@ mod tests {
                 "the draft model drafted {} with room for {room}",
                 drafted.len()
             );
+        }
+    }
+
+    /// A draft cut to nothing is a plain step: the draft model's cache gives
+    /// back the tokens it drafted, so the next step's catch-up starts where
+    /// the history does. Kept, the cache ran ahead of the history and the
+    /// next draft sliced past its end.
+    #[test]
+    fn a_draft_cut_to_nothing_leaves_the_draft_cache_at_the_history() {
+        let target = DeterministicModel::new(8);
+        let draft_model = DeterministicModel::new(8);
+        let mut cache = target.new_kv_cache(64);
+        let mut drafter = Drafter::Model {
+            model: &draft_model,
+            tokens: 4,
+            cache: draft_model.new_kv_cache(64),
+            committed: 0,
+        };
+        let mut sampler = Sampler::new(greedy_params());
+        let mut history: Vec<u32> = vec![1, 2, 3];
+        target
+            .forward(&mut cache, &history[..2], 0, 0)
+            .expect("prompt");
+        let nothing = |_: &[u8]| 0usize;
+        let (mut buf, mut accepted, mut steps) = (VecDeque::new(), 0, 0);
+        for _ in 0..3 {
+            let start_pos = history.len() - 1;
+            let current = *history.last().expect("a token");
+            let step = speculative_next(
+                &target,
+                &mut cache,
+                &mut sampler,
+                &history,
+                current,
+                start_pos,
+                64,
+                &mut drafter,
+                0,
+                4,
+                Some(&nothing),
+                None,
+                &mut buf,
+                &mut accepted,
+                &mut steps,
+                None,
+            )
+            .expect("a step");
+            assert!(step.is_none(), "a draft cut to nothing is a plain step");
+            match &drafter {
+                Drafter::Model { committed, .. } => assert_eq!(*committed, history.len()),
+                _ => unreachable!(),
+            }
+            // The plain step the loop takes instead.
+            let logits = target
+                .forward(&mut cache, &[current], start_pos, 0)
+                .expect("plain step");
+            history.push(crate::engine::sampling::argmax(&logits));
         }
     }
 

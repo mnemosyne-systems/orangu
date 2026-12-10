@@ -2316,32 +2316,6 @@ fn prepare(args: Args) -> Result<Prepared> {
         };
         engine::prompt_weights::prepare(&loaded, prompt_weights);
     }
-    // Prompts on the cores: the pool they run faster in, timed on the
-    // model's widest FFN GEMM at a prompt chunk's width, through the same
-    // path (its `int8` copy, when built) a prompt takes.
-    if engine::prefill_backend::prompts_on_cpu() == Some(true)
-        && engine::cpu_pools::available()
-        && let Some(w) = engine::prompt_weights::probe_matrix(&loaded)
-    {
-        const TOKENS: usize = 256;
-        let x: Vec<f32> = (0..TOKENS * w.in_dim)
-            .map(|i| ((i * 7919) % 257) as f32 / 257.0 - 0.5)
-            .collect();
-        let what = format!("a {TOKENS}-token {}x{} GEMM", w.in_dim, w.out_dim);
-        engine::cpu_pools::choose_prompts(&what, |pool| {
-            engine::cpu_pools::in_pool(pool, || {
-                use engine::backend::Backend as _;
-                let _ = engine::backend::CpuBackend.matmul(&x, TOKENS, &w);
-                (0..3)
-                    .map(|_| {
-                        let t = std::time::Instant::now();
-                        let _ = engine::backend::CpuBackend.matmul(&x, TOKENS, &w);
-                        t.elapsed().as_secs_f64()
-                    })
-                    .reduce(f64::min)
-            })
-        });
-    }
     engine::prefill_backend::mark_cpu_path_ready();
     // A mixture whose routed experts reached the card reserved a streaming
     // region while it loaded, and is never prefilled narrower than the width

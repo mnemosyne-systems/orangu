@@ -477,17 +477,57 @@ fn on_os_threads<T: Send>(items: Vec<T>, work: impl Fn(T) + Sync) {
 /// Fills a mapped staging range from `src` with every core: 4 MiB pieces,
 /// on [`on_os_threads`].
 fn fill_staging(view: wgpu::WriteOnly<'_, [u8]>, src: &[u8]) {
-    const PIECE: usize = 4 << 20;
-    let mut pieces = Vec::with_capacity(src.len().div_ceil(PIECE));
+    fill_staging_pieces(view, src, 4 << 20, |mut piece, bytes, _| {
+        piece.copy_from_slice(bytes)
+    });
+}
+
+/// [`fill_staging`] for a weight's bytes as the device reads them
+/// ([`VulkanBackend::device_weight_bytes`]): a `Q6_K` tensor is rearranged
+/// into its device layout as each core copies its piece, so the layout
+/// costs no pass of its own over the tensor. Pieces start on a whole
+/// number of block pairs, which keeps each block's parity, the one thing
+/// the layout reads from a block's position.
+fn fill_staging_weight(view: wgpu::WriteOnly<'_, [u8]>, src: &[u8], ggml_type: u32) {
+    if ggml_type != crate::engine::quant::GGML_TYPE_Q6_K {
+        fill_staging(view, src);
+        return;
+    }
+    const PAIR: usize = 2 * Q6K_BLOCK;
+    fill_staging_pieces(
+        view,
+        src,
+        (4 << 20) / PAIR * PAIR,
+        |mut piece, bytes, start| {
+            q6k_device_layout_into(&mut piece, bytes, start);
+        },
+    );
+}
+
+/// Splits `view` and `src` into matching pieces of `piece_len` bytes and
+/// runs `fill(view piece, src piece, piece's offset)` for each on
+/// [`on_os_threads`].
+fn fill_staging_pieces(
+    view: wgpu::WriteOnly<'_, [u8]>,
+    src: &[u8],
+    piece_len: usize,
+    fill: impl Fn(wgpu::WriteOnly<'_, [u8]>, &[u8], usize) + Sync,
+) {
+    let mut pieces = Vec::with_capacity(src.len().div_ceil(piece_len));
     let mut rest = view;
-    while rest.len() > PIECE {
-        let (head, tail) = rest.split_at(PIECE);
+    while rest.len() > piece_len {
+        let (head, tail) = rest.split_at(piece_len);
         pieces.push(StagingPiece(head));
         rest = tail;
     }
     pieces.push(StagingPiece(rest));
-    let work: Vec<(StagingPiece<'_>, &[u8])> = pieces.into_iter().zip(src.chunks(PIECE)).collect();
-    on_os_threads(work, |(mut piece, bytes)| piece.0.copy_from_slice(bytes));
+    let work: Vec<(StagingPiece<'_>, &[u8], usize)> = pieces
+        .into_iter()
+        .zip(src.chunks(piece_len))
+        .enumerate()
+        .map(|(i, (piece, bytes))| (piece, bytes, i * piece_len))
+        .collect();
+    on_os_threads(work, |(piece, bytes, start)| fill(piece.0, bytes, start));
 }
 
 /// Appends `src` to the empty `dst` in parallel 4 MiB pieces, written
@@ -794,6 +834,10 @@ pub struct VulkanBackend {
     /// stay out of the host-visible device heap; `None` when that heap's
     /// size is unknown, and then the pair is never created.
     stream_staging: Mutex<Vec<UploadStaging>>,
+    /// How many staging buffers a packed mixture layer keeps busy at once:
+    /// its own stacks, in flight in its submission, and the next layer's,
+    /// staged meanwhile (`moe_ffn_experts`). The most any layer has asked.
+    staging_in_use: std::sync::atomic::AtomicUsize,
     upload_staging_min: Option<u64>,
     /// Backing store for every `CachedOpResources::x_buffer` — see
     /// `ScratchArena`'s own doc comment for why this is a separate arena
@@ -892,6 +936,16 @@ pub struct VulkanBackend {
     /// all per-buffer work) — is hundreds of BOs shorter. Same bump-placement as
     /// `WeightArena`; see `Self::uniform_alloc`.
     uniform_arena: Mutex<ScratchArena>,
+    /// Constant host vectors a chain binds (norm weights, biases, rope
+    /// frequency factors), uploaded once: keyed by where the slice lives and
+    /// how long it is, and kept beside the bits it held, so a slice at a
+    /// reused address with other contents is uploaded afresh. See
+    /// [`Self::upload_const`].
+    const_uploads: Mutex<HashMap<(usize, usize), ConstUpload>>,
+    /// Uniform buffers by their bytes, written once and never again, so a
+    /// chain's shape-only metas are the same buffers pass after pass. See
+    /// [`Self::uniform_of`].
+    uniform_values: Mutex<HashMap<Vec<u8>, wgpu::Buffer>>,
     /// The adapter's own description (the driver's GPU name string) — for
     /// the startup banner.
     pub adapter_name: String,
@@ -1041,14 +1095,20 @@ pub struct VulkanBackend {
     /// The prep kernel of `fused_recurrent_layer`, per `(conv channels,
     /// d_conv, value width, value heads)`, built on first use.
     recurrent_prep_pipelines: Mutex<HashMap<(u32, u32, u32, u32), wgpu::ComputePipeline>>,
-    /// `record_recurrent_rows`'s prep and delta kernels, per `(conv
-    /// channels, d_conv, head dim, key heads, value heads, sigmoid gate,
-    /// grouped)`, built on first use.
+    /// `record_recurrent_rows`'s prep, conv history, delta and output
+    /// kernels, per
+    /// `(conv channels, d_conv, head dim, key heads, value heads, sigmoid
+    /// gate, grouped)`, built on first use.
     #[allow(clippy::type_complexity)]
     recurrent_rows_pipelines: Mutex<
         HashMap<
             (u32, u32, u32, u32, u32, bool, bool),
-            (wgpu::ComputePipeline, wgpu::ComputePipeline),
+            (
+                wgpu::ComputePipeline,
+                wgpu::ComputePipeline,
+                wgpu::ComputePipeline,
+                wgpu::ComputePipeline,
+            ),
         >,
     >,
     /// The Qwen hybrid trunk's device-resident decode step
@@ -3448,6 +3508,17 @@ struct ScratchPool {
 /// widest stripe is well under this, and anything beyond it is evicted
 /// oldest first.
 const SCRATCH_POOL_BYTES: u64 = 192 << 20;
+
+/// A constant vector [`VulkanBackend::upload_const`] uploaded: the bits it
+/// held, and the buffer holding them.
+type ConstUpload = (Box<[u32]>, wgpu::Buffer);
+
+/// The most constant vectors [`VulkanBackend::upload_const`] keeps; past
+/// it the cache starts over (the buffers live on while a chain binds them).
+const CONST_UPLOADS_MAX: usize = 8192;
+
+/// The most distinct values [`VulkanBackend::uniform_of`] keeps.
+const UNIFORM_VALUES_MAX: usize = 8192;
 
 /// While alive, every `scratch_buffer` on this thread comes from and
 /// returns to the thread's pool — one per prefill layer, opened by the
@@ -6446,6 +6517,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             stream_region: Mutex::new((0, false)),
             moe_scratch: Mutex::new(Vec::new()),
             stream_staging: Mutex::new(Vec::new()),
+            staging_in_use: std::sync::atomic::AtomicUsize::new(0),
             upload_staging_min,
             weight_cache: Arc::new(Mutex::new(WeightArena {
                 chunks: Vec::new(),
@@ -6480,6 +6552,8 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             row_gather_pipelines: Mutex::new(HashMap::new()),
             ple_projection_cache: Mutex::new(HashMap::new()),
             uniform_arena: Mutex::new(ScratchArena::new()),
+            const_uploads: Mutex::new(HashMap::new()),
+            uniform_values: Mutex::new(HashMap::new()),
             adapter_name,
             devices: device::capped(candidates),
             device_selection: selected,
@@ -7432,11 +7506,9 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         w: &QuantMatrix,
         encoder: Option<&mut wgpu::CommandEncoder>,
     ) -> Option<(wgpu::Buffer, u64, u64)> {
-        let (waddr, wlen) = w.cache_key();
-        let device_bytes = Self::device_weight_bytes(w);
-        let bytes = &*device_bytes;
-        let key = (waddr, wlen, w.ggml_type(), bytes.len());
-        let size = (bytes.len() as u64).next_multiple_of(16);
+        let key = Self::staged_key(w);
+        let bytes_len = w.raw_bytes().len();
+        let size = (bytes_len as u64).next_multiple_of(16);
         let align = (self.device.limits().min_storage_buffer_offset_alignment as u64).max(16);
         let mut slot = self.stream_arena.lock().expect("stream arena poisoned");
         let arena = slot.get_or_insert_with(|| {
@@ -7475,7 +7547,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         if self.upload_staging_min.is_some() {
             self.copy_staged_weight(w, key, &arena.buffer, offset, size, encoder);
         } else {
-            self.write_weight_bytes(&arena.buffer, offset, bytes);
+            self.write_weight_bytes(&arena.buffer, offset, &Self::device_weight_bytes(w));
         }
         arena.upload_ns += t.elapsed().as_nanos();
         arena.next_offset = offset + size;
@@ -7504,10 +7576,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             // written when it is placed, not before.
             return;
         };
-        let (waddr, wlen) = w.cache_key();
-        let device_bytes = Self::device_weight_bytes(w);
-        let bytes = &*device_bytes;
-        let key = (waddr, wlen, w.ggml_type(), bytes.len());
+        let key = Self::staged_key(w);
         if let Some(arena) = self
             .stream_arena
             .lock()
@@ -7524,18 +7593,26 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         {
             return;
         }
-        self.stage_into(&mut staging, min, key, bytes);
+        self.stage_into(&mut staging, min, key, w);
     }
 
-    /// Stages `bytes` under `key` in the least recently used half, mapping
-    /// it first if its last copy has not been waited for.
+    /// The key a weight is staged and placed in the region under: its
+    /// file bytes, type and length (its device layout is the same length).
+    fn staged_key(w: &QuantMatrix) -> WeightCacheKey {
+        let (waddr, wlen) = w.cache_key();
+        (waddr, wlen, w.ggml_type(), w.raw_bytes().len())
+    }
+
+    /// Stages `w`'s device bytes under `key` in the least recently used
+    /// half, mapping it first if its last copy has not been waited for.
     fn stage_into(
         &self,
         staging: &mut Vec<UploadStaging>,
         min: u64,
         key: WeightCacheKey,
-        bytes: &[u8],
+        w: &QuantMatrix,
     ) {
+        let bytes = w.raw_bytes();
         let size = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         let clock = staging.iter().map(|s| s.used_at).max().unwrap_or(0) + 1;
         let make = |capacity: u64| UploadStaging {
@@ -7556,7 +7633,15 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         // whose copies are still in flight waits for the whole submission,
         // and the fill meant to hide behind the card's work sat after it
         // instead (22 ms a layer, measured).
-        let halves = if self.packs_experts() { 3 } else { 2 };
+        // A layer whose next layer has more than one stack to stage keeps
+        // more busy at once: its own, in flight, and all of the next's.
+        let halves = if self.packs_experts() {
+            self.staging_in_use
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(3)
+        } else {
+            2
+        };
         while staging.len() < halves {
             staging.push(make(size.max(min)));
         }
@@ -7606,7 +7691,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
                 .slice(..size)
                 .get_mapped_range_mut()
                 .expect("the staging half is mapped");
-            fill_staging(view.slice(..bytes.len()), bytes);
+            fill_staging_weight(view.slice(..bytes.len()), bytes, w.ggml_type());
             if size as usize > bytes.len() {
                 view.slice(bytes.len()..).fill(0);
             }
@@ -7623,10 +7708,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
     /// [`Self::release_staged`] says the copies are recorded.
     fn staged_half(&self, w: &QuantMatrix) -> (usize, WeightCacheKey) {
         let min = self.upload_staging_min.expect("the staging pair is in use");
-        let (waddr, wlen) = w.cache_key();
-        let device_bytes = Self::device_weight_bytes(w);
-        let bytes = &*device_bytes;
-        let key = (waddr, wlen, w.ggml_type(), bytes.len());
+        let key = Self::staged_key(w);
         let mut staging = self.stream_staging.lock().expect("upload staging poisoned");
         let found = staging
             .iter()
@@ -7634,7 +7716,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         let at = match found {
             Some(at) => at,
             None => {
-                self.stage_into(&mut staging, min, key, bytes);
+                self.stage_into(&mut staging, min, key, w);
                 staging
                     .iter()
                     .position(|s| s.filled.is_some_and(|(k, _)| k == key))
@@ -7722,7 +7804,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         {
             Some(at) => at,
             None => {
-                self.stage_into(&mut staging, min, key, &Self::device_weight_bytes(w));
+                self.stage_into(&mut staging, min, key, w);
                 staging
                     .iter()
                     .position(|s| s.filled.is_some_and(|(k, _)| k == key))
@@ -12335,6 +12417,88 @@ impl VulkanBackend {
         buffer
     }
 
+    /// `data`, a vector that does not change between calls (a norm weight, a
+    /// bias), on the device: uploaded on first use and the same buffer from
+    /// then on, so a chain that binds it every pass neither allocates nor
+    /// writes it again — and binds the same buffer each pass. A slice is
+    /// recognised by its address and length and checked against the bits it
+    /// held, so contents that did change are uploaded afresh rather than
+    /// served stale. Never written after its upload, which lands before any
+    /// command that reads it, so a parked encoder cannot see it change.
+    fn upload_const(&self, data: &[f32]) -> wgpu::Buffer {
+        let key = (data.as_ptr() as usize, data.len());
+        let bits: &[u32] = bytemuck::cast_slice(data);
+        let mut uploads = self
+            .const_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((held, buffer)) = uploads.get(&key)
+            && **held == *bits
+        {
+            return buffer.clone();
+        }
+        if uploads.len() >= CONST_UPLOADS_MAX {
+            uploads.clear();
+        }
+        let buffer = self.upload_new(data);
+        uploads.insert(key, (bits.into(), buffer.clone()));
+        buffer
+    }
+
+    /// A new uniform buffer holding `bytes`, the caller's to rewrite.
+    fn fresh_uniform(&self, bytes: &[u8], label: &str) -> wgpu::Buffer {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buffer, 0, bytes);
+        buffer
+    }
+
+    /// [`Self::elem_meta_buffer`] shared, as [`Self::shared_elem_meta`].
+    fn shared_elem_meta_eps(&self, len: u32, extra: f32) -> wgpu::Buffer {
+        self.shared_elem_meta(len, 0, extra)
+    }
+
+    /// [`Self::elem_meta_buffer_aux_extra`] shared: one buffer per value
+    /// ([`Self::uniform_of`]), for a pass's own metas that nothing rewrites.
+    fn shared_elem_meta(&self, len: u32, aux: u32, extra: f32) -> wgpu::Buffer {
+        let meta = ElemMeta {
+            len,
+            aux,
+            extra,
+            out_scale: 0.0,
+        };
+        self.uniform_of(bytemuck::bytes_of(&meta), "orangu-server shared elem meta")
+    }
+
+    /// A uniform buffer holding `bytes`, one per distinct value: created
+    /// and written on first use, never written again, so a meta that
+    /// depends only on a pass's shape is the same buffer every pass.
+    fn uniform_of(&self, bytes: &[u8], label: &str) -> wgpu::Buffer {
+        let mut values = self
+            .uniform_values
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(buffer) = values.get(bytes) {
+            return buffer.clone();
+        }
+        if values.len() >= UNIFORM_VALUES_MAX {
+            values.clear();
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buffer, 0, bytes);
+        values.insert(bytes.to_vec(), buffer.clone());
+        buffer
+    }
+
     /// A storage buffer of `len_f32` elements that is **never recycled** —
     /// for anything the host writes with `write_buffer`, which lands at the
     /// next submission regardless of what a parked encoder on this thread
@@ -12359,15 +12523,7 @@ impl VulkanBackend {
             extra: 0.0,
             out_scale: 0.0,
         };
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("orangu-server bias meta"),
-            size: std::mem::size_of::<ElemMeta>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&buffer, 0, bytemuck::bytes_of(&meta));
-        buffer
+        self.fresh_uniform(bytemuck::bytes_of(&meta), "orangu-server bias meta")
     }
 
     fn elem_meta_buffer(&self, len: u32, extra: f32) -> wgpu::Buffer {
@@ -12377,15 +12533,7 @@ impl VulkanBackend {
             extra,
             out_scale: 0.0,
         };
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("orangu-server elem meta"),
-            size: std::mem::size_of::<ElemMeta>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&buffer, 0, bytemuck::bytes_of(&meta));
-        buffer
+        self.fresh_uniform(bytemuck::bytes_of(&meta), "orangu-server elem meta")
     }
 
     /// `ElemMeta` with both `aux` and `extra` set — the gated-delta kernel's
@@ -12397,15 +12545,7 @@ impl VulkanBackend {
             extra,
             out_scale: 0.0,
         };
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("orangu-server elem meta"),
-            size: std::mem::size_of::<ElemMeta>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&buffer, 0, bytemuck::bytes_of(&meta));
-        buffer
+        self.fresh_uniform(bytemuck::bytes_of(&meta), "orangu-server elem meta")
     }
 
     fn elem_meta_buffer_aux(&self, len: u32, aux: u32) -> wgpu::Buffer {
@@ -12415,15 +12555,7 @@ impl VulkanBackend {
             extra: 0.0,
             out_scale: 0.0,
         };
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("orangu-server elem meta"),
-            size: std::mem::size_of::<ElemMeta>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&buffer, 0, bytemuck::bytes_of(&meta));
-        buffer
+        self.fresh_uniform(bytemuck::bytes_of(&meta), "orangu-server elem meta")
     }
 
     /// Whether the integer-dot GEMM serves `w` at `n_tokens` — a `Q4_K`
@@ -13270,6 +13402,11 @@ impl VulkanBackend {
                 .map(|op| (op.rows_per_expert * op.stack.row_bytes()) as u64)
                 .sum();
             let dn_per_expert = (down.rows_per_expert * down.stack.row_bytes()) as u64;
+            let staged_ahead = if expert_prefetch() { prefetch.len() } else { 0 };
+            self.staging_in_use.fetch_max(
+                gu_stacks.len() + 1 + staged_ahead,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             // Each stack of a stripe starts at an aligned offset and is
             // bound padded to 16; the budget has to cover both.
             let overhead = (gu_stacks.len() as u64 + 1) * (align + 16);
@@ -14149,7 +14286,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let tile = vulkan_shaders::MMQ_MAX_TILE_TOKENS as usize;
         let words = n_tokens.div_ceil(tile) * tile * in_dim.div_ceil(256) * 96;
         let q8 = self.scratch_buffer(words);
-        let meta = self.elem_meta_buffer_aux((n_tokens * in_dim) as u32, in_dim as u32);
+        let meta = self.shared_elem_meta((n_tokens * in_dim) as u32, in_dim as u32, 0.0);
         let bg = self.elem3_bind_group(x, &q8, &meta);
         let wg = ((n_tokens * in_dim / 32) as u32).div_ceil(64);
         (q8, bg, wg, meta)
@@ -14481,7 +14618,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The norm, written straight into each projection's own input
         // region and in the same pass as the projections: a copy between
         // them would end the pass, at every layer of every step.
-        let norm_w = self.upload_new(attn_norm);
+        let norm_w = self.upload_const(attn_norm);
         let norm_meta = self.elem_meta_buffer(n_embd as u32, input.eps);
         let rows_bytes = row_bytes * n_rows as u64;
         let norm_into = |g: &CachedOpResources| {
@@ -14824,15 +14961,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     /// A meta buffer holding `meta` as given, every field the caller's.
     fn elem_meta_buffer_of(&self, meta: ElemMeta) -> wgpu::Buffer {
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("orangu-server elem meta scaled"),
-            size: std::mem::size_of::<ElemMeta>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&buffer, 0, bytemuck::bytes_of(&meta));
-        buffer
+        self.fresh_uniform(bytemuck::bytes_of(&meta), "orangu-server elem meta scaled")
     }
 
     /// `vulkan_shaders::shader_source_kv_cast`'s `CastMeta` — byte-for-byte
@@ -15546,7 +15675,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         debug_assert_eq!(ff.len(), half);
 
         let x_buf = self.upload_new(x);
-        let ff_buf = self.upload_new(ff);
+        let ff_buf = self.upload_const(ff);
         let meta = RopeMeta {
             n_head: n_head as u32,
             head_dim: head_dim as u32,
@@ -15627,7 +15756,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let x_buf = self.upload_new(x);
         let w_buf = self.upload_new(weight);
-        let ff_buf = self.upload_new(ff);
+        let ff_buf = self.upload_const(ff);
         let meta_buf = self.fused_norm_rope_meta_buffer(
             n_head as u32,
             head_dim as u32,
@@ -16261,7 +16390,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 n_embd_bytes,
                 "orangu-server fused ple x3 arena chunk",
             );
-        let post_norm_w = self.upload_new(ple.post_norm);
+        let post_norm_w = self.upload_const(ple.post_norm);
         let meta_plain = self.elem_meta_buffer(per_layer_dim as u32, 0.0);
         let wg = (per_layer_dim as u32).div_ceil(64);
 
@@ -16529,9 +16658,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 "orangu-server fused x2 arena chunk",
             );
 
-        let attn_post_norm_w = input.attn_post_norm.map(|w| self.upload_new(w));
-        let ffn_norm_w = self.upload_new(input.ffn_norm);
-        let ffn_post_norm_w = input.ffn_post_norm.map(|w| self.upload_new(w));
+        let attn_post_norm_w = input.attn_post_norm.map(|w| self.upload_const(w));
+        let ffn_norm_w = self.upload_const(input.ffn_norm);
+        let ffn_post_norm_w = input.ffn_post_norm.map(|w| self.upload_const(w));
         let meta_embd_eps = self.elem_meta_buffer(n_embd as u32, input.eps);
         // The post-norms' own epsilon where the architecture has one; the
         // fused norm pair takes a single epsilon, so it is skipped then.
@@ -16954,7 +17083,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x1 = self.scratch_buffer(n_embd);
         // The post-norm's own epsilon where the architecture gives the two
         // norms different ones; `0.0` is the plain add's length-only meta.
-        let post_norm_w = input.attn_post_norm.map(|w| self.upload_new(w));
+        let post_norm_w = input.attn_post_norm.map(|w| self.upload_const(w));
         let meta = match post_norm_w {
             Some(_) => {
                 self.elem_meta_buffer(n_embd as u32, input.post_norm_eps.unwrap_or(input.eps))
@@ -19562,7 +19691,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         self.upload_recurrent_consts(core, conv_kernel, dt_bias, ssm_a);
         let state_len = core.layout.state_len;
         let conv_len = core.layout.conv_len;
-        let (prep, delta) = {
+        let (prep, history, delta, delta_out) = {
             let key = (
                 conv_channels as u32,
                 d_conv as u32,
@@ -19608,14 +19737,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             ),
                         ),
                         build(
+                            "orangu-server recurrent conv history rows",
+                            vulkan_shaders::shader_source_recurrent_conv_history_rows(
+                                key.0,
+                                key.1,
+                                value_dim as u32,
+                                key.4,
+                                state_len as u32,
+                            ),
+                        ),
+                        build(
                             "orangu-server gated delta rows",
                             vulkan_shaders::shader_source_gated_delta_rows(
                                 key.2,
                                 key.3,
                                 key.4,
-                                sigmoid_gate,
                                 grouped,
                                 conv_len as u32,
+                            ),
+                        ),
+                        build(
+                            "orangu-server gated delta rows out",
+                            vulkan_shaders::shader_source_gated_delta_rows_out(
+                                key.2,
+                                key.3,
+                                key.4,
+                                sigmoid_gate,
                             ),
                         ),
                     )
@@ -19648,7 +19795,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let row_elems = total_rows * n_embd;
         let normed = self.scratch_buffer(row_elems);
         let bg_norm = (!attn_norm.is_empty()).then(|| {
-            let norm_w = self.upload_new(attn_norm);
+            let norm_w = self.upload_const(attn_norm);
             let meta_embd = self.elem_meta_buffer(n_embd as u32, eps);
             self.elem4_bind_group(
                 BindSrc::Slice(x.0, x.1, (row_elems as u64) * 4),
@@ -19789,15 +19936,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 label: Some("orangu-server recurrent rows step pass"),
                 timestamp_writes: None,
             });
-            for seq in &bufs {
+            let (_, _, delta_cols) = vulkan_shaders::gated_delta_rows_layout(hd as u32);
+            for (seq, &(n, _)) in bufs.iter().zip(&widths) {
                 pass.set_pipeline(&prep);
                 pass.set_bind_group(0, &seq.bg_prep, &[]);
-                pass.dispatch_workgroups(self.strided_workgroups(inp), 1, 1);
+                pass.dispatch_workgroups(self.strided_workgroups(inp), n as u32, 1);
                 self.op_stamp(&mut pass, "rr.prep");
+                pass.set_pipeline(&history);
+                pass.dispatch_workgroups(self.strided_workgroups(conv_channels), 1, 1);
+                self.op_stamp(&mut pass, "rr.prep_history");
                 pass.set_pipeline(&delta);
                 pass.set_bind_group(0, &seq.bg_delta, &[]);
-                pass.dispatch_workgroups(n_v as u32, 1, 1);
+                pass.dispatch_workgroups(hd as u32 / delta_cols, n_v as u32, 1);
                 self.op_stamp(&mut pass, "rr.delta");
+                pass.set_pipeline(&delta_out);
+                pass.set_bind_group(0, &seq.bg_delta, &[]);
+                pass.dispatch_workgroups(n_v as u32, n as u32, 1);
+                self.op_stamp(&mut pass, "rr.delta_out");
             }
         }
         // One sequence's outputs are read where its kernel wrote them;
@@ -21747,8 +21902,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         };
         let attn_norm_rows = match (x_gpu, attn_norm) {
             (Some((xb, xoff)), Some(w)) => {
-                let w_buf = self.upload_new(w);
-                let meta = self.elem_meta_buffer(n_embd as u32, eps);
+                let w_buf = self.upload_const(w);
+                let meta = self.shared_elem_meta_eps(n_embd as u32, eps);
                 let bg = self.elem4_bind_group(
                     BindSrc::Slice(xb, xoff, normed_bytes),
                     &w_buf,
@@ -21905,10 +22060,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             .as_ref()
             .map(|e| e.lock().unwrap_or_else(|p| p.into_inner()));
 
-        let ff_buf = self.upload_new(ff);
+        let ff_buf = self.upload_const(ff);
         // Projection biases, applied before anything reads the projections.
         let q_bias_bg = q_bias.map(|b| {
-            let w = self.upload_new(b);
+            let w = self.upload_const(b);
             let meta = self.bias_meta_buffer((n_tokens * n_head * head_dim) as u32, b.len() as u32);
             let bg = self.elem3_bind_group(&w, q_g.output_src(), &meta);
             (bg, w, meta)
@@ -21918,7 +22073,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // still normalize, and `llama`/`qwen2`/`mistral` do not.
         let q_stage = match q_norm {
             Some(w) => {
-                let norm_w = self.upload_new(w);
+                let norm_w = self.upload_const(w);
                 let meta = self.fused_norm_rope_meta_buffer(
                     n_head as u32,
                     head_dim as u32,
@@ -21996,15 +22151,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             .zip(kv_guards.as_ref())
             .map(|(proj, (k_g, v_g))| {
                 let owns_v = v_g.is_some();
-                let k_norm_w = proj.k_norm.map(|w| self.upload_new(w));
+                let k_norm_w = proj.k_norm.map(|w| self.upload_const(w));
                 let k_bias_bg = proj.k_bias.map(|b| {
-                    let w = self.upload_new(b);
+                    let w = self.upload_const(b);
                     let meta = self.bias_meta_buffer((n_tokens * kv_dim) as u32, b.len() as u32);
                     let bg = self.elem3_bind_group(&w, k_g.output_src(), &meta);
                     (bg, w, meta)
                 });
                 let v_bias_bg = proj.v_bias.zip(v_g.as_ref()).map(|(b, g)| {
-                    let w = self.upload_new(b);
+                    let w = self.upload_const(b);
                     let meta = self.bias_meta_buffer((n_tokens * kv_dim) as u32, b.len() as u32);
                     let bg = self.elem3_bind_group(&w, g.output_src(), &meta);
                     (bg, w, meta)
@@ -22467,7 +22622,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if let Some(g) = &gate_g {
                 // `attn_out *= sigmoid(gate)`, in place, before anything
                 // reads attention's rows.
-                let meta = self.elem_meta_buffer(q_elems as u32, 0.0);
+                let meta = self.shared_elem_meta_eps(q_elems as u32, 0.0);
                 let bg = self.elem3_bind_group(g.output_src(), out_slice, &meta);
                 pass.set_pipeline(&self.sigmoid_gate_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
@@ -22788,9 +22943,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // not a norm with weights of one — that would still normalize. It is
         // *no norm*: the residual add runs on its own. So there is no weight to
         // upload, and the bind group below is built for a different pipeline.
-        let attn_post_norm_w = attn_post_norm.map(|w| self.upload_new(w));
-        let ffn_norm_w = self.upload_new(ffn_norm);
-        let ffn_post_norm_w = ffn_post_norm.map(|w| self.upload_new(w));
+        let attn_post_norm_w = attn_post_norm.map(|w| self.upload_const(w));
+        let ffn_norm_w = self.upload_const(ffn_norm);
+        let ffn_post_norm_w = ffn_post_norm.map(|w| self.upload_const(w));
         let upload_ms = t_upload.ms();
         let t_bind = TraceClock::start();
         // `x1` is the layer's value after the attention residual; it is both
@@ -22805,13 +22960,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 BindSrc::Whole(&out_owned)
             }
         };
-        let meta_embd = self.elem_meta_buffer(n_embd as u32, eps);
+        let meta_embd = self.shared_elem_meta_eps(n_embd as u32, eps);
         // The post-norms' own epsilon where the architecture gives them one.
         let meta_embd_post = post_norm_eps
             .filter(|e| *e != eps)
-            .map(|e| self.elem_meta_buffer(n_embd as u32, e));
+            .map(|e| self.shared_elem_meta_eps(n_embd as u32, e));
         let meta_post = meta_embd_post.as_ref().unwrap_or(&meta_embd);
-        let meta_ffn = self.elem_meta_buffer((n_tokens * ffn_len) as u32, 0.0);
+        let meta_ffn = self.shared_elem_meta_eps((n_tokens * ffn_len) as u32, 0.0);
 
         // Two shapes for the same step. With a post-norm it is
         // `rmsnorm_add_rows` over `elem5` (wo_out, weight, residual, out,
@@ -22819,7 +22974,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // (wo_out, residual, out, meta). The meta differs too: the row kernel
         // is dispatched per row and needs the row width, the elementwise one is
         // dispatched over the whole tensor and needs its length.
-        let meta_row_elems = self.elem_meta_buffer(row_elems as u32, 0.0);
+        let meta_row_elems = self.shared_elem_meta_eps(row_elems as u32, 0.0);
         let bg_attn_resid = attn_post_norm_w
             .as_ref()
             .map(|w| self.elem5_bind_group(wo_g.output_src(), w, residual_src, &x1, meta_post));
@@ -23160,18 +23315,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 .write_buffer(&wo_g.x_buffer, wo_g.x_offset, bytemuck::cast_slice(a));
         }
         let residual_buf = self.upload_new(residual);
-        let attn_post_norm_w = self.upload_new(attn_post_norm);
-        let router_w = self.upload_new(router_weight);
-        let ffn_norm_w = self.upload_new(ffn_norm);
-        let shared_post_norm_w = self.upload_new(shared_post_norm);
+        let attn_post_norm_w = self.upload_const(attn_post_norm);
+        let router_w = self.upload_const(router_weight);
+        let ffn_norm_w = self.upload_const(ffn_norm);
+        let shared_post_norm_w = self.upload_const(shared_post_norm);
         let x1 = self.scratch_buffer(row_elems);
         let ffn_normed = self.scratch_buffer(row_elems);
         let shared = self.scratch_buffer(row_elems);
         // `x1 ++ logits`, for one readback.
         let head_len = row_elems + n_tokens * n_expert;
         let head_out = self.scratch_buffer(head_len);
-        let meta_embd = self.elem_meta_buffer(n_embd as u32, eps);
-        let meta_ffn = self.elem_meta_buffer((n_tokens * ffn_len) as u32, 0.0);
+        let meta_embd = self.shared_elem_meta_eps(n_embd as u32, eps);
+        let meta_ffn = self.shared_elem_meta_eps((n_tokens * ffn_len) as u32, 0.0);
         let normed_bytes = (row_elems as u64) * 4;
 
         let bg_attn_resid = self.elem5_bind_group(
@@ -23465,7 +23620,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // chains' dispatches — safe only for memory nothing else reads.
         let x_staged = self.upload_new(x);
         let gathered_buf = self.upload_new(gathered);
-        let norm_w = self.upload_new(proj_norm);
+        let norm_w = self.upload_const(proj_norm);
         let row_cap = prefill_rows_capacity(n_tokens);
         let out = self.fresh_buffer(n_layer * row_cap * per_layer);
         let meta = PleInMeta {
@@ -23676,10 +23831,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             _ => None,
         };
         let tail_res = tail.map(|t| {
-            let w = self.upload_new(t.post_norm);
+            let w = self.upload_const(t.post_norm);
             let meta = match t.out_scale {
                 Some(scale) => self.elem_meta_buffer_scaled(out_dim as u32, t.eps, scale),
-                None => self.elem_meta_buffer(out_dim as u32, t.eps),
+                None => self.shared_elem_meta_eps(out_dim as u32, t.eps),
             };
             let residual: BindSrc<'_> = match (x, &x_staged) {
                 (AttnOutSrc::Host(_), Some(staged)) => BindSrc::Whole(staged),
@@ -23701,7 +23856,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let t_bg = TraceClock::start();
         let elems = n_tokens * per_layer_dim;
-        let meta = self.elem_meta_buffer(elems as u32, 0.0);
+        let meta = self.shared_elem_meta_eps(elems as u32, 0.0);
         let bg_gelu_mul = self.elem4_bind_group(
             gate_g.output_src(),
             per_layer_src,
@@ -24312,14 +24467,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // bias[i % row]` over an `elem3` binding — with the row width in the
         // meta's `aux`.
         let q_bias_bg = input.q_bias.map(|b| {
-            let w = self.upload_new(b);
+            let w = self.upload_const(b);
             let meta =
                 self.bias_meta_buffer((input.n_head * input.head_dim) as u32, b.len() as u32);
             let bg = self.elem3_bind_group(&w, wq_g.output_src(), &meta);
             (bg, w, meta)
         });
 
-        let q_ff = self.upload_new(ff);
+        let q_ff = self.upload_const(ff);
         // Two shapes, as on the prefill side. With a per-head Q norm it is the
         // fused norm+RoPE kernel over `elem4` (weight, freq-factors, q, meta),
         // dispatched one workgroup per head. Without one it is the standalone
@@ -24328,7 +24483,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let (q_norm_w, q_norm_rope_meta_buf, q_norm_rope_bg, q_norm_rope_wg, q_rope_only) =
             match input.q_norm {
                 Some(w) => {
-                    let q_norm_w = self.upload_new(w);
+                    let q_norm_w = self.upload_const(w);
                     let meta = self.fused_norm_rope_meta_buffer(
                         input.n_head as u32,
                         input.head_dim as u32,
@@ -24365,14 +24520,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let owns_v = wv_g.is_some();
 
             let k_bias_bg = proj.k_bias.map(|b| {
-                let w = self.upload_new(b);
+                let w = self.upload_const(b);
                 let meta = self
                     .bias_meta_buffer((input.n_head_kv * input.head_dim) as u32, b.len() as u32);
                 let bg = self.elem3_bind_group(&w, wk_guard.output_src(), &meta);
                 (bg, w, meta)
             });
             let v_bias_bg = proj.v_bias.zip(wv_g).map(|(b, g)| {
-                let w = self.upload_new(b);
+                let w = self.upload_const(b);
                 let meta = self
                     .bias_meta_buffer((input.n_head_kv * input.head_dim) as u32, b.len() as u32);
                 let bg = self.elem3_bind_group(&w, g.output_src(), &meta);
@@ -24381,8 +24536,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             let k_norm_rope = if let Some(k_norm) = proj.k_norm {
                 if owns_v {
-                    let k_norm_w = self.upload_new(k_norm);
-                    let k_ff = self.upload_new(ff);
+                    let k_norm_w = self.upload_const(k_norm);
+                    let k_ff = self.upload_const(ff);
                     let meta_buf = self.fused_norm_rope_meta_buffer(
                         input.n_head_kv as u32,
                         input.head_dim as u32,
@@ -24403,7 +24558,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         k_ff,
                     }
                 } else {
-                    let k_norm_w = self.upload_new(k_norm);
+                    let k_norm_w = self.upload_const(k_norm);
                     let k_norm_meta = self.perhead_norm_meta_buffer(
                         input.n_head_kv as u32,
                         input.head_dim as u32,
@@ -24412,7 +24567,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let k_norm_bg =
                         self.elem3_bind_group(&k_norm_w, wk_guard.output_src(), &k_norm_meta);
 
-                    let k_ff = self.upload_new(ff);
+                    let k_ff = self.upload_const(ff);
                     let k_rope_meta_buf = self.rope_meta_buffer(
                         input.n_head_kv as u32,
                         1,
@@ -24437,7 +24592,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else {
                 // No per-head K norm: RoPE alone, on the standalone kernel's
                 // `elem3` binding and dispatched over pairs rather than heads.
-                let k_ff = self.upload_new(ff);
+                let k_ff = self.upload_const(ff);
                 let meta = self.rope_meta_buffer(
                     input.n_head_kv as u32,
                     1,
@@ -26764,7 +26919,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 n_embd_bytes,
                 "orangu-server fused layer normed arena chunk",
             );
-        let attn_norm_w = self.upload_new(attn_norm);
+        let attn_norm_w = self.upload_const(attn_norm);
         let meta = self.elem_meta_buffer(n_embd as u32, eps);
         let attn_norm_bg = self.elem4_bind_group(
             BindSrc::Slice(&x_buf, x_buf_offset, n_embd_bytes),
@@ -28144,7 +28299,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // Cached for the next call, so fresh rather than pooled
                     // scratch (see `record_fused_attention`'s dispatch).
                     let scaled = self.fresh_buffer(total);
-                    let norm_w = self.upload_new(proj_norm);
+                    let norm_w = self.upload_const(proj_norm);
                     let gathered = self.fresh_buffer(total);
                     let summed = self.fresh_buffer(total);
                     let final_buf = self.fresh_buffer(total);
@@ -28910,7 +29065,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             AttnOutSrc::Gpu(b, off, _) => BindSrc::Slice(b, off, normed_bytes),
         };
-        let norm_w = self.upload_new(output_norm);
+        let norm_w = self.upload_const(output_norm);
         let meta_embd = self.elem_meta_buffer(n_embd as u32, eps);
         // The norm writes straight into the head's input region.
         let bg_norm = self.elem4_bind_group(
@@ -29966,17 +30121,34 @@ mod kv_cache_selection_tests;
 /// on at least a four-byte boundary, so an offset from its start has the
 /// same alignment as the address a kernel reads.
 fn q6k_device_layout(bytes: &[u8]) -> Vec<u8> {
-    const BLOCK: usize = 210;
-    let mut out = bytes.to_vec();
-    let mut b = 0;
-    while b + BLOCK <= bytes.len() {
-        if b % 4 == 2 {
-            out[b..b + 2].copy_from_slice(&bytes[b + 208..b + BLOCK]);
-            out[b + 2..b + BLOCK].copy_from_slice(&bytes[b..b + 208]);
-        }
-        b += BLOCK;
-    }
+    let mut out = vec![0u8; bytes.len()];
+    q6k_device_layout_into(&mut wgpu::WriteOnly::from(&mut out[..]), bytes, 0);
     out
+}
+
+/// One `Q6_K` block's bytes.
+const Q6K_BLOCK: usize = 210;
+
+/// [`q6k_device_layout`] of `bytes` written into `out`, for a piece of a
+/// tensor that starts `start` bytes into it (a whole number of blocks):
+/// a block at an offset of 2 mod 4 moves its last two bytes to its front,
+/// every other byte is copied as it is.
+fn q6k_device_layout_into(out: &mut wgpu::WriteOnly<'_, [u8]>, bytes: &[u8], start: usize) {
+    debug_assert!(start.is_multiple_of(Q6K_BLOCK));
+    let mut b = 0;
+    let mut run = 0;
+    while b + Q6K_BLOCK <= bytes.len() {
+        if (start + b) % 4 == 2 {
+            out.slice(run..b).copy_from_slice(&bytes[run..b]);
+            out.slice(b..b + 2)
+                .copy_from_slice(&bytes[b + Q6K_BLOCK - 2..b + Q6K_BLOCK]);
+            out.slice(b + 2..b + Q6K_BLOCK)
+                .copy_from_slice(&bytes[b..b + Q6K_BLOCK - 2]);
+            run = b + Q6K_BLOCK;
+        }
+        b += Q6K_BLOCK;
+    }
+    out.slice(run..).copy_from_slice(&bytes[run..]);
 }
 #[cfg(test)]
 mod tests;

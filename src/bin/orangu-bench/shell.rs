@@ -56,14 +56,14 @@ _orangu_bench() {
             COMPREPLY=( $(compgen -W "all 0.0.0.0 127.0.0.1" -- "$cur") )
             return 0
             ;;
-        --url|--depths|--pp|--pp-continue|--pg|--streams|--streams-depth|--interference|--chat|--chat-fixture|--chat-record|--chat-workspace|--retrieval|--retrieval-workspace|--kl|--kl-rows|--kl-top|--kl-max|--kl-min-top1|--ppl-baseline|--ppl-max-increase|--kl-tokens|--kl-text|--perplexity|--ppl-ctx|--ppl-chunks|--hellaswag|--winogrande|--score-tasks|--score-rows|--shared-prefix|--shared-prefix-tokens|--prefix-scan|--pp-continue-base|--embed|--image|--image-steps|--image-cfg|--image-prompt|--gen|--curve|--bucket|--reps|--timeout|--model|--label|--storage-probe|--storage-span|--storage-ramp|--download-probe|--download-file|--download-seconds|--cap|--chart-scale|--chart-y-label|--chart-x-label|--chart-panels|--flamegraph-pid|--flamegraph-freq|--flamegraph-layers|--flamegraph-duration|--startup|--startup-gap|--startup-evict|--sweep|--sweep-cmd|--tune|--sweep-env|--sweep-start-timeout|--port|--delay|--temperature|--workers)
+        --url|--api|--depths|--pp|--pp-continue|--pg|--streams|--streams-depth|--interference|--chat|--chat-fixture|--chat-record|--chat-workspace|--retrieval|--retrieval-workspace|--kl|--kl-rows|--kl-top|--kl-max|--kl-min-top1|--ppl-baseline|--ppl-max-increase|--kl-tokens|--kl-text|--perplexity|--ppl-ctx|--ppl-chunks|--hellaswag|--winogrande|--score-tasks|--score-rows|--shared-prefix|--shared-prefix-tokens|--prefix-scan|--pp-continue-base|--embed|--image|--image-steps|--image-cfg|--image-prompt|--gen|--curve|--bucket|--reps|--timeout|--model|--label|--storage-probe|--storage-span|--storage-ramp|--download-probe|--download-file|--download-seconds|--cap|--chart-scale|--chart-y-label|--chart-x-label|--chart-panels|--flamegraph-pid|--flamegraph-freq|--flamegraph-layers|--flamegraph-duration|--startup|--startup-gap|--startup-evict|--sweep|--sweep-cmd|--tune|--sweep-env|--sweep-start-timeout|--port|--delay|--temperature|--workers)
             return 0
             ;;
     esac
 
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
-            "--url --depths --pp --pp-continue --pg --decode-cpu --streams --streams-depth --streams-echo --streams-warm --shared-prefix-cold --interference --chat --chat-fixture --chat-fixed --chat-record --chat-workspace --retrieval --retrieval-workspace --kl --kl-rows --kl-top --kl-max --kl-min-top1 --ppl-baseline --ppl-max-increase --kl-tokens --kl-text --perplexity --ppl-ctx --ppl-chunks --hellaswag --winogrande --score-tasks --score-rows --shared-prefix --shared-prefix-tokens \
+            "--url --api --depths --pp --pp-continue --pg --decode-cpu --streams --streams-depth --streams-echo --streams-warm --shared-prefix-cold --interference --chat --chat-fixture --chat-fixed --chat-record --chat-workspace --retrieval --retrieval-workspace --kl --kl-rows --kl-top --kl-max --kl-min-top1 --ppl-baseline --ppl-max-increase --kl-tokens --kl-text --perplexity --ppl-ctx --ppl-chunks --hellaswag --winogrande --score-tasks --score-rows --shared-prefix --shared-prefix-tokens \
              --prefix-scan --pp-continue-base --embed --image --image-steps --image-cfg --image-prompt --image-init --gen --curve --bucket --reps --drop-model-cache --no-warmup --fail-on-regression --sweep-as-given --streamed --write-profile --tune --per-rep \
              --timeout --model --json --history --label --chart --chart-only --table --storage-probe --storage-file \
              --storage-span --storage-ramp --download-probe --download-file --download-seconds --download-dir --cap --chart-png --chart-scale --chart-y-label --chart-x-label --chart-panels --chart-grid --chart-overlay \
@@ -92,7 +92,8 @@ pub const ZSH: &str = r#"#compdef orangu-bench
 _orangu_bench() {
     _arguments \
         '--url[Base URL of the server]:url:' \
-        '--depths[Comma-separated context depths to sweep; ranges too: 0-2048+512]:list:' \
+        '--api[API the decode and prefill sweeps send to]:api:(completions chat)' \
+        '--depths[Context depths to sweep, ranges too (default 0); with --pp, a decode sweep after it]:list:' \
         '--pp[Prefill mode: prompt lengths to sweep, reporting prompt-processing rate]:list:' \
         '--pp-continue[Continuation-prefill mode: comma-separated added token counts to sweep]:list:' \
         '--pg[Combined mode: prompt lengths prefilled and generated in one request]:list:' \
@@ -217,7 +218,8 @@ pub const FISH: &str = r#"# fish completion for orangu-bench
 
 complete -c orangu-bench -f
 complete -c orangu-bench -l url                    -x -d 'Base URL of the server'
-complete -c orangu-bench -l depths                 -x -d 'Comma-separated context depths to sweep; ranges too: 0-2048+512'
+complete -c orangu-bench -l api                    -x -a 'completions chat' -d 'API the decode and prefill sweeps send to'
+complete -c orangu-bench -l depths                 -x -d 'Context depths to sweep, ranges too (default 0); with --pp, a decode sweep after it'
 complete -c orangu-bench -l pp                     -x -d 'Prefill mode: prompt lengths to sweep, reporting prompt-processing rate'
 complete -c orangu-bench -l pp-continue            -x -d 'Continuation-prefill mode: comma-separated added token counts to sweep'
 complete -c orangu-bench -l pg                     -x -d 'Combined mode: prompt lengths prefilled and generated in one request'
@@ -351,7 +353,8 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-bench' -ScriptBlock {
 
     $flags = @(
         @('--url', 'Base URL of the server'),
-        @('--depths', 'Comma-separated context depths to sweep; ranges too: 0-2048+512'),
+        @('--api', 'API the decode and prefill sweeps send to'),
+        @('--depths', 'Context depths to sweep, ranges too (default 0); with --pp, a decode sweep after it'),
         @('--pp', 'Prefill mode: prompt lengths to sweep, reporting prompt-processing rate'),
         @('--pp-continue', 'Continuation-prefill mode: comma-separated added token counts to sweep'),
         @('--pg', 'Combined mode: prompt lengths prefilled and generated in one request'),
@@ -476,7 +479,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-bench' -ScriptBlock {
         { $_ -in '--history', '--chart', '--table', '--storage-file', '--download-dir', '--flamegraph', '--image-init', '--compare-profiles', '--bundle', '--read-bundle', '--render-profile', '--report' } { return }
         '--flamegraph-call-graph' { return Offer @('fp', 'dwarf') }
         '--host' { return Offer @('all', '0.0.0.0', '127.0.0.1') }
-        { $_ -in '--url', '--depths', '--pp', '--pp-continue', '--pg', '--streams', '--streams-depth', '--interference', '--chat', '--chat-fixture', '--chat-record', '--chat-workspace', '--retrieval', '--retrieval-workspace', '--kl', '--kl-rows', '--kl-top', '--kl-max', '--kl-min-top1', '--ppl-baseline', '--ppl-max-increase', '--kl-tokens', '--kl-text', '--perplexity', '--ppl-ctx', '--ppl-chunks', '--hellaswag', '--winogrande', '--score-tasks', '--score-rows', '--shared-prefix', '--shared-prefix-tokens', '--prefix-scan', '--pp-continue-base', '--embed', '--gen', '--curve', '--bucket', '--reps', '--timeout', '--model', '--label', '--storage-probe', '--storage-span', '--storage-ramp', '--download-probe', '--download-file', '--download-seconds', '--cap', '--chart-scale', '--chart-y-label', '--chart-x-label', '--chart-panels', '--flamegraph-pid', '--flamegraph-freq', '--flamegraph-layers', '--flamegraph-duration', '--startup', '--startup-gap', '--startup-evict', '--sweep', '--sweep-cmd', '--tune', '--sweep-env', '--sweep-start-timeout', '--port', '--delay', '--temperature', '--workers' } { return }
+        { $_ -in '--url', '--api', '--depths', '--pp', '--pp-continue', '--pg', '--streams', '--streams-depth', '--interference', '--chat', '--chat-fixture', '--chat-record', '--chat-workspace', '--retrieval', '--retrieval-workspace', '--kl', '--kl-rows', '--kl-top', '--kl-max', '--kl-min-top1', '--ppl-baseline', '--ppl-max-increase', '--kl-tokens', '--kl-text', '--perplexity', '--ppl-ctx', '--ppl-chunks', '--hellaswag', '--winogrande', '--score-tasks', '--score-rows', '--shared-prefix', '--shared-prefix-tokens', '--prefix-scan', '--pp-continue-base', '--embed', '--gen', '--curve', '--bucket', '--reps', '--timeout', '--model', '--label', '--storage-probe', '--storage-span', '--storage-ramp', '--download-probe', '--download-file', '--download-seconds', '--cap', '--chart-scale', '--chart-y-label', '--chart-x-label', '--chart-panels', '--flamegraph-pid', '--flamegraph-freq', '--flamegraph-layers', '--flamegraph-duration', '--startup', '--startup-gap', '--startup-evict', '--sweep', '--sweep-cmd', '--tune', '--sweep-env', '--sweep-start-timeout', '--port', '--delay', '--temperature', '--workers' } { return }
     }
 
     if ($wordToComplete.StartsWith('-')) {

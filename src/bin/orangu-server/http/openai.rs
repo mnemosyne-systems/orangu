@@ -773,6 +773,10 @@ pub struct ChatCompletionRequest {
     /// other honest source for it.
     #[serde(default)]
     timings_per_token: bool,
+    /// llama.cpp's field: generate all of `max_tokens`, past the model's
+    /// end-of-turn token. See [`CompletionsRequest::ignore_eos`].
+    #[serde(default)]
+    ignore_eos: bool,
     /// llama.cpp's field: emit `prompt_progress` chunks *during* prefill, so
     /// a client can show how far a long prompt has got instead of an
     /// indefinite spinner.
@@ -1589,7 +1593,11 @@ pub async fn chat_completions(
     if let Some(rejection) = crate::http::reject_oversized_context(&state, tokens.len()) {
         return rejection;
     }
-    let stop_token_ids = state.engine.tokenizer.stop_token_ids();
+    let stop_token_ids = if req.ignore_eos {
+        Vec::new()
+    } else {
+        state.engine.tokenizer.stop_token_ids()
+    };
     let created = unix_now();
     let model = state.model_label.clone();
     let mut stop = StopRules {

@@ -529,7 +529,7 @@ pub(super) fn elem6_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupL
     })
 }
 
-/// Bind group layout for `record_recurrent_rows`'s two kernels:
+/// Bind group layout for `record_recurrent_rows`'s step kernels:
 /// `elem6_bind_group_layout`'s six, and a seventh read-write binding for the
 /// state behind each row (`VulkanStateMirror::row_states`). See
 /// `vulkan_shaders::shader_source_gated_delta_rows`.

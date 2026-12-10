@@ -83,7 +83,7 @@ struct Inner {
 /// every position.
 enum Answer {
     Step(ForwardOutcome),
-    Verify(Vec<Vec<f32>>),
+    Verify(Vec<ForwardOutcome>),
 }
 
 struct Pending {
@@ -97,8 +97,9 @@ struct Pending {
     /// this entry exists, so the leader is the only thread touching it —
     /// that is what makes the pointer usable from another thread.
     cache: *mut KvCache,
-    /// The step's sampling, copied: the waiter's history is borrowed from a
-    /// thread that is parked, and a window of recent tokens is short.
+    /// The step's sampling — a verify's, at each of its rows — copied: the
+    /// waiter's history is borrowed from a thread that is parked, and a
+    /// window of recent tokens is short.
     sample: Option<OwnedSample>,
 }
 
@@ -249,8 +250,12 @@ impl DecodeBatcher {
     /// A speculative verify — `tokens` (the slot's token and its draft) from
     /// `pos` into `cache` — as rows of whatever batch forms, or as its own
     /// pass (`ModelForward::forward_verify`) when this slot is decoding
-    /// alone. Returns every position's logits, with all of `tokens` in the
-    /// cache for the caller to roll back past what it accepts.
+    /// alone. Returns an outcome a position: where `sample` is given and the
+    /// batch samples on the device, what it asks for at that row (the greedy
+    /// token, or its `top_k` candidates), else the row's logits. All of
+    /// `tokens` are in the cache for the caller to roll back past what it
+    /// accepts.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
         registration: Option<&Registration<'_>>,
@@ -258,10 +263,16 @@ impl DecodeBatcher {
         cache: &mut KvCache,
         tokens: &[u32],
         pos: usize,
+        sample: Option<GreedySampleParams<'_>>,
         slot: usize,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<Vec<ForwardOutcome>> {
+        let alone = |cache: &mut KvCache| {
+            model
+                .forward_verify(cache, tokens, pos, slot)
+                .map(|rows| rows.into_iter().map(ForwardOutcome::Logits).collect())
+        };
         if registration.is_none() || tokens.len() < 2 || !crate::engine::arch::batch_verify() {
-            return model.forward_verify(cache, tokens, pos, slot);
+            return alone(cache);
         }
         let entry = |ticket| Pending {
             ticket,
@@ -270,14 +281,14 @@ impl DecodeBatcher {
             verify: true,
             pos,
             cache: cache as *mut KvCache,
-            sample: None,
+            sample: sample.as_ref().map(OwnedSample::of),
         };
         match self.offer(model, entry) {
             Some(answer) => answer.map(|answer| match answer {
-                Answer::Verify(logits) => logits,
+                Answer::Verify(rows) => rows,
                 Answer::Step(_) => unreachable!("a verify is answered as a verify"),
             }),
-            None => model.forward_verify(cache, tokens, pos, slot),
+            None => alone(cache),
         }
     }
 
@@ -361,15 +372,7 @@ impl DecodeBatcher {
                             .zip(answers)
                             .map(|(p, mut outcomes)| {
                                 if p.verify {
-                                    Answer::Verify(
-                                        outcomes
-                                            .into_iter()
-                                            .map(|o| match o {
-                                                ForwardOutcome::Logits(l) => l,
-                                                _ => unreachable!("a verify's rows are logits"),
-                                            })
-                                            .collect(),
-                                    )
+                                    Answer::Verify(outcomes)
                                 } else {
                                     Answer::Step(outcomes.remove(0))
                                 }
@@ -398,7 +401,11 @@ impl DecodeBatcher {
                     let answer = if p.verify {
                         model
                             .forward_verify(cache, &p.tokens, p.pos, p.slot)
-                            .map(Answer::Verify)
+                            .map(|rows| {
+                                Answer::Verify(
+                                    rows.into_iter().map(ForwardOutcome::Logits).collect(),
+                                )
+                            })
                     } else {
                         let sample = p.sample.as_ref().map(OwnedSample::params);
                         model

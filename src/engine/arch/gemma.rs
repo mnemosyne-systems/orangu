@@ -2789,7 +2789,9 @@ gemma 4 checkpoint."
     ///
     /// `widths`: how many of `tokens` each row takes (empty: one each), as
     /// `Self::run_layers_to` takes them; a verifying row's tokens all come
-    /// back as outcomes, in order.
+    /// back as outcomes, in order. One row is a pass only when it is several
+    /// tokens wide — a verify on its own. Each token samples in its scratch
+    /// of [`crate::engine::arch::batch_sample_slots`].
     fn decode_batch(
         &self,
         rows: &mut [crate::engine::arch::DecodeRow<'_>],
@@ -2799,7 +2801,11 @@ gemma 4 checkpoint."
     ) -> Result<Option<Vec<ForwardOutcome>>> {
         // The batch runs on the device-resident prefill chains, so it needs
         // the device and a dense model; anything else steps one by one.
-        if self.backend.as_wgpu().is_none() || self.is_moe || !self.causal || rows.len() < 2 {
+        if self.backend.as_wgpu().is_none()
+            || self.is_moe
+            || !self.causal
+            || (rows.len() < 2 && tokens.len() < 2)
+        {
             return Ok(None);
         }
         anyhow::ensure!(
@@ -2820,16 +2826,7 @@ gemma 4 checkpoint."
             .backend
             .as_wgpu()
             .filter(|v| samples.is_some() && v.gpu_sample());
-        // Each row of the pass is its request's: a verifying request's
-        // tokens all take its slot.
-        let slots: Vec<usize> = if widths.is_empty() {
-            rows.iter().map(|r| r.slot).collect()
-        } else {
-            rows.iter()
-                .zip(widths)
-                .flat_map(|(r, &w)| std::iter::repeat_n(r.slot, w))
-                .collect()
-        };
+        let slots = crate::engine::arch::batch_sample_slots(rows, widths);
         let mut h_dev = None;
         let mut h = self.run_layers_to(
             None,
@@ -2924,6 +2921,15 @@ gemma 4 checkpoint."
             (0, pos)
         }
     }
+}
+
+/// Whether a verify samples its rows on the device, on its own
+/// ([`GemmaModel::forward_verify_sampled`]) or as rows of the batched step
+/// (`ORANGU_GEMMA_VERIFY_SAMPLED`, on unless `0`); off, every row's logits
+/// come back for the host.
+fn verify_sampled_on_device() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::env::flag_on_unless_disabled("ORANGU_GEMMA_VERIFY_SAMPLED"))
 }
 
 /// The runs of a picture's rows (virtual ids, see `engine::vision`) in
@@ -3690,15 +3696,19 @@ impl ModelForward for GemmaModel {
         }
         let widths: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
         let flat: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
-        // A verifying row's tokens all come back as logits.
-        let row_samples: Vec<Option<GreedySampleParams<'_>>> = samples
-            .iter()
-            .zip(&widths)
-            .flat_map(|(sample, &w)| {
-                let one = if w == 1 { *sample } else { None };
-                std::iter::once(one).chain(std::iter::repeat_n(None, w - 1))
-            })
-            .collect();
+        // Off, a verifying row reads its logits, as a verify on its own does.
+        let one_token_only: Vec<Option<GreedySampleParams<'_>>>;
+        let samples = if verify_sampled_on_device() {
+            samples
+        } else {
+            one_token_only = samples
+                .iter()
+                .zip(&widths)
+                .map(|(s, &w)| if w == 1 { *s } else { None })
+                .collect();
+            &one_token_only
+        };
+        let row_samples = crate::engine::arch::batch_verify_samples(samples, &widths);
         let Some(outcomes) = self.decode_batch(rows, &widths, &flat, Some(&row_samples))? else {
             return Ok(None);
         };
@@ -3709,6 +3719,36 @@ impl ModelForward for GemmaModel {
                 .map(|&w| outcomes.by_ref().take(w).collect())
                 .collect(),
         ))
+    }
+
+    /// A verify on its own, each row sampled on the device: the batched
+    /// step's pass with one row several tokens wide (`Self::decode_batch`),
+    /// its head and samplers after the layers on the device, each row in a
+    /// sampler scratch of its own — a token or a few candidates read back a
+    /// row instead of its logits.
+    fn forward_verify_sampled(
+        &self,
+        cache: &mut KvCache,
+        tokens: &[u32],
+        start_pos: usize,
+        slot_id: usize,
+        samples: &[GreedySampleParams<'_>],
+    ) -> Result<Option<Vec<ForwardOutcome>>> {
+        if !verify_sampled_on_device()
+            || tokens.len() < 2
+            || samples.len() != tokens.len()
+            || !self.backend.as_wgpu().is_some_and(|v| v.gpu_sample())
+        {
+            return Ok(None);
+        }
+        let row_samples: Vec<Option<GreedySampleParams<'_>>> =
+            samples.iter().cloned().map(Some).collect();
+        let mut rows = [crate::engine::arch::DecodeRow {
+            cache,
+            pos: start_pos,
+            slot: slot_id,
+        }];
+        self.decode_batch(&mut rows, &[tokens.len()], tokens, Some(&row_samples))
     }
 
     fn verifies_rows_on_split_devices(&self) -> bool {
@@ -5039,6 +5079,78 @@ mod real_model_tests {
         }
     }
 
+    /// A verify sampled on the device picks, row by row, a token its rows'
+    /// logits rank first — up to a near tie, the device head rounding
+    /// otherwise than the host's — greedy as one token, sampled as the
+    /// largest candidates, largest first. Run with
+    /// `ORANGU_TEST_MODEL=/path/to/gemma-4-E2B.gguf cargo test --release
+    /// --bin orangu-server verify_sampled -- --ignored`.
+    #[test]
+    #[ignore]
+    fn gemma4_a_verify_sampled_on_the_device_picks_what_its_logits_pick() {
+        use crate::engine::arch::{ForwardOutcome, GreedySampleParams};
+        let Some(vulkan) = crate::engine::backend::vulkan::VulkanBackend::try_init() else {
+            println!("no Vulkan device; nothing to check");
+            return;
+        };
+        let path = std::env::var("ORANGU_TEST_MODEL").expect("set ORANGU_TEST_MODEL");
+        let loaded = LoadedModel::open(std::path::Path::new(&path)).expect("load model");
+        let model = GemmaModel::load_with_backend(&loaded, Arc::new(vulkan)).expect("build model");
+        let prompt: Vec<u32> = std::iter::once(2)
+            .chain((0..40u32).map(|i| 100 + (i * 37) % 2000))
+            .collect();
+        let draft = [400u32, 12, 808, 57, 1302];
+        let mut base = model.new_kv_cache(96);
+        model.forward(&mut base, &prompt, 0, 0).expect("prefill");
+        let mut plain = base.duplicate();
+        let logits = model
+            .forward_verify(&mut plain, &draft, prompt.len(), 0)
+            .expect("verify");
+        // A pick the host logits put within this of their largest.
+        let near_top = |row: &[f32], t: u32| {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            row[t as usize] >= max - 0.05
+        };
+        for top_k in [0u32, 8] {
+            let mut cache = base.duplicate();
+            let params = GreedySampleParams {
+                recent_tokens: &[],
+                repeat_penalty: 1.0,
+                top_k,
+            };
+            let rows = model
+                .forward_verify_sampled(
+                    &mut cache,
+                    &draft,
+                    prompt.len(),
+                    0,
+                    &vec![params; draft.len()],
+                )
+                .expect("sampled verify")
+                .expect("the device path runs");
+            assert_eq!(rows.len(), draft.len());
+            for (k, (row, logits)) in rows.iter().zip(&logits).enumerate() {
+                match row {
+                    ForwardOutcome::Token(t) => {
+                        assert!(
+                            near_top(logits, *t),
+                            "row {k}: greedy pick {t} is not the top"
+                        )
+                    }
+                    ForwardOutcome::Candidates(c) => {
+                        assert_eq!(c.len(), top_k as usize);
+                        assert!(
+                            near_top(logits, c[0].0),
+                            "row {k}: first candidate is not the top"
+                        );
+                        assert!(c.windows(2).all(|w| w[0].1 >= w[1].1));
+                    }
+                    ForwardOutcome::Logits(_) => panic!("read back whole rows"),
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn gemma4_decode_batch_verifies_a_draft_as_its_own_pass_would() {
@@ -5097,9 +5209,24 @@ mod real_model_tests {
                 "{what} picks a token {short} logits short of the top"
             );
         };
-        let logits_of = |o: &ForwardOutcome| match o {
-            ForwardOutcome::Logits(l) => l.clone(),
-            _ => panic!("no sampling was asked for"),
+        // A sampled verify row's pick, scored by the solo logits as
+        // `compare` scores an argmax.
+        let pick_short = |what: &str, o: &ForwardOutcome, s: &[f32]| {
+            let ForwardOutcome::Token(t) = o else {
+                panic!("{what}: a greedy row reads back its token");
+            };
+            let top = s[crate::engine::sampling::argmax(s) as usize];
+            let short = top - s[*t as usize];
+            println!("{what}: sampled {t}, {short:.2} short");
+            assert!(
+                short <= 0.5,
+                "{what} picks a token {short} logits short of the top"
+            );
+        };
+        let greedy = GreedySampleParams {
+            recent_tokens: &[],
+            repeat_penalty: 1.0,
+            top_k: 0,
         };
         let mut solo = prefilled();
         let mut batched = prefilled();
@@ -5146,19 +5273,25 @@ mod real_model_tests {
                 })
                 .collect();
             let tokens: Vec<&[u32]> = order.iter().map(|&i| seqs[i].0.as_slice()).collect();
+            // Odd rounds sample every row on the device, as a greedy
+            // request's verify in the batch does; even ones read logits.
+            let sample = (round % 2 == 1).then_some(greedy);
             let out = model
-                .forward_decode_batch_verify(&mut rows, &tokens, &[None, None])
+                .forward_decode_batch_verify(&mut rows, &tokens, &[sample, sample])
                 .expect("batched verify")
                 .expect("the batch serves this model");
             drop(rows);
             for (o, &i) in out.iter().zip(&order) {
                 assert_eq!(o.len(), seqs[i].0.len());
                 for (k, (b, s)) in o.iter().zip(&solo_out[i]).enumerate() {
-                    compare(
-                        &format!("round {round}: sequence {i} position {k}"),
-                        &logits_of(b),
-                        s,
-                    );
+                    let what = format!("round {round}: sequence {i} position {k}");
+                    match b {
+                        ForwardOutcome::Logits(b) => {
+                            assert!(sample.is_none(), "{what}: sampled, yet logits came back");
+                            compare(&what, b, s);
+                        }
+                        _ => pick_short(&what, b, s),
+                    }
                 }
             }
             for i in 0..2 {

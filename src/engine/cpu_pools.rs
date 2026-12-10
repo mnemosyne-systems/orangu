@@ -28,12 +28,11 @@
 //!
 //! So beside the global pool — every core, what the loader and everything
 //! outside a request use — a machine with two kinds of core gets a second
-//! pool pinned to the big ones, and each phase is timed in both once the
-//! model is loaded: prompts on the model's widest FFN GEMM at a prompt
-//! chunk's width, decode (where the cores decode) on the model's own
-//! one-token steps. A request then runs in the pool of its phase — the
-//! decode pool when the cores decode, else the prompts pool; one pool per
-//! request, since a prompt and its answer share the request's thread.
+//! pool pinned to the big ones, and where the cores decode, the decode is
+//! timed in both once the model is loaded, on the model's own one-token
+//! steps. A request that decodes on the cores then runs inside the faster,
+//! its prompt too (they share the request's thread); one that decodes on a
+//! device runs on its own thread (see [`for_request`]).
 //!
 //! Not built when `threads` (or `--threads`, `ORANGU_THREADS`) sizes the
 //! pool, or `ORANGU_EXPERT_BIG_CORES=1` pins it: those are decisions, and a
@@ -76,8 +75,7 @@ static ALL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 /// The big-core pool, when this machine has one.
 static BIG: OnceLock<(rayon::ThreadPool, usize)> = OnceLock::new();
 
-/// The pool each phase measured faster in.
-static PROMPTS: AtomicU8 = AtomicU8::new(0);
+/// The pool the cores' decode measured faster in.
 static DECODE: AtomicU8 = AtomicU8::new(0);
 
 /// Whether a request's decode runs on the cores (`main`'s decode decision).
@@ -182,15 +180,6 @@ fn choose(
     chosen
 }
 
-/// Decides the prompts pool: `time` runs a prompt-shaped workload once and
-/// returns its seconds (the caller warms and repeats inside it).
-pub fn choose_prompts(what: &str, time: impl FnMut(Pool) -> Option<f64>) {
-    PROMPTS.store(
-        choose("cpu pool (prompts)", what, Some("cpu-pool-prompts"), time).code(),
-        Ordering::Relaxed,
-    );
-}
-
 /// Decides the decode pool, where the cores decode — or, called with the
 /// two timings `main`'s decode decision already took, records them. Timed
 /// every start: the same timings decide whether the cores decode at all.
@@ -211,15 +200,23 @@ pub fn set_decode_on_cpu(on_cpu: bool) {
     DECODE_ON_CPU.store(on_cpu, Ordering::Relaxed);
 }
 
-/// Runs a whole request — its prompt and its answer — in its pool: the
-/// decode pool when the cores decode, else the prompts pool.
+/// Runs a whole request — its prompt and its answer — in the decode pool
+/// when the cores decode; on the calling thread when a device does.
+///
+/// A request inside a pool is one of its jobs, and a worker waiting in a
+/// `join` runs whatever job is queued — another request among them. A
+/// decoding request taken up that way waits on the decode rendezvous with
+/// the stolen piece of a prompt's parallel loop beneath it, and the prompt
+/// waits for that piece until the request's whole answer is done. When the
+/// cores decode, their steps' hundreds of parallel regions are what the
+/// pool pays for; a device's steps have a few, so its requests stay out:
+/// their regions go to the global pool from this thread, which blocks
+/// without taking up other work.
 pub fn for_request<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    let pool = if DECODE_ON_CPU.load(Ordering::Relaxed) {
-        Pool::from_code(DECODE.load(Ordering::Relaxed))
-    } else {
-        Pool::from_code(PROMPTS.load(Ordering::Relaxed))
-    };
-    in_pool(pool, f)
+    if !DECODE_ON_CPU.load(Ordering::Relaxed) {
+        return f();
+    }
+    in_pool(Pool::from_code(DECODE.load(Ordering::Relaxed)), f)
 }
 
 #[cfg(test)]

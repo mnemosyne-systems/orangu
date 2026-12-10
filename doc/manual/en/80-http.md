@@ -166,7 +166,7 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 | :-- | :-- |
 | `GET /v1/models` | the one model this process serves, readable by OpenAI and Anthropic clients |
 | `GET /v1/models/{id}` | that model, when `id` names it; `404` otherwise |
-| `POST /v1/chat/completions` | streaming (SSE) and non-streaming; `tools`/`tool_choice`/`tool_calls` with arguments streamed as they are written and held to each tool's schema; `grammar`; `stop`, `n`, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`; `response_format` (`json_object`, `json_schema`); `cache_prompt`/`id_slot`/`timings_per_token`/`return_progress`; needs a chat template; disabled under `--embedding` |
+| `POST /v1/chat/completions` | streaming (SSE) and non-streaming; `tools`/`tool_choice`/`tool_calls` with arguments streamed as they are written and held to each tool's schema; `grammar`; `stop`, `n`, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`; `response_format` (`json_object`, `json_schema`); `cache_prompt`/`id_slot`/`timings_per_token`/`return_progress`/`ignore_eos`; needs a chat template; disabled under `--embedding` |
 | `POST /v1/responses` | OpenAI's Responses API: streaming (SSE) and non-streaming; `input` items, function and custom tools with streamed calls, `web_search` and `mcp` tools, `reasoning.effort`, `text.format`, `previous_response_id`; needs a chat template |
 | `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` | a stored response; delete it |
 | `GET /v1/responses/{id}/input_items` | the input items a stored response was given |
@@ -283,6 +283,7 @@ and points at `/v1/completions`.
 | `id_slot` | — | pin to one slot |
 | `grammar` | — | GBNF the reply is held to: see below |
 | `timings_per_token` | `false` | attach `timings` to every streamed chunk |
+| `ignore_eos` | `false` | keep generating to `max_tokens` past the end-of-turn token, as on `/v1/completions` |
 | `return_progress` | `false` | emit `prompt_progress` chunks during prefill |
 | `response_format` | — | `{"type": "json_object"}` constrains output to JSON |
 | `tools` | — | OpenAI's tool array, handed to the chat template |

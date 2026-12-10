@@ -782,16 +782,7 @@ impl PhiModel {
         );
         let cfg = &self.config;
         let x = self.token_embeddings(tokens)?;
-        // Each row of the pass is its request's: a verifying request's
-        // tokens all take its slot.
-        let slots: Vec<usize> = if widths.is_empty() {
-            rows.iter().map(|r| r.slot).collect()
-        } else {
-            rows.iter()
-                .zip(widths)
-                .flat_map(|(r, &w)| std::iter::repeat_n(r.slot, w))
-                .collect()
-        };
+        let slots = super::batch_sample_slots(rows, widths);
         let views = self.resident_views();
         let yarn = self.rope_yarn();
         let Some(h_dev) = super::run_layers_resident_batch(
@@ -1206,42 +1197,50 @@ impl ModelForward for PhiModel {
     ) -> Result<super::ForwardOutcome> {
         if tokens.len() == 1
             && let Some(params) = &greedy_sample
-            // A `top_k > 0` asks for candidates, which only the device top-k
-            // path answers; this architecture has the greedy path alone.
-            && params.top_k == 0
             && let Some(vulkan) = self.backend.as_wgpu()
             && vulkan.gpu_sample()
             && let Some((mut encoder, logits_buf, logits_offset)) =
                 self.record_decode_chain(vulkan, cache, tokens, start_pos, slot_id)
         {
-            let sample_buf = vulkan.record_argmax_sample(
-                &mut encoder,
-                crate::engine::backend::vulkan::GpuArgmaxSampleInput {
-                    // `GpuInput::Gpu`'s offset is in elements; the arena aligns
-                    // every output to at least 4 bytes, so this divides evenly.
-                    logits: crate::engine::backend::vulkan::GpuInput::Gpu(
-                        &logits_buf,
-                        (logits_offset / 4) as usize,
-                    ),
-                    n_vocab: self.output_weight.out_dim,
-                    recent_tokens: params.recent_tokens,
-                    repeat_penalty: params.repeat_penalty,
-                    // This family has no final-logit softcap.
-                    logit_softcap: None,
-                },
-                // Per-slot, so two concurrently-decoding sequences never share
-                // the cached sample scratch — same reason the op cache keys on
-                // `slot_id + 1` just above.
-                slot_id + 1,
-            );
+            // Per-slot, so two concurrently-decoding sequences never share
+            // the cached sample scratch — same reason the op cache keys on
+            // `slot_id + 1` just above.
+            let sample_slot = slot_id + 1;
+            let sample_input = crate::engine::backend::vulkan::GpuArgmaxSampleInput {
+                // `GpuInput::Gpu`'s offset is in elements; the arena aligns
+                // every output to at least 4 bytes, so this divides evenly.
+                logits: crate::engine::backend::vulkan::GpuInput::Gpu(
+                    &logits_buf,
+                    (logits_offset / 4) as usize,
+                ),
+                n_vocab: self.output_weight.out_dim,
+                recent_tokens: params.recent_tokens,
+                repeat_penalty: params.repeat_penalty,
+                // This family has no final-logit softcap.
+                logit_softcap: None,
+            };
+            // Greedy: the winning id. Sampled: the `top_k` candidates.
+            let sample_buf = if params.top_k == 0 {
+                vulkan.record_argmax_sample(&mut encoder, sample_input, sample_slot)
+            } else {
+                vulkan.record_topk_sample(&mut encoder, sample_input, params.top_k, sample_slot)
+            };
             let mut encoder = encoder;
             vulkan.finish_op_step(&mut encoder);
-            let next = vulkan.submit_and_readback_u32(encoder, &sample_buf);
+            let outcome = if params.top_k == 0 {
+                super::ForwardOutcome::Token(vulkan.submit_and_readback_u32(encoder, &sample_buf))
+            } else {
+                super::ForwardOutcome::Candidates(vulkan.submit_and_readback_topk(
+                    encoder,
+                    &sample_buf,
+                    params.top_k,
+                ))
+            };
             if vulkan.gpu_timestamps() {
                 vulkan.report_timestamps(start_pos, self.layers.len());
             }
             vulkan.report_op_step(start_pos);
-            return Ok(super::ForwardOutcome::Token(next));
+            return Ok(outcome);
         }
         self.forward(cache, tokens, start_pos, slot_id)
             .map(super::ForwardOutcome::Logits)
@@ -1307,15 +1306,7 @@ impl ModelForward for PhiModel {
         }
         let widths: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
         let flat: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
-        // A verifying row's tokens all come back as logits.
-        let row_samples: Vec<Option<super::GreedySampleParams<'_>>> = samples
-            .iter()
-            .zip(&widths)
-            .flat_map(|(sample, &w)| {
-                let one = if w == 1 { *sample } else { None };
-                std::iter::once(one).chain(std::iter::repeat_n(None, w - 1))
-            })
-            .collect();
+        let row_samples = super::batch_verify_samples(samples, &widths);
         let Some(outcomes) = self.decode_batch(rows, &widths, &flat, Some(&row_samples))? else {
             return Ok(None);
         };

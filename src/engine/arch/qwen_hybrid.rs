@@ -823,11 +823,9 @@ impl Recurrent {
     }
 
     /// [`Self::forward`] for a verify's rows on the device
-    /// (`VulkanBackend::recurrent_rows_from_host`): the projections once over
-    /// every row, the conv step and the delta rule walking the rows in one
-    /// dispatch each, `ssm_out`, and one readback, with the state behind each
-    /// row kept for a rollback. Only while the cache keeps a verify's rows;
-    /// `None`, with nothing stepped, otherwise or where the device declines.
+    /// ([`Self::forward_rows`]), with the state behind each row kept for a
+    /// rollback. Only while the cache keeps a verify's rows; `None`, with
+    /// nothing stepped, otherwise or where the device declines.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_verify_rows(
         &self,
@@ -842,6 +840,27 @@ impl Recurrent {
         if n_tokens < 2 || !cache.recurrent[self.cache_index].keeps_rows() {
             return None;
         }
+        self.forward_rows(backend, dims, cache, normed, n_tokens, gate, slot, true)
+    }
+
+    /// Several tokens' rows through the sub-layer on the device
+    /// (`VulkanBackend::recurrent_rows_from_host`): the projections once over
+    /// every row, the conv step and the delta rule walking the rows in one
+    /// dispatch each, `ssm_out`, and one readback — the state stepped on the
+    /// device, and with `keep_rows` the state behind each row kept as well.
+    /// `None`, with nothing stepped, where the device declines.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_rows(
+        &self,
+        backend: &dyn Backend,
+        dims: &Dims,
+        cache: &mut KvCache,
+        normed: &[f32],
+        n_tokens: usize,
+        gate: OutputGate,
+        slot: usize,
+        keep_rows: bool,
+    ) -> Option<Vec<f32>> {
         let vulkan = backend.as_wgpu_on(self.ssm_out.device())?;
         let BetaAlpha::Split { beta, alpha } = &self.beta_alpha else {
             return None;
@@ -851,7 +870,7 @@ impl Recurrent {
             vulkan.recurrent_rows_from_host(
                 normed,
                 n_tokens,
-                true,
+                keep_rows,
                 crate::engine::backend::vulkan::RecurrentLayerInput {
                     normed: &[],
                     qkv_rotation: self.qkv_in.as_ref(),
@@ -942,6 +961,26 @@ impl Recurrent {
             if let Some(out) = out {
                 return out;
             }
+        }
+
+        // Several tokens on a Vulkan device — a prompt chunk on a trunk
+        // whose layer loop runs on the host (a mixture's) — take the same
+        // sub-layer over every row as one submission
+        // (`Self::forward_rows`), the delta rule walking them on the card.
+        if n_tokens > 1
+            && crate::engine::env::flag_on_unless_disabled("ORANGU_HYBRID_ROWS")
+            && let Some(out) = self.forward_rows(
+                backend,
+                dims,
+                cache,
+                normed,
+                n_tokens,
+                gate,
+                slot,
+                cache.recurrent[self.cache_index].keeps_rows(),
+            )
+        {
+            return out;
         }
 
         // A folded file stores the QKV mix and the gate in a rotated input
@@ -1482,6 +1521,31 @@ pub trait HybridFfn: Send + Sync {
         None
     }
 
+    /// The routed expert stacks of this feed-forward, for the layer before
+    /// it to stage while its own submission runs; none for a dense one.
+    fn routed_stacks(&self) -> Vec<&ExpertQuantMatrix> {
+        Vec::new()
+    }
+
+    /// [`Self::forward_into`] with the next layer's routed stacks
+    /// ([`Self::routed_stacks`]) to stage meanwhile. Only a mixture reads
+    /// them.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_into_staging(
+        &self,
+        backend: &dyn Backend,
+        out: &mut Vec<f32>,
+        scratch: &mut super::FfnScratch,
+        n_embd: usize,
+        normed: &[f32],
+        n_tokens: usize,
+        il: usize,
+        next: &[&ExpertQuantMatrix],
+    ) {
+        let _ = next;
+        self.forward_into(backend, out, scratch, n_embd, normed, n_tokens, il);
+    }
+
     /// `il` is the layer's index, which the feed-forward needs for no
     /// arithmetic reason: it is how a compiled NPU block is looked up, and
     /// how a captured activation is filed for the compiler to calibrate on.
@@ -1725,11 +1789,25 @@ impl HybridFfn for MoeFfn {
         true
     }
 
-    /// Standard top-k softmax MoE routing (renormalized over the selected
-    /// experts) plus a separately-`sigmoid`-gated shared expert — see
-    /// `llm_graph_context::build_moe_ffn` (the `LLAMA_EXPERT_GATING_FUNC_
-    /// TYPE_SOFTMAX`, `norm_w = true` path this family uses) and
-    /// `build_layer_ffn`'s shared-expert gate.
+    fn routed_stacks(&self) -> Vec<&ExpertQuantMatrix> {
+        vec![&self.gate_exps, &self.up_exps, &self.down_exps]
+    }
+
+    fn forward_into_staging(
+        &self,
+        backend: &dyn Backend,
+        out: &mut Vec<f32>,
+        scratch: &mut super::FfnScratch,
+        n_embd: usize,
+        normed: &[f32],
+        n_tokens: usize,
+        il: usize,
+        next: &[&ExpertQuantMatrix],
+    ) {
+        let _ = scratch;
+        *out = self.forward_staging(backend, n_embd, normed, n_tokens, il, next);
+    }
+
     fn forward(
         &self,
         backend: &dyn Backend,
@@ -1737,6 +1815,28 @@ impl HybridFfn for MoeFfn {
         normed: &[f32],
         n_tokens: usize,
         il: usize,
+    ) -> Vec<f32> {
+        self.forward_staging(backend, n_embd, normed, n_tokens, il, &[])
+    }
+}
+
+impl MoeFfn {
+    /// Standard top-k softmax MoE routing (renormalized over the selected
+    /// experts) plus a separately-`sigmoid`-gated shared expert — see
+    /// `llm_graph_context::build_moe_ffn` (the `LLAMA_EXPERT_GATING_FUNC_
+    /// TYPE_SOFTMAX`, `norm_w = true` path this family uses) and
+    /// `build_layer_ffn`'s shared-expert gate.
+    ///
+    /// `next` are the next layer's routed stacks, staged while this
+    /// layer's routed experts run on the card.
+    fn forward_staging(
+        &self,
+        backend: &dyn Backend,
+        n_embd: usize,
+        normed: &[f32],
+        n_tokens: usize,
+        il: usize,
+        next: &[&ExpertQuantMatrix],
     ) -> Vec<f32> {
         let ffn = self;
         // The shared expert's input, for the compiler to calibrate on — the
@@ -1808,7 +1908,7 @@ impl HybridFfn for MoeFfn {
             let streamed = (ffn.streamed_expert_gemm || super::expert_gemm_tokens_set())
                 && super::expert_gemm_wide(selection.len());
             if (super::gpu_experts() || streamed) && backend.as_wgpu().is_some() {
-                super::evaluate_routed_experts_batched_views(
+                super::evaluate_routed_experts_staging_next(
                     backend,
                     &selection,
                     normed,
@@ -1816,7 +1916,7 @@ impl HybridFfn for MoeFfn {
                     Some(&super::ExpertProjection::whole(&ffn.gate_exps)),
                     &super::ExpertProjection::whole(&ffn.up_exps),
                     &super::ExpertProjection::whole(&ffn.down_exps),
-                    None,
+                    next,
                     Some(super::FusedActivation::Swiglu),
                     |gate, up| {
                         let mut h: Vec<f32> = gate.iter().map(|&g| tensor::silu(g)).collect();
@@ -3424,13 +3524,7 @@ impl<F: HybridFfn> Trunk<F> {
             vulkan.fill_deferred_kv_rows(row.cache);
             vulkan.fill_kv_rows(stage, pending, row.cache);
         }
-        // Each row of the pass is its request's: a verifying request's
-        // tokens all take its slot.
-        let slots: Vec<usize> = rows
-            .iter()
-            .zip(widths)
-            .flat_map(|(r, &w)| std::iter::repeat_n(r.slot, w))
-            .collect();
+        let slots = super::batch_sample_slots(rows, widths);
         let pos = rows.first().map_or(0, |r| r.pos);
         let no_samples;
         let samples = match samples.filter(|_| vulkan.gpu_sample()) {
@@ -3540,12 +3634,15 @@ impl<F: HybridFfn> Trunk<F> {
         }
 
         let mut tok = vulkan.hybrid_decode_begin(x, eps);
-        // The token in several submissions — see `hybrid_flush`.
-        // `ORANGU_HYBRID_FLUSH_LAYERS=0` keeps it one.
+        // The token in several submissions — see `hybrid_flush` — of two
+        // layers each: a layer takes the card about as long as the host
+        // takes to record it, so short, equal groups keep the card right
+        // behind the host (a group that doubles leaves it waiting on the
+        // long ones). `ORANGU_HYBRID_FLUSH_LAYERS=0` keeps it one.
         static FLUSH_EVERY: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
             crate::engine::backend::env_tuning_value(
                 "ORANGU_HYBRID_FLUSH_LAYERS",
-                8usize,
+                2usize,
                 "an integer (0 for one submission)",
                 |_| true,
             )
@@ -3804,8 +3901,17 @@ impl<F: HybridFfn> Trunk<F> {
             n_embd,
             self.dims.rms_eps,
         );
+        // The next layer's routed stacks, staged while this layer's own
+        // submission runs.
+        let next: Vec<&ExpertQuantMatrix> = self
+            .layers
+            .get(il + 1)
+            .map(|l| match l {
+                Layer::FullAttn(_, f) | Layer::Recurrent(_, f) => f.routed_stacks(),
+            })
+            .unwrap_or_default();
         if ffn.times_its_own_stages() {
-            ffn.forward_into(backend, out, work, n_embd, normed, n_tokens, il);
+            ffn.forward_into_staging(backend, out, work, n_embd, normed, n_tokens, il, &next);
         } else {
             decode_stages::scope(Stage::FfnDense, || {
                 ffn.forward_into(backend, out, work, n_embd, normed, n_tokens, il)

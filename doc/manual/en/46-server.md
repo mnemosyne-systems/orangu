@@ -1998,11 +1998,11 @@ orangu-server: [adapt] npu: not used (ORANGU_NPU_FFN=1 uses it anyway) — a fee
 
 - `threads` — how many worker threads every CPU path shares: the CPU
   matmul, the MoE expert loop, and the per-expert fan-out. Unset (the
-  default) means one per logical core for loading, and requests run
-  inside worker pools chosen per phase by measurement — every core, or on
-  a machine with big and little cores the big ones — reported as
-  `[adapt] cpu pool (prompts)` and `(decode)` lines (`ORANGU_CPU_POOLS=0`
-  runs them on the one pool). Setting it pins that one pool size. `--threads` and `ORANGU_THREADS`
+  default) means one per logical core for loading, and a request that
+  decodes on the cores runs inside a worker pool chosen by measurement —
+  every core, or on a machine with big and little cores the big ones —
+  reported as an `[adapt] cpu pool (decode)` line (`ORANGU_CPU_POOLS=0`
+  runs it on the one pool). Setting it pins that one pool size. `--threads` and `ORANGU_THREADS`
   override it for one run.
 - `role` — `all` (the default), `code`, `review`, `explorer`,
   `embedding`, `image`, `video` or `audio`. See **Roles** below. Resolved in this order: an
@@ -2473,8 +2473,14 @@ line at startup says how much.
 
 Prompt-lookup speculation needs no second model and is on unless
 `ORANGU_SPECULATIVE=0`; each draft is verified only while verifying is the
-faster way to the next tokens (`ORANGU_SPEC_ADAPTIVE`), so it costs little
-where nothing echoes and pays where a reply copies its context. While
+faster way to the next tokens (`ORANGU_SPEC_ADAPTIVE`), and only as far
+as its tokens are likely to be taken: where the earlier occurrences of the
+context continue differently, the drafted token is a guess between them, and
+a draft that starts with such guesses is a plain step instead. So it costs little
+where nothing echoes and pays where a reply copies its context. A model whose
+verify runs its layers on the host (a mixture of experts in the Llama family)
+verifies only over rows the host holds: rows its device decode steps left on the
+card are brought home first, and where they cannot be the step is a plain one. While
 several requests share a batched decode step, a model that batches its
 decode steps verifies a draft as extra rows of that step, so the other requests step with it and
 pay only the time the verify adds; elsewhere the batch waits for a verify,

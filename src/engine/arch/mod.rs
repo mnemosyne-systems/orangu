@@ -1023,6 +1023,36 @@ pub fn evaluate_routed_experts_batched_views(
     fused: Option<FusedActivation>,
     activate: impl Fn(&[f32], &[f32]) -> Vec<f32> + Sync,
 ) -> Vec<Vec<Vec<f32>>> {
+    evaluate_routed_experts_staging_next(
+        backend,
+        selection,
+        hidden,
+        n_embd,
+        gate,
+        up,
+        down,
+        next.as_slice(),
+        fused,
+        activate,
+    )
+}
+
+/// [`evaluate_routed_experts_batched_views`] with every stack of the next
+/// mixture layer to stage while this layer's submission runs — its gate,
+/// up and down stacks where it has three — rather than its first alone.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_routed_experts_staging_next(
+    backend: &dyn crate::engine::backend::Backend,
+    selection: &[Vec<(usize, f32)>],
+    hidden: &[f32],
+    n_embd: usize,
+    gate: Option<&ExpertProjection<'_>>,
+    up: &ExpertProjection<'_>,
+    down: &ExpertProjection<'_>,
+    next: &[&crate::engine::loader::ExpertQuantMatrix],
+    fused: Option<FusedActivation>,
+    activate: impl Fn(&[f32], &[f32]) -> Vec<f32> + Sync,
+) -> Vec<Vec<Vec<f32>>> {
     crate::engine::decode_stages::scope(crate::engine::decode_stages::Stage::FfnRouted, || {
         evaluate_routed_experts_batched_views_inner(
             backend, selection, hidden, n_embd, gate, up, down, next, fused, activate,
@@ -1072,13 +1102,14 @@ fn evaluate_routed_experts_batched_views_inner(
     gate: Option<&ExpertProjection<'_>>,
     up: &ExpertProjection<'_>,
     down: &ExpertProjection<'_>,
-    next: Option<&crate::engine::loader::ExpertQuantMatrix>,
+    next: &[&crate::engine::loader::ExpertQuantMatrix],
     fused: Option<FusedActivation>,
     activate: impl Fn(&[f32], &[f32]) -> Vec<f32> + Sync,
 ) -> Vec<Vec<Vec<f32>>> {
     use crate::engine::backend::MatmulOp;
     use crate::engine::backend::vulkan::ExpertOp;
-    let next_stack: Option<crate::engine::loader::QuantMatrix> = next.map(|n| n.stack_matrix());
+    let next_stack: Vec<crate::engine::loader::QuantMatrix> =
+        next.iter().map(|n| n.stack_matrix()).collect();
 
     // A gate-less expert — `nemotron`'s squared-ReLU FFN is `down(relu(up
     // (x))^2)`, with no second projection to multiply against — is the same
@@ -1191,15 +1222,28 @@ fn evaluate_routed_experts_batched_views_inner(
         // after the host's activation, below.
         if let Some(act) = fused.filter(|a| a.takes_gate() == gate.is_some()) {
             let next: Vec<&crate::engine::loader::QuantMatrix> = next_stack.iter().collect();
-            // The combine table: each token's picks as row slots into the
-            // group-ordered rows, and the weight each row carries — the
-            // routing weight times the expert's down scale, which is what
-            // the host's tail below multiplies in on the other paths.
             let k = selection.iter().map(Vec::len).max().unwrap_or(0);
             let n_tokens = selection.len();
+            let out_dim = down.n_rows;
+            // The experts few tokens routed to run on the host beside the
+            // card's submission (`moe_host_split`): on the card an expert
+            // costs its bytes over the bus whatever its tokens, on the host
+            // a cost per token.
+            let host_side = moe_host_split(
+                &members,
+                gate.is_none_or(|g| g.scale.is_none()) && up.scale.is_none(),
+            );
+            // The combine table: each token's picks as row slots into the
+            // group-ordered rows of the experts on the card, and the weight
+            // each row carries — the routing weight times the expert's down
+            // scale, which is what the host's tail below multiplies in on
+            // the other paths. A pick the host runs keeps weight 0.
             let mut table = vec![0u32; 2 * n_tokens * k];
             let mut base = 0usize;
             for (g, group) in members.iter().enumerate() {
+                if host_side[g] {
+                    continue;
+                }
                 let expert_scale = down.scale.map_or(1.0, |s| s[experts[g]]);
                 for (m, &(token, weight)) in group.iter().enumerate() {
                     let slot = token * k + ranks[g][m];
@@ -1208,27 +1252,79 @@ fn evaluate_routed_experts_batched_views_inner(
                 }
                 base += group.len();
             }
+            let device_groups: Vec<(usize, Vec<usize>)> = groups
+                .iter()
+                .zip(&host_side)
+                .filter(|(_, host)| !**host)
+                .map(|(g, _)| g.clone())
+                .collect();
             let combine = crate::engine::backend::vulkan::MoeCombine { table, n_tokens, k };
             let (gate_op, up_op) = match ops.as_slice() {
                 [g, u] => (Some(g), u),
                 [u] => (None, u),
                 _ => unreachable!("one or two projections ahead of the activation"),
             };
-            let combined = vulkan
-                .moe_ffn_experts(
-                    hidden,
-                    n_tokens,
-                    n_embd,
-                    gate_op,
-                    up_op,
-                    &down_op,
-                    &groups,
-                    act.on_device(),
-                    Some(&combine),
-                    &next,
-                )
-                .pop()
-                .expect("the combined rows");
+            let host_groups: Vec<usize> = (0..members.len()).filter(|&g| host_side[g]).collect();
+            let host_rows: usize = host_groups.iter().map(|&g| members[g].len()).sum();
+            // The host's experts on an OS thread of their own while this
+            // one waits on the card: a rayon worker blocked in the card's
+            // wait would run other queued work beneath it.
+            let (device_out, host_out) = std::thread::scope(|scope| {
+                let host = (!host_groups.is_empty()).then(|| {
+                    scope.spawn(|| {
+                        let t = std::time::Instant::now();
+                        let out = host_expert_contributions(
+                            &host_groups,
+                            &experts,
+                            &members,
+                            hidden,
+                            n_embd,
+                            gate,
+                            up,
+                            down,
+                            &activate,
+                        );
+                        (out, t.elapsed())
+                    })
+                });
+                let device = (!device_groups.is_empty()).then(|| {
+                    let t = std::time::Instant::now();
+                    let out = vulkan
+                        .moe_ffn_experts(
+                            hidden,
+                            n_tokens,
+                            n_embd,
+                            gate_op,
+                            up_op,
+                            &down_op,
+                            &device_groups,
+                            act.on_device(),
+                            Some(&combine),
+                            &next,
+                        )
+                        .pop()
+                        .expect("the combined rows");
+                    (out, t.elapsed())
+                });
+                let host = host.map(|h| h.join().expect("the host's experts"));
+                (device, host)
+            });
+            moe_host_split_learn(
+                device_out.as_ref().map(|(_, t)| (*t, device_groups.len())),
+                host_out.as_ref().map(|(_, t)| (*t, host_rows)),
+            );
+            let mut combined = match device_out {
+                Some((out, _)) => out,
+                None => vec![0f32; n_tokens * out_dim],
+            };
+            if let Some((contributions, _)) = host_out {
+                for (token, row) in contributions {
+                    let at = token * out_dim;
+                    for (o, v) in combined[at..at + out_dim].iter_mut().zip(&row) {
+                        *o += v;
+                    }
+                }
+            }
             return Some(Grouped::Combined(combined));
         }
         let mut proj = vulkan.matmul_experts(
@@ -2733,6 +2829,133 @@ pub fn prefill_in_full_width(loaded: &crate::engine::loader::LoadedModel) -> boo
 /// still finishes well inside the driver's limit for a submission.
 const EXPERT_STREAM_CHUNK_TOKENS: usize = 2048;
 
+/// What one routed expert costs on the card in a wide pass (its bytes over
+/// the bus and its share of the GEMMs), and what one routed row costs on
+/// the host, in nanoseconds — learned from the passes run, so the split
+/// follows this machine's bus and cores rather than a guess.
+static MOE_DEVICE_NS_PER_EXPERT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(360_000);
+static MOE_HOST_NS_PER_ROW: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(40_000);
+
+/// Which of a wide pass's expert groups run on the host beside the card's
+/// submission (`ORANGU_MOE_HOST_SPLIT`, on unless `0`): the groups with the
+/// fewest tokens, taken while the host's share stays inside what the
+/// card's remaining share costs, so the two finish together. A group on
+/// the card costs its expert's bytes over the bus whatever its tokens; on
+/// the host, a cost per token. None where `allowed` is false (a gate or up
+/// scale the host path does not apply).
+fn moe_host_split(members: &[Vec<(usize, f32)>], allowed: bool) -> Vec<bool> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on =
+        *ON.get_or_init(|| crate::engine::env::flag_on_unless_disabled("ORANGU_MOE_HOST_SPLIT"));
+    if !on || !allowed {
+        return vec![false; members.len()];
+    }
+    moe_host_split_at(
+        members,
+        MOE_DEVICE_NS_PER_EXPERT.load(std::sync::atomic::Ordering::Relaxed) as f64,
+        MOE_HOST_NS_PER_ROW.load(std::sync::atomic::Ordering::Relaxed) as f64,
+    )
+}
+
+/// [`moe_host_split`] at given costs: `per_expert` nanoseconds a group on
+/// the card, `per_row` a token's row on the host.
+fn moe_host_split_at(members: &[Vec<(usize, f32)>], per_expert: f64, per_row: f64) -> Vec<bool> {
+    let mut host = vec![false; members.len()];
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_key(|&g| (members[g].len(), g));
+    let mut device = per_expert * members.len() as f64;
+    let mut on_host = 0.0;
+    for g in order {
+        let cost = per_row * members[g].len() as f64;
+        if on_host + cost > device - per_expert {
+            break;
+        }
+        on_host += cost;
+        device -= per_expert;
+        host[g] = true;
+    }
+    host
+}
+
+/// Folds one pass's timings into [`moe_host_split`]'s costs: the card's
+/// time over its experts, the host's over its rows, each where that side
+/// ran enough work to be a measurement.
+fn moe_host_split_learn(
+    device: Option<(std::time::Duration, usize)>,
+    host: Option<(std::time::Duration, usize)>,
+) {
+    let fold = |cost: &std::sync::atomic::AtomicU64, sample: u128| {
+        let old = cost.load(std::sync::atomic::Ordering::Relaxed) as u128;
+        let new = (3 * old + sample) / 4;
+        cost.store(new.max(1) as u64, std::sync::atomic::Ordering::Relaxed);
+    };
+    if let Some((t, experts)) = device
+        && experts >= 8
+    {
+        fold(&MOE_DEVICE_NS_PER_EXPERT, t.as_nanos() / experts as u128);
+    }
+    if let Some((t, rows)) = host
+        && rows >= 16
+    {
+        fold(&MOE_HOST_NS_PER_ROW, t.as_nanos() / rows as u128);
+    }
+}
+
+/// The host's share of a split pass ([`moe_host_split`]): each group's
+/// gate/up projections, the activation and the down projection on the CPU,
+/// and every member token's contribution weighted by its routing weight
+/// and the expert's down scale — `(token, row)` pairs, in group order.
+#[allow(clippy::too_many_arguments)]
+fn host_expert_contributions(
+    groups: &[usize],
+    experts: &[usize],
+    members: &[Vec<(usize, f32)>],
+    hidden: &[f32],
+    n_embd: usize,
+    gate: Option<&ExpertProjection<'_>>,
+    up: &ExpertProjection<'_>,
+    down: &ExpertProjection<'_>,
+    activate: &(impl Fn(&[f32], &[f32]) -> Vec<f32> + Sync),
+) -> Vec<(usize, Vec<f32>)> {
+    let cpu = crate::engine::backend::CpuBackend;
+    let per_group: Vec<Vec<(usize, Vec<f32>)>> = groups
+        .par_iter()
+        .map(|&g| {
+            let expert = experts[g];
+            let inputs: Vec<&[f32]> = members[g]
+                .iter()
+                .map(|&(t, _)| &hidden[t * n_embd..(t + 1) * n_embd])
+                .collect();
+            let gate_out =
+                gate.map(|p| project_expert(&cpu, p.exps, expert, p.first_row, p.n_rows, &inputs));
+            let up_out = project_expert(&cpu, up.exps, expert, up.first_row, up.n_rows, &inputs);
+            let hidden_rows: Vec<Vec<f32>> = up_out
+                .iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    let g = gate_out.as_ref().map_or(&[][..], |o| o[i].as_slice());
+                    activate(g, u)
+                })
+                .collect();
+            let refs: Vec<&[f32]> = hidden_rows.iter().map(Vec::as_slice).collect();
+            let out = project_expert(&cpu, down.exps, expert, down.first_row, down.n_rows, &refs);
+            let expert_scale = down.scale.map_or(1.0, |s| s[expert]);
+            members[g]
+                .iter()
+                .zip(out)
+                .map(|(&(token, weight), mut row)| {
+                    let w = weight * expert_scale;
+                    row.iter_mut().for_each(|v| *v *= w);
+                    (token, row)
+                })
+                .collect()
+        })
+        .collect();
+    per_group.into_iter().flatten().collect()
+}
+
 /// The narrowest batch at which a layer's routed experts run as one
 /// indexed GEMM per projection on the card, the expert stack streamed there
 /// once per batch — `ORANGU_EXPERT_GEMM_TOKENS`, default
@@ -3374,6 +3597,46 @@ pub const VERIFY_SAMPLE_SLOTS: usize = 1 << 16;
 
 /// The widest verify a row's sampler scratch is laid out for.
 pub const MAX_VERIFY_ROWS: usize = 64;
+
+/// Each token's sampler scratch in a batched pass: a one-token row's is its
+/// request's slot; each token of a verifying row has one of its own, past
+/// [`VERIFY_SAMPLE_SLOTS`], as a verify on its own does. `widths` empty: one
+/// token a row.
+pub fn batch_sample_slots(rows: &[DecodeRow<'_>], widths: &[usize]) -> Vec<usize> {
+    if widths.is_empty() {
+        return rows.iter().map(|r| r.slot).collect();
+    }
+    rows.iter()
+        .zip(widths)
+        .flat_map(|(r, &w)| {
+            (0..w).map(move |i| {
+                if w == 1 {
+                    r.slot
+                } else {
+                    VERIFY_SAMPLE_SLOTS + r.slot * MAX_VERIFY_ROWS + i
+                }
+            })
+        })
+        .collect()
+}
+
+/// Each token's sampling in a batched pass with verifies
+/// ([`ModelForward::forward_decode_batch_verify`]): a row's sampler at each
+/// of its tokens. A verifying row wider than its sampler scratch
+/// ([`MAX_VERIFY_ROWS`]) reads its logits.
+pub fn batch_verify_samples<'a>(
+    samples: &[Option<GreedySampleParams<'a>>],
+    widths: &[usize],
+) -> Vec<Option<GreedySampleParams<'a>>> {
+    samples
+        .iter()
+        .zip(widths)
+        .flat_map(|(sample, &w)| {
+            let sample = if w <= MAX_VERIFY_ROWS { *sample } else { None };
+            std::iter::repeat_n(sample, w)
+        })
+        .collect()
+}
 
 /// One sequence's share of a batched decode step — its cache, the position
 /// its next token takes, and the slot whose per-slot device resources it
@@ -4027,10 +4290,12 @@ pub trait ModelForward: Send + Sync {
     /// `tokens[i]` (one token, or the token and its draft) at
     /// `rows[i].pos` onwards into `rows[i].cache`, the one-token rows
     /// first. Returns each row's outcomes, one per token: a one-token row's
-    /// is as [`Self::forward_decode_batch_sampling`] gives it, a verifying
-    /// row's are its logits at every position, as
-    /// [`Self::forward_verify`] gives them, with its cache holding all of
-    /// its tokens for the caller to roll back. `Ok(None)`, with nothing
+    /// is as [`Self::forward_decode_batch_sampling`] gives it; a verifying
+    /// row's are, at every position, what its sampler in `samples` asks for
+    /// (as [`Self::forward_verify_sampled`] reads them) where the device
+    /// samples, else its logits (as [`Self::forward_verify`] gives them),
+    /// with its cache
+    /// holding all of its tokens for the caller to roll back. `Ok(None)`, with nothing
     /// written, where the architecture does not batch a verify, and the
     /// caller runs every row on its own.
     fn forward_decode_batch_verify(
@@ -4413,6 +4678,15 @@ pub trait ModelForward: Send + Sync {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let _ = (cache, tokens, start_pos, slot_id);
         anyhow::bail!("this architecture has no multi-token-prediction state to export")
+    }
+
+    /// Whether a multi-token verify on a device runs its layers on the host,
+    /// over the cache's host rows: a row a fused decode step left on the
+    /// device alone has to come home before it, and a cache whose rows
+    /// cannot (a device ring that wrote over them, a compact storage) is not
+    /// verified over.
+    fn verify_reads_host_rows(&self) -> bool {
+        false
     }
 
     /// Whether a verify on a model split across devices can read rows the
@@ -4965,6 +5239,107 @@ mod tests {
     /// both sides run the same host kernel and the comparison is exact
     /// rather than approximate. What the device does with these ops is the
     /// batched dispatch six other architectures already share.
+    /// The host's share of a split pass gives each pick what the
+    /// per-expert path gives it — weighted by the routing weight and the
+    /// expert's down scale — for the groups it is handed and no others.
+    #[test]
+    fn host_expert_contributions_match_the_per_expert_path() {
+        use crate::engine::backend::CpuBackend;
+        use crate::engine::loader::test_expert_matrix;
+
+        const N_EXPERT: usize = 4;
+        const N_FF: usize = 3;
+        const N_EMBD: usize = 5;
+        let gate_exps = test_expert_matrix(N_EXPERT, N_FF, N_EMBD);
+        let up_exps = test_expert_matrix(N_EXPERT, N_FF, N_EMBD);
+        let down_exps = test_expert_matrix(N_EXPERT, N_EMBD, N_FF);
+        let down_scale: Vec<f32> = vec![0.375, 3.0, 0.75, 1.5];
+        let hidden: Vec<f32> = (0..3 * N_EMBD).map(|i| (i as f32 + 1.0) * 0.004).collect();
+        // Groups in first-seen order: expert 3, 1, 0, 2.
+        let experts = vec![3usize, 1, 0, 2];
+        let members: Vec<Vec<(usize, f32)>> = vec![
+            vec![(0, 0.6), (1, 0.3)],
+            vec![(0, 0.4)],
+            vec![(1, 0.7), (2, 0.5)],
+            vec![(2, 0.5)],
+        ];
+        let activate = |gate: &[f32], up: &[f32]| {
+            let mut h: Vec<f32> = gate.iter().map(|&g| tensor::silu(g)).collect();
+            tensor::mul_inplace(&mut h, up);
+            h
+        };
+        let groups = [0usize, 2];
+        let got = super::host_expert_contributions(
+            &groups,
+            &experts,
+            &members,
+            &hidden,
+            N_EMBD,
+            Some(&ExpertProjection::whole(&gate_exps)),
+            &ExpertProjection::whole(&up_exps),
+            &ExpertProjection {
+                scale: Some(&down_scale),
+                ..ExpertProjection::whole(&down_exps)
+            },
+            &activate,
+        );
+        let mut want = Vec::new();
+        for &g in &groups {
+            let expert = experts[g];
+            for &(token, weight) in &members[g] {
+                let x = &hidden[token * N_EMBD..(token + 1) * N_EMBD];
+                let gate = &project_expert(&CpuBackend, &gate_exps, expert, 0, N_FF, &[x])[0];
+                let up = &project_expert(&CpuBackend, &up_exps, expert, 0, N_FF, &[x])[0];
+                let h = activate(gate, up);
+                let mut row =
+                    project_expert(&CpuBackend, &down_exps, expert, 0, N_EMBD, &[&h]).remove(0);
+                row.iter_mut()
+                    .for_each(|v| *v *= weight * down_scale[expert]);
+                want.push((token, row));
+            }
+        }
+        assert_eq!(
+            got.len(),
+            4,
+            "one row for each pick of the groups handed over"
+        );
+        for ((gt, grow), (wt, wrow)) in got.iter().zip(&want) {
+            assert_eq!(gt, wt);
+            assert!(grow.iter().any(|v| *v != 0.0), "a real contribution");
+            for (a, b) in grow.iter().zip(wrow) {
+                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{a} against {b}");
+            }
+        }
+    }
+
+    /// The split hands the host the groups with the fewest tokens, stops
+    /// once the host's share would outlast the card's, and hands it nothing
+    /// when a scale it does not apply is present.
+    #[test]
+    fn moe_host_split_takes_the_smallest_groups_while_the_host_keeps_up() {
+        let group = |n: usize| vec![(0usize, 1.0f32); n];
+        // At 360 µs an expert on the card and 40 µs a row on the host, a
+        // one- or two-token group is cheaper on the host and a 64-token one
+        // is not.
+        let members = vec![
+            group(64),
+            group(1),
+            group(64),
+            group(2),
+            group(64),
+            group(1),
+        ];
+        let host = super::moe_host_split_at(&members, 360_000.0, 40_000.0);
+        assert_eq!(host, vec![false, true, false, true, false, true]);
+        assert!(super::moe_host_split(&members, false).iter().all(|h| !h));
+        // Every group the host could take, but not the last one the card
+        // would otherwise run: the card keeps at least the largest.
+        let small = vec![group(1); 4];
+        let host = super::moe_host_split_at(&small, 360_000.0, 40_000.0);
+        assert!(host.iter().filter(|h| **h).count() < small.len());
+        assert!(host.iter().any(|h| *h));
+    }
+
     #[test]
     fn a_fused_gate_up_tensor_as_two_row_ranges_matches_the_per_expert_path() {
         use crate::engine::backend::CpuBackend;

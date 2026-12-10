@@ -1627,16 +1627,7 @@ impl LlamaModel {
         let cfg = &self.config;
         let (n_embd, n_vocab) = (cfg.n_embd, cfg.n_vocab);
         let x = self.scaled_token_embeddings(tokens)?;
-        // Each row of the pass is its request's: a verifying request's
-        // tokens all take its slot.
-        let slots: Vec<usize> = if widths.is_empty() {
-            rows.iter().map(|r| r.slot).collect()
-        } else {
-            rows.iter()
-                .zip(widths)
-                .flat_map(|(r, &w)| std::iter::repeat_n(r.slot, w))
-                .collect()
-        };
+        let slots = super::batch_sample_slots(rows, widths);
         // `batch_slot` is the request's slot, as `record_decode_chain` uses.
         let Some(h_dev) = super::run_layers_resident_batch(
             vulkan,
@@ -2025,6 +2016,17 @@ impl LlamaModel {
                 // token's cache entry must exist before an even-later token's
                 // attention can see it.
                 let layer_cache = &mut cache.layers[layer_idx];
+                // Rows a fused decode step wrote to the device alone come
+                // home first: a row pushed here lands behind the host's last
+                // one, so with any missing it would sit at the wrong position.
+                if layer_cache.has_device_only_rows() {
+                    anyhow::ensure!(
+                        self.backend
+                            .as_wgpu_on(layer.wo.device())
+                            .is_some_and(|vulkan| vulkan.fetch_layer_kv_rows(layer_cache)),
+                        "layer {layer_idx}'s device-only rows cannot be brought home"
+                    );
+                }
                 for t in 0..n_tokens {
                     let pos = start_pos + t;
                     tensor::rope_apply_params_inplace(
@@ -2333,9 +2335,6 @@ impl ModelForward for LlamaModel {
             if tokens.len() == 1
                 && self.mul.is_identity()
                 && let Some(params) = &greedy_sample
-                // A `top_k > 0` asks for candidates, which only the device top-k
-                // path answers; this architecture has the greedy path alone.
-                && params.top_k == 0
                 && let Some(vulkan) = self.backend.as_wgpu()
                 && vulkan.gpu_sample()
                 // Sampling on the device is only worth having if the logits are
@@ -2349,40 +2348,53 @@ impl ModelForward for LlamaModel {
                 && let Some((mut encoder, logits_buf, logits_offset)) =
                     self.record_decode_chain(vulkan, cache, tokens, start_pos, slot_id, Tail::Device)
             {
-                let sample_buf = vulkan.record_argmax_sample(
-                    &mut encoder,
-                    crate::engine::backend::vulkan::GpuArgmaxSampleInput {
-                        // `GpuInput::Gpu`'s offset is in elements; the arena aligns
-                        // every output to at least 4 bytes, so this divides evenly.
-                        logits: crate::engine::backend::vulkan::GpuInput::Gpu(
-                            &logits_buf,
-                            (logits_offset / 4) as usize,
-                        ),
-                        n_vocab: self.output_weight.out_dim,
-                        recent_tokens: params.recent_tokens,
-                        repeat_penalty: params.repeat_penalty,
-                        // This family has no final-logit softcap.
-                        logit_softcap: None,
-                    },
-                    // Per-slot, so two concurrently-decoding sequences never share
-                    // the cached sample scratch — same reason the op cache keys on
-                    // `slot_id + 1` just above.
-                    slot_id + 1,
-                );
+                // Per-slot, so two concurrently-decoding sequences never share
+                // the cached sample scratch — same reason the op cache keys on
+                // `slot_id + 1` just above.
+                let sample_slot = slot_id + 1;
+                let sample_input = crate::engine::backend::vulkan::GpuArgmaxSampleInput {
+                    // `GpuInput::Gpu`'s offset is in elements; the arena aligns
+                    // every output to at least 4 bytes, so this divides evenly.
+                    logits: crate::engine::backend::vulkan::GpuInput::Gpu(
+                        &logits_buf,
+                        (logits_offset / 4) as usize,
+                    ),
+                    n_vocab: self.output_weight.out_dim,
+                    recent_tokens: params.recent_tokens,
+                    repeat_penalty: params.repeat_penalty,
+                    // This family has no final-logit softcap.
+                    logit_softcap: None,
+                };
+                // Greedy: the winning id. Sampled: the `top_k` candidates.
+                let sample_buf = if params.top_k == 0 {
+                    vulkan.record_argmax_sample(&mut encoder, sample_input, sample_slot)
+                } else {
+                    vulkan.record_topk_sample(&mut encoder, sample_input, params.top_k, sample_slot)
+                };
                 let mut encoder = encoder;
                 vulkan.finish_op_step(&mut encoder);
-                let next = {
+                let outcome = {
                     let _submit = crate::engine::decode_stages::enter(
                         crate::engine::decode_stages::Stage::DeviceSubmit,
                     );
-                    vulkan.submit_and_readback_u32(encoder, &sample_buf)
+                    if params.top_k == 0 {
+                        super::ForwardOutcome::Token(
+                            vulkan.submit_and_readback_u32(encoder, &sample_buf),
+                        )
+                    } else {
+                        super::ForwardOutcome::Candidates(vulkan.submit_and_readback_topk(
+                            encoder,
+                            &sample_buf,
+                            params.top_k,
+                        ))
+                    }
                 };
                 crate::engine::decode_stages::host_step::end(start_pos);
                 if vulkan.gpu_timestamps() {
                     vulkan.report_timestamps(start_pos, self.layers.len());
                 }
                 vulkan.report_op_step(start_pos);
-                return Ok(super::ForwardOutcome::Token(next));
+                return Ok(outcome);
             }
             self.forward(cache, tokens, start_pos, slot_id)
                 .map(super::ForwardOutcome::Logits)
@@ -2443,6 +2455,10 @@ impl ModelForward for LlamaModel {
         super::batch_verify() && self.backend.as_wgpu().is_some() && !self.tail_on_host()
     }
 
+    fn verify_reads_host_rows(&self) -> bool {
+        self.backend.as_wgpu().is_some() && !self.resident_prefill_serves(2)
+    }
+
     fn forward_decode_batch_verify(
         &self,
         rows: &mut [super::DecodeRow<'_>],
@@ -2454,15 +2470,7 @@ impl ModelForward for LlamaModel {
         }
         let widths: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
         let flat: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
-        // A verifying row's tokens all come back as logits.
-        let row_samples: Vec<Option<super::GreedySampleParams<'_>>> = samples
-            .iter()
-            .zip(&widths)
-            .flat_map(|(sample, &w)| {
-                let one = if w == 1 { *sample } else { None };
-                std::iter::once(one).chain(std::iter::repeat_n(None, w - 1))
-            })
-            .collect();
+        let row_samples = super::batch_verify_samples(samples, &widths);
         let Some(outcomes) = self.decode_batch(rows, &widths, &flat, Some(&row_samples))? else {
             return Ok(None);
         };
@@ -3684,6 +3692,197 @@ mod batch_tests {
             return;
         };
         super::super::batch_checks::decode_batch_matches_each_rows_solo_step(&model, 3.5e-3);
+    }
+
+    /// A verify over the tokens plain greedy steps produced picks, row by
+    /// row, what those steps picked: row `i` is the pick after the `i`-th
+    /// token, through the logits and through the device's own sampling.
+    #[test]
+    #[ignore]
+    fn a_verify_picks_what_plain_steps_pick() {
+        let Some(model) = model() else {
+            println!("no Vulkan device; nothing to check");
+            return;
+        };
+        let prompt: Vec<u32> = vec![785, 6722, 315, 9625, 374, 12095, 13, 576];
+        let mut base = model.new_kv_cache(64);
+        let logits = model.forward(&mut base, &prompt, 0, 0).expect("prompt");
+        // Plain greedy steps: `plain[0]` follows the prompt, each next one
+        // the step that fed the one before.
+        const STEPS: usize = 5;
+        let mut plain = vec![crate::engine::sampling::argmax(&logits)];
+        let mut cache = base.duplicate();
+        for i in 0..STEPS {
+            let logits = model
+                .forward(&mut cache, &[plain[i]], prompt.len() + i, 0)
+                .expect("step");
+            plain.push(crate::engine::sampling::argmax(&logits));
+        }
+        // The verify feeds `plain[0..STEPS]`; its row `i` must pick `plain[i + 1]`.
+        let fed = &plain[..STEPS];
+        let rows = model
+            .forward_verify(&mut base.duplicate(), fed, prompt.len(), 0)
+            .expect("verify");
+        let picks: Vec<u32> = rows
+            .iter()
+            .map(|r| crate::engine::sampling::argmax(r))
+            .collect();
+        assert_eq!(picks, plain[1..], "forward_verify against plain steps");
+        let greedy = super::super::GreedySampleParams {
+            recent_tokens: &[],
+            repeat_penalty: 1.0,
+            top_k: 0,
+        };
+        if let Some(rows) = model
+            .forward_verify_sampled(
+                &mut base.duplicate(),
+                fed,
+                prompt.len(),
+                0,
+                &vec![greedy; fed.len()],
+            )
+            .expect("sampled verify")
+        {
+            let picks: Vec<u32> = rows
+                .iter()
+                .map(|r| match r {
+                    super::super::ForwardOutcome::Token(t) => *t,
+                    super::super::ForwardOutcome::Logits(l) => crate::engine::sampling::argmax(l),
+                    super::super::ForwardOutcome::Candidates(c) => c[0].0,
+                })
+                .collect();
+            assert_eq!(
+                picks,
+                plain[1..],
+                "forward_verify_sampled against plain steps"
+            );
+        }
+    }
+
+    /// After device decode steps, as a served request takes them, a verify
+    /// picks what further device steps pick.
+    #[test]
+    #[ignore]
+    fn a_verify_after_device_steps_picks_what_device_steps_pick() {
+        let Some(model) = model() else {
+            println!("no Vulkan device; nothing to check");
+            return;
+        };
+        let prompt: Vec<u32> = vec![785, 6722, 315, 9625, 374, 12095, 13, 576];
+        let greedy = super::super::GreedySampleParams {
+            recent_tokens: &[],
+            repeat_penalty: 1.0,
+            top_k: 0,
+        };
+        // `steps` device greedy steps after the prompt: the tokens and the cache.
+        let run = |steps: usize| {
+            let mut cache = model.new_kv_cache(64);
+            let logits = model.forward(&mut cache, &prompt, 0, 0).expect("prompt");
+            let mut out = vec![crate::engine::sampling::argmax(&logits)];
+            for i in 0..steps {
+                match model
+                    .forward_maybe_sampling(
+                        &mut cache,
+                        &[out[i]],
+                        prompt.len() + i,
+                        Some(greedy),
+                        0,
+                    )
+                    .expect("step")
+                {
+                    super::super::ForwardOutcome::Token(t) => out.push(t),
+                    super::super::ForwardOutcome::Logits(l) => {
+                        out.push(crate::engine::sampling::argmax(&l))
+                    }
+                    super::super::ForwardOutcome::Candidates(c) => out.push(c[0].0),
+                }
+            }
+            (out, cache)
+        };
+        const BEFORE: usize = 6;
+        const VERIFY: usize = 5;
+        let (all, _) = run(BEFORE + VERIFY);
+        for sampled in [false, true] {
+            let (head, mut cache) = run(BEFORE);
+            assert_eq!(head[..], all[..=BEFORE]);
+            let fed = &all[BEFORE..BEFORE + VERIFY];
+            let pos = prompt.len() + BEFORE;
+            let picks: Vec<u32> = if sampled {
+                match model
+                    .forward_verify_sampled(&mut cache, fed, pos, 0, &vec![greedy; fed.len()])
+                    .expect("sampled verify")
+                {
+                    Some(rows) => rows
+                        .iter()
+                        .map(|r| match r {
+                            super::super::ForwardOutcome::Token(t) => *t,
+                            super::super::ForwardOutcome::Logits(l) => {
+                                crate::engine::sampling::argmax(l)
+                            }
+                            super::super::ForwardOutcome::Candidates(c) => c[0].0,
+                        })
+                        .collect(),
+                    None => continue,
+                }
+            } else {
+                model
+                    .forward_verify(&mut cache, fed, pos, 0)
+                    .expect("verify")
+                    .iter()
+                    .map(|r| crate::engine::sampling::argmax(r))
+                    .collect()
+            };
+            assert_eq!(
+                picks,
+                all[BEFORE + 1..=BEFORE + VERIFY],
+                "verify after device steps (sampled: {sampled})"
+            );
+        }
+    }
+
+    /// A sampled solo step reads back its `top_k` candidates, largest first,
+    /// led by the token its logits pick, rather than the whole vocabulary.
+    #[test]
+    #[ignore]
+    fn a_sampled_solo_step_reads_back_its_top_candidates() {
+        let Some(model) = model() else {
+            println!("no Vulkan device; nothing to check");
+            return;
+        };
+        let prompt: Vec<u32> = vec![128000, 791, 6864, 315, 9822, 374];
+        let mut base = model.new_kv_cache(64);
+        model
+            .forward(&mut base, &prompt[..prompt.len() - 1], 0, 0)
+            .expect("prompt");
+        let last = *prompt.last().expect("a token");
+        let logits = model
+            .forward(&mut base.duplicate(), &[last], prompt.len() - 1, 0)
+            .expect("step");
+        let want = crate::engine::sampling::argmax(&logits);
+        let params = super::super::GreedySampleParams {
+            recent_tokens: &[],
+            repeat_penalty: 1.0,
+            top_k: 8,
+        };
+        let out = model
+            .forward_maybe_sampling(
+                &mut base.duplicate(),
+                &[last],
+                prompt.len() - 1,
+                Some(params),
+                0,
+            )
+            .expect("sampled step");
+        match out {
+            super::super::ForwardOutcome::Candidates(c) => {
+                assert_eq!(c.len(), 8);
+                assert_eq!(c[0].0, want);
+                assert!(c.windows(2).all(|w| w[0].1 >= w[1].1));
+                let top = logits[want as usize];
+                assert!((c[0].1 - top).abs() < 0.05, "{} vs {top}", c[0].1);
+            }
+            _ => panic!("the device did not answer with candidates"),
+        }
     }
 
     /// A verify sampled on the device picks, row by row, the token the

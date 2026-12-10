@@ -181,3 +181,11 @@ strip = "debuginfo"
 inherits = "release"
 debug = 1
 strip = "none"
+
+# Published binaries: whole-program optimisation, one codegen unit. Slower
+# to build from scratch, so development keeps the incremental `release`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false

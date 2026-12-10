@@ -220,6 +220,11 @@ cargo build --release
 sudo install -Dm755 target/release/orangu /usr/local/bin/orangu
 ```
 
+`release` builds incrementally. The published binaries use the `dist`
+profile, which adds whole-program optimisation and takes much longer to
+build from scratch: `cargo build --profile dist` puts them in
+`target/dist/`.
+
 ---
 
 ## Documentation & Manuals

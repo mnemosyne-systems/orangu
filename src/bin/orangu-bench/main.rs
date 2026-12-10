@@ -87,18 +87,23 @@ struct Args {
     #[arg(long, default_value = "http://127.0.0.1:8100", value_name = "URL")]
     url: String,
 
-    /// Comma-separated context depths to sweep. Ranges too: `0-2048+512`.
-    #[arg(
-        long = "depths",
-        default_value = "0",
-        value_delimiter = ',',
-        value_name = "LIST"
-    )]
+    /// API the decode and prefill sweeps send to: `completions` or `chat`.
+    #[arg(long, value_enum, default_value_t = Api::Completions)]
+    api: Api,
+
+    /// Context depths to sweep, ranges too (default 0); with --pp, a decode sweep after it.
+    #[arg(long = "depths", value_delimiter = ',', value_name = "LIST")]
     depths_spec: Vec<String>,
 
-    /// [`Args::depths_spec`] expanded — see [`Args::expand_lists`].
+    /// [`Args::depths_spec`] expanded — see [`Args::expand_lists`]; `[0]`
+    /// when the flag is absent.
     #[arg(skip)]
     depths: Vec<u32>,
+
+    /// Whether `--depths` was given: with `--pp` it asks for the decode
+    /// sweep as well, where the default depth alone does not.
+    #[arg(skip)]
+    depths_given: bool,
 
     /// Prefill mode: prompt lengths to sweep, reporting prompt-processing rate.
     #[arg(long = "pp", value_delimiter = ',', value_name = "LIST")]
@@ -631,6 +636,10 @@ impl Args {
         ] {
             *out = points::expand_list(spec).map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
         }
+        self.depths_given = !self.depths.is_empty();
+        if !self.depths_given {
+            self.depths = vec![0];
+        }
         Ok(())
     }
 
@@ -1037,6 +1046,52 @@ impl PrefillSample {
     }
 }
 
+/// The endpoint the decode and prefill sweeps send to (`--api`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Api {
+    /// `POST /v1/completions` with the raw prompt.
+    Completions,
+    /// `POST /v1/chat/completions` with the prompt as one user message, for
+    /// servers that serve no `/v1/completions`. The chat template adds its
+    /// own tokens; the prompt column is what the server tokenized.
+    Chat,
+}
+
+/// `--api chat`, set once from [`Args::api`] before any request is sent.
+static CHAT_API: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The endpoint and body for a `prompt` request under `--api`: as given for
+/// `completions`; for `chat`, the prompt becomes one user message, with
+/// reasoning off so a thinking model's tokens are timed like any other's.
+fn completion_request(url: &str, body: &serde_json::Value) -> (String, serde_json::Value) {
+    if !CHAT_API.load(std::sync::atomic::Ordering::Relaxed) {
+        return (format!("{url}/v1/completions"), body.clone());
+    }
+    let mut chat = body.clone();
+    if let Some(map) = chat.as_object_mut() {
+        let prompt = map.remove("prompt").unwrap_or_default();
+        map.insert(
+            "messages".into(),
+            serde_json::json!([{"role": "user", "content": prompt}]),
+        );
+        map.remove("n_predict");
+        map.insert("reasoning_effort".into(), "none".into());
+    }
+    (format!("{url}/v1/chat/completions"), chat)
+}
+
+/// The text one streamed chunk carries: OpenAI `choices[0].text`, a chat
+/// `choices[0].delta.content` or `reasoning_content`, or the native `content`.
+fn chunk_text(v: &serde_json::Value) -> &str {
+    let choice = &v["choices"][0];
+    choice["text"]
+        .as_str()
+        .or_else(|| choice["delta"]["content"].as_str())
+        .or_else(|| choice["delta"]["reasoning_content"].as_str())
+        .or_else(|| v["content"].as_str())
+        .unwrap_or("")
+}
+
 /// Send one prompt, generate a single token, and report what prefill cost.
 ///
 /// `cache_prompt: false` is what keeps the plain sweep honest: without it the
@@ -1076,7 +1131,7 @@ fn run_prefill_once(
         body["model"] = serde_json::Value::String(m.clone());
     }
 
-    let endpoint = format!("{url}/v1/completions");
+    let (endpoint, body) = completion_request(url, &body);
     let t0 = Instant::now();
     let resp = post_with_one_retry(client, &endpoint, &body)?;
     if !resp.status().is_success() {
@@ -1106,13 +1161,7 @@ fn run_prefill_once(
             Ok(v) => v,
             Err(_) => continue,
         };
-        let text = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("text"))
-            .and_then(|t| t.as_str())
-            .or_else(|| v.get("content").and_then(|t| t.as_str()))
-            .unwrap_or("");
+        let text = chunk_text(&v);
         if !text.is_empty() && first.is_none() {
             first = Some(Instant::now());
         }
@@ -1289,9 +1338,9 @@ fn stream_and_time(
     url: &str,
     body: &serde_json::Value,
 ) -> anyhow::Result<Sample> {
-    let endpoint = format!("{url}/v1/completions");
+    let (endpoint, body) = completion_request(url, body);
     let t0 = Instant::now();
-    let resp = post_with_one_retry(client, &endpoint, body)?;
+    let resp = post_with_one_retry(client, &endpoint, &body)?;
     if !resp.status().is_success() {
         return Err(status_error(resp));
     }
@@ -1338,13 +1387,7 @@ fn stream_and_time(
             anyhow::bail!("the server ended the stream with an error: {err}");
         }
         // OpenAI `choices[0].text`, or the native `content`.
-        let text = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("text"))
-            .and_then(|t| t.as_str())
-            .or_else(|| v.get("content").and_then(|t| t.as_str()))
-            .unwrap_or("");
+        let text = chunk_text(&v);
         if !text.is_empty() {
             let now = Instant::now();
             if first.is_none() {
@@ -1376,6 +1419,7 @@ fn stream_and_time(
 
 fn main() {
     let mut args = Args::parse();
+    CHAT_API.store(args.api == Api::Chat, std::sync::atomic::Ordering::Relaxed);
     // Before the list flags are expanded: the script is all `-s` asks for,
     // and a mistyped range on the same command line is not its concern.
     if args.shell_completions {
@@ -2511,8 +2555,9 @@ fn run_sweep_judged(args: &Args) -> anyhow::Result<Option<Judged>> {
         spec.var,
         sweep_point_label(args, &spec, &spec.values[0])
     );
-    print_sweep_table(args, &spec, &all);
-    let judged = print_sweep_verdict(args, &spec, &all);
+    let keyed = with_near_counts_merged(&all);
+    print_sweep_table(args, &spec, &keyed);
+    let judged = print_sweep_verdict(args, &spec, &keyed);
     let regressed = judged.is_some_and(|j| j.worse);
     if args.write_profile {
         write_sweep_profile(&spec, judged, &profile_keys)?;
@@ -2932,6 +2977,34 @@ fn sweep_row(
 /// whether the *closing* control comes back where the opening one was. One
 /// column per distinct value cannot express that, and printed the opening
 /// point twice instead.
+/// `records` with each `n` moved to the first count of its
+/// [`table::group_near`] group within its mode, for the sweep's summary and
+/// verdict: two engines' chat templates tokenize one prompt a few tokens
+/// apart, and rows keyed on the exact count would compare neither.
+fn with_near_counts_merged(records: &[history::Record]) -> Vec<history::Record> {
+    let mut out = records.to_vec();
+    let mut modes: Vec<String> = records.iter().map(|r| r.mode.clone()).collect();
+    modes.sort_unstable();
+    modes.dedup();
+    for mode in &modes {
+        let mut ns: Vec<u32> = records
+            .iter()
+            .filter(|r| &r.mode == mode)
+            .map(|r| r.n)
+            .collect();
+        ns.sort_unstable();
+        ns.dedup();
+        for group in table::group_near(&ns) {
+            for r in out.iter_mut().filter(|r| &r.mode == mode) {
+                if group.contains(&r.n) {
+                    r.n = group[0];
+                }
+            }
+        }
+    }
+    out
+}
+
 fn print_sweep_table(args: &Args, spec: &sweep::Spec, records: &[history::Record]) {
     let mut points: Vec<(String, u32)> = records.iter().map(|r| (r.mode.clone(), r.n)).collect();
     points.sort_unstable();
@@ -3441,8 +3514,18 @@ fn measure(
         return run_pg(client, args, label);
     }
 
+    // `--pp` with `--depths`: the prefill sweep, then the decode sweep at
+    // those depths, one set of records — so one run (and one `--sweep` arm)
+    // carries both.
     if !args.pp.is_empty() {
-        return run_pp(client, args, label);
+        let mut records = run_pp(client, args, label)?;
+        if args.depths_given {
+            if !args.json {
+                println!();
+            }
+            records.extend(run_tg(client, args, label)?);
+        }
+        return Ok(records);
     }
 
     if !args.pp_continue.is_empty() {
@@ -3649,13 +3732,7 @@ fn run_pg_once(
         let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
             continue;
         };
-        let text = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("text"))
-            .and_then(|t| t.as_str())
-            .or_else(|| v.get("content").and_then(|t| t.as_str()))
-            .unwrap_or("");
+        let text = chunk_text(&v);
         if !text.is_empty() {
             last = Instant::now();
             gen_tokens += 1;
@@ -7008,13 +7085,7 @@ fn run_curve(
             Ok(v) => v,
             Err(_) => continue,
         };
-        let text = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("text"))
-            .and_then(|t| t.as_str())
-            .or_else(|| v.get("content").and_then(|t| t.as_str()))
-            .unwrap_or("");
+        let text = chunk_text(&v);
         if !text.is_empty() {
             stamps.push(Instant::now());
         }
@@ -7078,6 +7149,41 @@ fn run_curve(
 
 #[cfg(test)]
 mod tests {
+
+    /// Two engines' counts for one prompt share a sweep row; a different
+    /// prompt length and another mode keep their own.
+    #[test]
+    fn near_prompt_counts_share_a_sweep_row() {
+        let rec = |label: &str, mode: &str, n| super::history::Record {
+            date: "2026-12-09".into(),
+            label: label.into(),
+            mode: mode.into(),
+            n,
+            best: 1.0,
+            mean: 1.0,
+            sd: 0.0,
+            sd_sample: None,
+            device: None,
+        };
+        let merged = super::with_near_counts_merged(&[
+            rec("a", "pp", 172),
+            rec("b", "pp", 168),
+            rec("a", "pp", 588),
+            rec("b", "pp", 584),
+            rec("a", "tg", 170),
+        ]);
+        let ns: Vec<(&str, u32)> = merged.iter().map(|r| (r.mode.as_str(), r.n)).collect();
+        assert_eq!(
+            ns,
+            [
+                ("pp", 168),
+                ("pp", 168),
+                ("pp", 584),
+                ("pp", 584),
+                ("tg", 170)
+            ]
+        );
+    }
 
     /// A tree's top-level node gets a line naming its plan and its
     /// connected workers; a server alone, a worker and an older server none.

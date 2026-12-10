@@ -29,6 +29,10 @@ use std::hash::Hasher;
 /// The longest trailing context prompt lookup compares.
 pub const NGRAM_LONGEST: usize = 64;
 
+/// How many of the most recent occurrences of the trailing window
+/// [`NgramIndex::support`] compares.
+pub const SUPPORT_OCCURRENCES: usize = 32;
+
 /// Window starts by window, for one request's history.
 #[derive(Debug, Clone)]
 pub struct NgramIndex {
@@ -107,6 +111,47 @@ impl NgramIndex {
         let answer = self.search(history);
         self.memo = Some((history.len(), answer));
         answer
+    }
+
+    /// For each of the first `len` tokens of the match's continuation: of the
+    /// earlier occurrences of the trailing window that run that far — the
+    /// [`SUPPORT_OCCURRENCES`] most recent — `(how many continue with that
+    /// token, how many there are)`. A passage the history holds once, or
+    /// copies the same way each time, agrees; a phrase that recurs with
+    /// different endings does not, and its continuation is a guess. Empty
+    /// without a match.
+    pub fn support(&mut self, history: &[u32], len: usize) -> Vec<(u32, u32)> {
+        let Some((_, from)) = self.find(history) else {
+            return Vec::new();
+        };
+        let shortest = self.shortest;
+        let end = history.len();
+        let suffix = &history[end - shortest..];
+        let len = len.min(end - from);
+        let mut support = vec![(0u32, 0u32); len];
+        let Some(starts) = self.starts.get(&Self::window_hash(suffix)) else {
+            return support;
+        };
+        for &start in starts
+            .iter()
+            .rev()
+            .filter(|&&s| (s as usize) < end - shortest)
+            .take(SUPPORT_OCCURRENCES)
+        {
+            let start = start as usize;
+            if &history[start..start + shortest] != suffix {
+                continue;
+            }
+            let next = start + shortest;
+            for (i, slot) in support.iter_mut().enumerate() {
+                let Some(&token) = history.get(next + i) else {
+                    break;
+                };
+                slot.1 += 1;
+                slot.0 += u32::from(token == history[from + i]);
+            }
+        }
+        support
     }
 
     fn search(&self, history: &[u32]) -> Option<(usize, usize)> {
@@ -245,6 +290,18 @@ mod tests {
         let mut d = c.clone();
         d.extend_from_slice(&a[..80]);
         assert_eq!(index.find(&d), scan(&d, 2));
+    }
+
+    #[test]
+    fn the_support_counts_the_occurrences_that_continue_alike() {
+        // The window [1, 2] occurs three times before the trailing one: twice
+        // followed by 3, 4, once (the most recent, the match) by 3, 5.
+        let history = [1, 2, 3, 4, 9, 1, 2, 3, 4, 9, 1, 2, 3, 5, 9, 1, 2];
+        let mut index = NgramIndex::new(2);
+        let (_, from) = index.find(&history).expect("a match");
+        assert_eq!(&history[from..from + 2], &[3, 5]);
+        assert_eq!(index.support(&history, 3), vec![(3, 3), (1, 3), (3, 3)]);
+        assert!(NgramIndex::new(2).support(&[7, 8, 9], 4).is_empty());
     }
 
     #[test]

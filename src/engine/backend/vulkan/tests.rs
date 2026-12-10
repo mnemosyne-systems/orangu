@@ -11501,6 +11501,154 @@ fn tiled_prefill_attention_mask_sentinel_stays_below_neg_half_max() {
     );
 }
 
+/// The split-k merge on a fully masked row — every split's `(m, l)` the
+/// sentinel and 0, every accumulator 0 — writes zeros, not `0 / 0`, in both
+/// reduce variants; and a row whose first split is empty still merges the
+/// others exactly as the online softmax does on the host.
+#[test]
+fn split_reduce_writes_zeros_for_a_fully_masked_row() {
+    use wgpu::util::DeviceExt;
+    let _gpu_lock = super::gpu_test_lock();
+    let Some(vulkan) = shared_vulkan() else {
+        eprintln!("{NO_GPU_SKIP}");
+        return;
+    };
+    const HEAD_DIM: usize = 64;
+    const K_NUM: usize = 4;
+    // Head 0 fully masked; head 1 with split 0 empty and three real splits.
+    let mut ml = vec![0f32; 2 * K_NUM * 2];
+    let mut acc = vec![0f32; 2 * K_NUM * HEAD_DIM];
+    for s in 0..K_NUM {
+        ml[s * 2] = -1e30;
+        ml[s * 2 + 1] = 0.0;
+    }
+    let real: [(f32, f32); K_NUM] = [(-1e30, 0.0), (1.5, 2.0), (0.25, 3.5), (2.0, 1.25)];
+    for (s, &(m, l)) in real.iter().enumerate() {
+        let base = K_NUM + s;
+        ml[base * 2] = m;
+        ml[base * 2 + 1] = l;
+        for d in 0..HEAD_DIM {
+            acc[base * HEAD_DIM + d] = if l > 0.0 {
+                (d as f32 * 0.03 - 1.0) * (s as f32 + 1.0)
+            } else {
+                0.0
+            };
+        }
+    }
+    let m_max = real.iter().map(|r| r.0).fold(f32::MIN, f32::max);
+    let l_sum: f32 = real.iter().map(|&(m, l)| l * (m - m_max).exp()).sum();
+    let want: Vec<f32> = (0..HEAD_DIM)
+        .map(|d| {
+            real.iter()
+                .enumerate()
+                .map(|(s, &(m, _))| acc[(K_NUM + s) * HEAD_DIM + d] * (m - m_max).exp())
+                .sum::<f32>()
+                / l_sum
+        })
+        .collect();
+
+    let device = &vulkan.device;
+    for (name, wgsl) in crate::engine::backend::vulkan_shaders::attention_split_reduce_variants() {
+        let storage = |label: &str, data: &[f32]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        let rml = storage("split ml", &ml);
+        let racc = storage("split acc", &acc);
+        let out_bytes = (2 * HEAD_DIM * 4) as u64;
+        let raout = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("split out"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let meta = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("split meta"),
+            contents: bytemuck::cast_slice(&[HEAD_DIM as u32, K_NUM as u32, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("split readback"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("split reduce"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("split reduce"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("split reduce"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: rml.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: racc.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: raout.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: meta.as_entire_binding(),
+                },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("split reduce"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("split reduce"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(2, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&raout, 0, &read, 0, out_bytes);
+        vulkan.queue.submit(Some(enc.finish()));
+        let slice = read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let data = slice.get_mapped_range().expect("map split readback");
+        let got: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        read.unmap();
+
+        assert!(
+            got[..HEAD_DIM].iter().all(|v| *v == 0.0),
+            "{name}: a fully masked row must merge to zeros, got {:?}",
+            &got[..4]
+        );
+        for (d, (g, w)) in got[HEAD_DIM..].iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() <= 1e-5 * w.abs().max(1.0),
+                "{name}: element {d} merged to {g}, the host's merge gives {w}"
+            );
+        }
+        assert!(want.iter().any(|w| *w != 0.0), "a real merged row");
+    }
+}
+
 /// A mathematical invariant of the emitted non-split softmax, not an
 /// execution of it: a fully masked row's scores must underflow to a zero
 /// softmax weight, keep the running maximum at `NEG_HALF_MAX`, and leave the
@@ -11508,8 +11656,8 @@ fn tiled_prefill_attention_mask_sentinel_stays_below_neg_half_max() {
 /// arithmetic below re-derives that result from the emitted constants; the
 /// shader-text assertion only confirms the non-split guard is emitted.
 ///
-/// The split form is not covered; see the doc on
-/// `shader_source_attention_split_reduce` for its `l == 0` limitation.
+/// The split form's merge is executed on a fully masked row by
+/// `split_reduce_writes_zeros_for_a_fully_masked_row`.
 #[test]
 fn tiled_prefill_attention_fully_masked_score_invariant_is_zero_not_nan() {
     let src = tiled_prefill_wgsl();
@@ -13850,7 +13998,7 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
     let conv_channels = 2 * key_dim + value_dim;
     let d_conv = 4usize;
     let n_embd = 1024usize;
-    let n_rows = 3usize;
+    let max_rows = 64usize;
     let eps = 1e-6f32;
     let mut seed = 0x0DD5_u64;
     let matrix = |in_dim: usize, out_dim: usize, seed: &mut u64| {
@@ -13876,7 +14024,7 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
     let conv0: Vec<f32> = (0..conv_channels * (d_conv - 1))
         .map(|_| rnd(0.5))
         .collect();
-    let rows: Vec<f32> = (0..n_rows * n_embd).map(|_| rnd(1.0)).collect();
+    let all_rows: Vec<f32> = (0..max_rows * n_embd).map(|_| rnd(1.0)).collect();
 
     struct Seq {
         state: Vec<f32>,
@@ -13893,7 +14041,7 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
     // A macro rather than a closure: the input borrows both the sequence
     // and the rows for as long as the call that takes it.
     macro_rules! input {
-        ($seq:expr, $normed:expr) => {
+        ($seq:expr, $normed:expr, $grouped:expr) => {
             RecurrentLayerInput {
                 normed: $normed,
                 qkv_rotation: None,
@@ -13915,7 +14063,7 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
                 ssm_norm: &ssm_norm,
                 eps,
                 sigmoid_gate: true,
-                grouped: false,
+                grouped: $grouped,
                 n_k,
                 n_v,
                 head_dim: hd,
@@ -13944,40 +14092,45 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
         }
     };
 
-    // One token at a time, the state after the first kept aside.
-    let mut steps = new_seq();
-    let mut want = Vec::new();
-    let mut after_first = None;
-    for t in 0..n_rows {
-        let normed = &rows[t * n_embd..(t + 1) * n_embd];
-        let out = vulkan
-            .fused_recurrent_layer(input!(steps, normed))
-            .expect("the device takes this shape");
-        want.extend(out);
-        if t == 0 {
-            after_first = Some(download(&steps));
+    // Three rows, then runs long enough that a register or barrier slip
+    // compounds, in both key-head orders.
+    for (n_rows, grouped) in [(3usize, false), (37, true), (64, false)] {
+        let rows = &all_rows[..n_rows * n_embd];
+        // One token at a time, the state after the first kept aside.
+        let mut steps = new_seq();
+        let mut want = Vec::new();
+        let mut after_first = None;
+        for t in 0..n_rows {
+            let normed = &rows[t * n_embd..(t + 1) * n_embd];
+            let out = vulkan
+                .fused_recurrent_layer(input!(steps, normed, grouped))
+                .expect("the device takes this shape");
+            want.extend(out);
+            if t == 0 {
+                after_first = Some(download(&steps));
+            }
         }
+        let (want_state, want_conv) = download(&steps);
+
+        let mut batch = new_seq();
+        let got = vulkan
+            .recurrent_rows_from_host(rows, n_rows, true, input!(batch, &[], grouped))
+            .expect("the device takes these rows");
+        assert_eq!(batch.fresh, Fresh::Device);
+        close("output", &want, &got, 6e-2, 1.0);
+        let (state, conv) = download(&batch);
+        close("state", &want_state, &state, 1e-2, 1e-2);
+        close("conv history", &want_conv, &conv, 1e-2, 1e-2);
+
+        assert!(
+            batch.mirror.as_ref().unwrap().restore_row(0),
+            "the state behind the first row is kept"
+        );
+        let (state, conv) = download(&batch);
+        let (first_state, first_conv) = after_first.unwrap();
+        close("state behind row 0", &first_state, &state, 1e-2, 1e-2);
+        close("conv history behind row 0", &first_conv, &conv, 1e-2, 1e-2);
     }
-    let (want_state, want_conv) = download(&steps);
-
-    let mut batch = new_seq();
-    let got = vulkan
-        .recurrent_rows_from_host(&rows, n_rows, true, input!(batch, &[]))
-        .expect("the device takes these rows");
-    assert_eq!(batch.fresh, Fresh::Device);
-    close("output", &want, &got, 6e-2, 1.0);
-    let (state, conv) = download(&batch);
-    close("state", &want_state, &state, 1e-2, 1e-2);
-    close("conv history", &want_conv, &conv, 1e-2, 1e-2);
-
-    assert!(
-        batch.mirror.as_ref().unwrap().restore_row(0),
-        "the state behind the first row is kept"
-    );
-    let (state, conv) = download(&batch);
-    let (first_state, first_conv) = after_first.unwrap();
-    close("state behind row 0", &first_state, &state, 1e-2, 1e-2);
-    close("conv history behind row 0", &first_conv, &conv, 1e-2, 1e-2);
 }
 
 /// The SwiGLU form with a Hadamard-folded `down`: the intermediate is
@@ -17980,5 +18133,156 @@ fn a_weight_written_after_it_was_placed_is_placed_again() {
     let got = on_device();
     for (g, e) in got.iter().zip(&want) {
         assert!((g - e).abs() <= 1e-3 * e.abs().max(1.0), "{g} vs {e}");
+    }
+}
+
+/// A `Q6_K` stack staged in parallel pieces, its device layout applied as
+/// each piece is copied, is byte for byte the layout applied to the whole
+/// tensor at once — across piece boundaries, for blocks at both parities,
+/// and with a tail shorter than a block left as it is.
+#[test]
+fn q6k_layout_filled_in_pieces_matches_the_whole_tensor_layout() {
+    // The layout as a separate pass over the whole tensor: every block two
+    // bytes past a word moves its last two bytes to its front.
+    let reference = |bytes: &[u8]| {
+        let mut out = bytes.to_vec();
+        let mut b = 0;
+        while b + 210 <= bytes.len() {
+            if b % 4 == 2 {
+                out[b..b + 2].copy_from_slice(&bytes[b + 208..b + 210]);
+                out[b + 2..b + 210].copy_from_slice(&bytes[b..b + 208]);
+            }
+            b += 210;
+        }
+        out
+    };
+    let mut seed = 0x0A6B_u64;
+    // Past two 4 MiB pieces, an odd block count, and a 7-byte tail.
+    for len in [210 * 3, 210 * 40_001 + 7, (9 << 20) / 210 * 210 + 210] {
+        let bytes: Vec<u8> = (0..len).map(|_| next_byte(&mut seed)).collect();
+        let mut got = vec![0u8; len];
+        super::fill_staging_weight(
+            wgpu::WriteOnly::from(&mut got[..]),
+            &bytes,
+            crate::engine::quant::GGML_TYPE_Q6_K,
+        );
+        assert!(
+            got == reference(&bytes),
+            "{len} bytes: the pieced layout differs"
+        );
+        assert!(
+            got == super::q6k_device_layout(&bytes),
+            "{len} bytes: device_weight_bytes' layout differs"
+        );
+        let mut plain = vec![0u8; len];
+        super::fill_staging_weight(
+            wgpu::WriteOnly::from(&mut plain[..]),
+            &bytes,
+            crate::engine::quant::GGML_TYPE_Q4_K,
+        );
+        assert!(
+            plain == bytes,
+            "{len} bytes: another type is copied as it is"
+        );
+    }
+}
+
+/// A paged layer whose decode steps wrote rows to the pool's device pages
+/// alone brings them home in position order, through the block table: the
+/// host then holds every position, and the next push lands behind them.
+#[test]
+fn a_paged_layer_brings_its_device_only_rows_home() {
+    use crate::engine::backend::vulkan_shaders::KvStorage;
+    use crate::engine::kv_pool::{KvPool, LayerGeometry, Policy};
+    let Some(vulkan) = shared_vulkan() else {
+        eprintln!("{NO_GPU_SKIP}");
+        return;
+    };
+    let storage = vulkan.kv_storage();
+    if matches!(storage, KvStorage::Q8_0) {
+        return;
+    }
+    const PAGE: usize = 16;
+    const HOST: usize = 21;
+    const DEVICE: usize = 30;
+    let kv_dim = 128;
+    let total = HOST + DEVICE;
+    let mut seed = 0x5EED_0042_u64;
+    let mut row = || -> Vec<f32> {
+        (0..kv_dim)
+            .map(|_| f32::from(next_byte(&mut seed)) / 16.0 - 8.0)
+            .collect()
+    };
+    let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..=total).map(|_| (row(), row())).collect();
+
+    let mut pool = KvPool::with_policy(
+        16,
+        PAGE,
+        vec![LayerGeometry {
+            kv_dim,
+            stride: 1,
+            ring: None,
+        }],
+        Policy::Lru,
+    );
+    let (device, queue) = vulkan.device_and_queue();
+    assert!(pool.attach_device(device, storage, 64));
+    let pool = std::sync::Arc::new(pool);
+    // Low pages held, so only the block table finds the sequence's.
+    let _held = pool.alloc(3).expect("pool has room");
+    let mut cache =
+        crate::engine::kv_cache::KvCache::new_with_strided_dims(total + PAGE, &strided_dims(&pool))
+            .try_into_paged(pool.clone(), 0)
+            .unwrap_or_else(|_| panic!("test pool has room"));
+    let layer = &mut cache.layers[0];
+    for (k, v) in &rows[..HOST] {
+        layer.push(k, v);
+    }
+    // What a fused decode step does: the row goes to the device page only.
+    layer
+        .paged_range_refs(queue, HOST, DEVICE)
+        .expect("the layer reserves device pages");
+    let pages = pool.device_pages().expect("device pages");
+    let encode = |values: &[f32]| -> Vec<u8> {
+        match storage {
+            KvStorage::F32 => bytemuck::cast_slice(values).to_vec(),
+            _ => values
+                .iter()
+                .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                .collect(),
+        }
+    };
+    let row_bytes = encode(&rows[0].0).len() as u64;
+    for (pos, (k, v)) in rows.iter().enumerate().take(total).skip(HOST) {
+        let page = layer.block_table()[pos / PAGE];
+        let (k_off, v_off, _) = pool.device_page_offsets(0, page).expect("offsets");
+        let at = (pos % PAGE) as u64 * row_bytes;
+        queue.write_buffer(&pages.layers[0], k_off + at, &encode(k));
+        queue.write_buffer(&pages.layers[0], v_off + at, &encode(v));
+        layer.advance_gpu_only();
+    }
+    assert!(layer.has_device_only_rows());
+
+    assert!(vulkan.fetch_layer_kv_rows(layer), "the rows come home");
+    assert!(!layer.has_device_only_rows());
+    let (last_k, last_v) = &rows[total];
+    layer.push(last_k, last_v);
+    let tolerance = if matches!(storage, KvStorage::F32) {
+        0.0
+    } else {
+        0.01
+    };
+    for (pos, (k, v)) in rows.iter().enumerate() {
+        for (got, want) in [
+            (layer.key_at(pos, 0, kv_dim), k),
+            (layer.value_at(pos, 0, kv_dim), v),
+        ] {
+            let worst = got
+                .iter()
+                .zip(want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(worst <= tolerance, "position {pos} is off by {worst}");
+        }
     }
 }

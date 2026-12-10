@@ -994,16 +994,7 @@ impl MuseModel {
             x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
         }
         super::rms_norm_rows(&mut x, n_embd, cfg.rms_eps);
-        // Each row of the pass is its request's: a verifying request's
-        // tokens all take its slot.
-        let slots: Vec<usize> = if widths.is_empty() {
-            rows.iter().map(|r| r.slot).collect()
-        } else {
-            rows.iter()
-                .zip(widths)
-                .flat_map(|(r, &w)| std::iter::repeat_n(r.slot, w))
-                .collect()
-        };
+        let slots = super::batch_sample_slots(rows, widths);
         let pos = rows.first().map_or(0, |r| r.pos);
         let (last, before) = runs.split_last().expect("a model has layers");
         for (index, (vulkan, layers)) in before.iter().enumerate() {
@@ -1188,15 +1179,7 @@ impl ModelForward for MuseModel {
         }
         let widths: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
         let flat: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
-        // A verifying row's tokens all come back as logits.
-        let row_samples: Vec<Option<super::GreedySampleParams<'_>>> = samples
-            .iter()
-            .zip(&widths)
-            .flat_map(|(sample, &w)| {
-                let one = if w == 1 { *sample } else { None };
-                std::iter::once(one).chain(std::iter::repeat_n(None, w - 1))
-            })
-            .collect();
+        let row_samples = super::batch_verify_samples(samples, &widths);
         let Some(outcomes) = self.decode_batch(rows, &widths, &flat, Some(&row_samples))? else {
             return Ok(None);
         };

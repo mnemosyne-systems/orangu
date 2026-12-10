@@ -40,7 +40,9 @@
 //! rows it attends to, and a price older than [`STALE`] is measured again
 //! rather than trusted, so one early measurement does not decide a width for
 //! good. A batched plain step is timed without the time it
-//! waited for its partners, which is theirs.
+//! waited for its partners, which is theirs; a verify is timed by its own
+//! pass the same way — without the drafting before it, and with a recurrent
+//! state's rollback after it, which a plain step never pays.
 //!
 //! A step verifies with the length whose `(expected tokens + rows − 1) /
 //! verify time` (in the batch) or `expected tokens / verify time` (outside
@@ -48,6 +50,14 @@
 //! loses, one chance in [`PROBE_EVERY`] verifies anyway, so a stretch of
 //! echoed text is noticed when it starts, and every [`RETIME_PLAIN_EVERY`]
 //! verifies one plain step is taken, so the plain price follows the context.
+//!
+//! **Confidence, by proposal.** A drafter bins each proposal by how sure it
+//! is of it ([`bin_of_lookup`], [`bin_of_probability`]), and acceptance is
+//! kept per depth and bin as well, made monotonic in the bin before it is
+//! read. The length is planned before the draft exists, from acceptance by
+//! depth; the draft is then cut where its proposals stop paying for their
+//! rows ([`DraftControl::cut`]) — to nothing, a plain step, when its first
+//! proposals are too unsure to pay for any verify.
 //!
 //! A reply that echoes its context is verified whatever the gate says (the
 //! drafter knows: its match runs far back), and the control picks the
@@ -68,7 +78,7 @@ pub const PROBE_EVERY: u32 = 16;
 pub const LENGTHS: [usize; 5] = [1, 2, 4, 8, 16];
 /// The deepest draft whose acceptance is kept.
 const DEPTHS: usize = 16;
-/// Confidence bins a drafter reports a proposal in — see [`bin_of_match`]
+/// Confidence bins a drafter reports a proposal in — see [`bin_of_lookup`]
 /// and [`bin_of_probability`].
 pub const BINS: usize = 4;
 /// Weight of the newest pass in a depth's acceptance, once it has seen
@@ -182,22 +192,44 @@ fn learn(accept: &mut f64, seen: &mut u32, hit: f64) {
     *accept += weight * (hit - *accept);
 }
 
-/// What a step was planned against: the cost of each verify width.
+/// What a step was planned against: the cost of each verify width, and of
+/// the plain step a cut can fall back to.
 #[derive(Clone, Debug)]
 struct Planned {
     /// `(draft length, verify ms)`, priced or estimated.
     widths: Vec<(usize, f64)>,
+    /// The plain step's price, ms.
+    step: f64,
+    /// The other requests' rows a verify in the batch carries.
+    others: f64,
+    /// Requests in the step.
+    rows: f64,
+    /// Whether the step verifies to keep acceptance measured while
+    /// verifying loses ([`PROBE_EVERY`]): such a draft is never cut to
+    /// nothing, or its bins would stop being measured.
+    probe: bool,
 }
 
 /// A prompt-lookup proposal's confidence bin, by how many tokens of context
-/// its match covers: a match a few tokens long is a phrase that recurs, one
-/// many tokens long is a passage being copied.
-pub fn bin_of_match(context: usize) -> u8 {
-    match context {
-        0..=3 => 0,
-        4..=7 => 1,
-        8..=15 => 2,
-        _ => 3,
+/// its match covers and how the earlier occurrences of the trailing window
+/// continue at its position ([`crate::engine::prompt_lookup::NgramIndex::support`]:
+/// `agree` of `total` continue with it). Occurrences that continue
+/// differently make it a guess between them, the least sure; one occurrence
+/// is as sure as its match is long (a phrase that recurs once, or a passage
+/// being copied); occurrences that all agree, the surest.
+pub fn bin_of_lookup(context: usize, agree: u32, total: u32) -> u8 {
+    let disagree = total >= 2 && agree < total;
+    let agreed = total >= 2 && agree == total;
+    if disagree {
+        0
+    } else if agreed {
+        if context >= 4 { 3 } else { 2 }
+    } else if context >= 8 {
+        3
+    } else if context >= 4 {
+        2
+    } else {
+        1
     }
 }
 
@@ -305,6 +337,9 @@ impl DraftControl {
     }
 
     fn decide(&mut self, sharing: usize, in_batch: bool, max_len: usize) -> Option<usize> {
+        // Each step plans afresh: a step decided before any price is read
+        // verifies its whole draft, not one cut to an earlier step's widths.
+        self.planned = None;
         let plain_key = Key {
             what: Priced::Plain,
             sharing,
@@ -357,6 +392,10 @@ impl DraftControl {
                 .iter()
                 .map(|&(l, p)| (l, p.unwrap_or_else(|| estimate(l))))
                 .collect(),
+            step,
+            others,
+            rows,
+            probe: false,
         });
         let (best, rate) = priced
             .iter()
@@ -374,6 +413,9 @@ impl DraftControl {
         self.skipped += 1;
         if self.skipped >= PROBE_EVERY {
             self.skipped = 0;
+            if let Some(planned) = self.planned.as_mut() {
+                planned.probe = true;
+            }
             return Some(best);
         }
         None
@@ -386,6 +428,12 @@ impl DraftControl {
     /// drafter is unsure of, deep in a draft, costs a row and rarely yields
     /// a token. The whole draft when the step was not planned against prices
     /// (an echo, a head, no adaptation).
+    ///
+    /// Zero — take the plain step — when no width beats it: the length was
+    /// planned from acceptance by depth alone, before the draft existed, and
+    /// a draft whose first proposals are unsure would cost a verify for
+    /// about the plain step's one token. A step verifying to keep
+    /// acceptance measured keeps at least one proposal.
     pub fn cut(&self, bins: &[u8]) -> usize {
         let Some(planned) = self.planned.as_ref().filter(|_| self.adaptive) else {
             return bins.len();
@@ -393,16 +441,59 @@ impl DraftControl {
         let mut reach = 1.0;
         let mut expected = vec![1.0];
         for (d, &bin) in bins.iter().enumerate().take(DEPTHS) {
-            reach *= self.accept_bin[d][usize::from(bin).min(BINS - 1)];
+            reach *= self.calibrated(d)[usize::from(bin).min(BINS - 1)];
             expected.push(expected[d] + reach);
         }
-        planned
+        let Some((best, rate)) = planned
             .widths
             .iter()
             .filter(|&&(l, _)| l <= bins.len())
-            .map(|&(l, ms)| (l, expected[l.min(expected.len() - 1)] / ms))
+            .map(|&(l, ms)| {
+                (
+                    l,
+                    (expected[l.min(expected.len() - 1)] + planned.others) / ms,
+                )
+            })
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map_or(bins.len(), |(l, _)| l)
+        else {
+            return bins.len();
+        };
+        if !planned.probe && rate < planned.rows / planned.step {
+            return 0;
+        }
+        best
+    }
+
+    /// The acceptance of each confidence bin at depth `d`, made monotonic in
+    /// the bin: a surer bin is never expected to do worse than a less sure
+    /// one. Where the measurements disagree — a bin few proposals reached,
+    /// read low by chance — the bins are pooled, weighted by how many
+    /// proposals reached each (and the prior as one more).
+    fn calibrated(&self, d: usize) -> [f64; BINS] {
+        // Pool adjacent violators: blocks of `(mean, weight, bins)`.
+        let mut blocks: Vec<(f64, f64, usize)> = Vec::with_capacity(BINS);
+        for b in 0..BINS {
+            let mut block = (
+                self.accept_bin[d][b],
+                f64::from(self.reached_bin[d][b]) + 1.0,
+                1,
+            );
+            while let Some(&(mean, weight, n)) = blocks.last()
+                && mean > block.0
+            {
+                blocks.pop();
+                let w = weight + block.1;
+                block = ((mean * weight + block.0 * block.1) / w, w, n + block.2);
+            }
+            blocks.push(block);
+        }
+        let mut out = [0.0; BINS];
+        let mut b = 0;
+        for (mean, _, n) in blocks {
+            out[b..b + n].fill(mean);
+            b += n;
+        }
+        out
     }
 
     /// Whether the next echo is verified at the drafter's echo width, given
@@ -657,6 +748,34 @@ mod tests {
         assert!(price(key(4)).is_none());
     }
 
+    /// A step decided before any plain price is read keeps its whole draft:
+    /// the widths an earlier step planned against, at another depth of
+    /// context, do not cut it.
+    #[test]
+    fn a_step_with_no_plain_price_is_not_cut_to_old_widths() {
+        let _pricing = pricing();
+        // Two rows cheap, every wider verify dear: a planned step cuts a
+        // draft of unsure proposals to one.
+        let verify: Vec<(usize, f64)> = LENGTHS
+            .iter()
+            .map(|&l| (l + 1, if l == 1 { 12.0 } else { 400.0 }))
+            .collect();
+        priced(212, 1, false, 10.0, &verify);
+        let mut c = DraftControl::with(true, 212);
+        c.at(0);
+        assert!(c.decide(1, false, 8).is_some());
+        let bins = [0u8; 8];
+        assert_eq!(c.cut(&bins), 1, "planned against the prices, cut to one");
+        // Deep into a context nothing is priced at yet.
+        c.at(8192);
+        assert_eq!(c.decide(1, false, 8), Some(8));
+        assert_eq!(
+            c.cut(&bins),
+            bins.len(),
+            "the whole draft, not the old widths' cut"
+        );
+    }
+
     /// A price measured near the start of a context is not read deep into
     /// one, where every row attends to thousands more.
     #[test]
@@ -759,9 +878,7 @@ mod tests {
     #[test]
     fn an_unsure_proposal_deep_in_a_draft_is_not_verified() {
         let mut c = DraftControl::with(true, 208);
-        c.planned = Some(Planned {
-            widths: vec![(1, 18.0), (2, 19.0), (4, 21.0), (8, 25.0)],
-        });
+        c.planned = Some(planned(false));
         for bins in c.accept_bin.iter_mut() {
             bins[3] = 0.95;
             bins[0] = 0.05;
@@ -771,9 +888,63 @@ mod tests {
         // Unplanned (an echo): everything.
         c.planned = None;
         assert_eq!(c.cut(&[0, 0, 0]), 3);
-        assert_eq!(bin_of_match(2), 0);
-        assert_eq!(bin_of_match(20), 3);
         assert_eq!(bin_of_probability(0.95), 3);
         assert_eq!(bin_of_probability(0.1), 0);
+    }
+
+    /// Verify widths priced as a ~4-row verify costs against a 12 ms step.
+    fn planned(probe: bool) -> Planned {
+        Planned {
+            widths: vec![(1, 18.0), (2, 19.0), (4, 21.0), (8, 25.0)],
+            step: 12.0,
+            others: 0.0,
+            rows: 1.0,
+            probe,
+        }
+    }
+
+    /// A draft unsure from its first proposal costs a verify for about the
+    /// plain step's one token: the plain step is taken instead, except when
+    /// the step verifies to keep acceptance measured.
+    #[test]
+    fn a_draft_unsure_from_its_first_proposal_takes_the_plain_step() {
+        let mut c = DraftControl::with(true, 209);
+        c.planned = Some(planned(false));
+        for bins in c.accept_bin.iter_mut() {
+            *bins = [0.25, 0.5, 0.8, 0.95];
+        }
+        assert_eq!(c.cut(&[0, 0, 0, 0]), 0);
+        assert_eq!(c.cut(&[3, 3, 3, 3]), 4);
+        c.planned = Some(planned(true));
+        assert_eq!(c.cut(&[0, 0, 0, 0]), 1, "a probe keeps one proposal");
+    }
+
+    /// A surer bin read below a less sure one is pooled with it, weighted by
+    /// what each saw; bins already in order are kept as measured.
+    #[test]
+    fn calibration_is_monotonic_in_the_bin() {
+        let mut c = DraftControl::with(true, 210);
+        c.accept_bin[0] = [0.3, 0.6, 0.2, 0.9];
+        c.reached_bin[0] = [10, 3, 1, 40];
+        let cal = c.calibrated(0);
+        assert!(cal.windows(2).all(|w| w[0] <= w[1]), "{cal:?}");
+        assert_eq!(cal[0], 0.3);
+        assert_eq!(cal[3], 0.9);
+        // 0.6 over 4 and 0.2 over 2: (2.4 + 0.4) / 6.
+        assert!((cal[1] - 2.8 / 6.0).abs() < 1e-12 && cal[1] == cal[2]);
+        c.accept_bin[1] = [0.1, 0.4, 0.7, 0.9];
+        assert_eq!(c.calibrated(1), [0.1, 0.4, 0.7, 0.9]);
+    }
+
+    /// Occurrences that continue differently are the least sure; all agreeing,
+    /// or one long match, the surest.
+    #[test]
+    fn a_lookup_proposal_is_binned_by_its_occurrences() {
+        assert_eq!(bin_of_lookup(20, 2, 3), 0);
+        assert_eq!(bin_of_lookup(2, 1, 1), 1);
+        assert_eq!(bin_of_lookup(5, 1, 1), 2);
+        assert_eq!(bin_of_lookup(2, 3, 3), 2);
+        assert_eq!(bin_of_lookup(5, 3, 3), 3);
+        assert_eq!(bin_of_lookup(10, 1, 1), 3);
     }
 }

@@ -110,6 +110,14 @@ orangu-bench --url http://127.0.0.1:8100 --depths 0,512,1024,2048,3072 --gen 128
 orangu-bench --url http://127.0.0.1:8300 --depths 0,512,1024,2048,3072 --gen 128
 ```
 
+The decode (`--depths`) and prefill (`--pp`) sweeps send to
+`/v1/completions`. `--api chat` sends the same prompt as one user message to
+`/v1/chat/completions` instead, with `reasoning_effort: "none"`, for a server that
+serves only the chat API. The chat template adds its own tokens, so the
+prompt column reads a little longer than under `--api completions`; compare
+two servers under the same `--api`. The rates still come from the server's
+own `timings` when it sends them.
+
 Typical output (one row per depth):
 
 ```
@@ -309,6 +317,14 @@ orangu-bench → http://127.0.0.1:8100
 ----------------------------------------------------------------------
      256 |     288 |       0 |    6021.7 |    47.83 |    44.73 ±  3.10
     1024 |    1120 |       0 |   24037.8 |    46.59 |    44.35 ±  2.24
+```
+
+Given `--depths` as well, the run measures both: the prefill sweep, then
+the decode sweep at those depths, with one set of records, so one run (and
+one `--sweep` arm) carries both. Without `--depths`, `--pp` is prefill only.
+
+```sh
+orangu-bench --url http://127.0.0.1:8100 --pp 512,2048 --depths 0,4096 --gen 128
 ```
 
 Two columns exist to keep the number honest:
@@ -1545,7 +1561,7 @@ Usage: orangu-bench [OPTIONS]
 
 Options:
       --url <URL>                      Base URL of the server [default: http://127.0.0.1:8100]
-      --depths <LIST>                  Comma-separated context depths to sweep. Ranges too: `0-2048+512` [default: 0]
+      --depths <LIST>                  Context depths to sweep, ranges too (default 0); with --pp, a decode sweep after it
       --pp <LIST>                      Prefill mode: prompt lengths to sweep, reporting prompt-processing rate
       --pp-continue <LIST>             Continuation-prefill mode: comma-separated *added* token counts to sweep
       --pg <LIST>                      Combined mode: prompt lengths prefilled and generated in one request

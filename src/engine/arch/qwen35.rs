@@ -82,6 +82,7 @@ impl ModelForward for Qwen35Model {
         rows: &mut [super::DecodeRow<'_>],
         tokens: &[u32],
     ) -> Result<Option<Vec<Vec<f32>>>> {
+        let _clock = super::hold_clock_for_step(self.trunk.backend.as_ref(), 1);
         Ok(self
             .trunk
             .decode_batch(rows, &[], tokens, None)?
@@ -102,6 +103,7 @@ impl ModelForward for Qwen35Model {
         tokens: &[u32],
         samples: &[Option<super::GreedySampleParams<'_>>],
     ) -> Result<Option<Vec<super::ForwardOutcome>>> {
+        let _clock = super::hold_clock_for_step(self.trunk.backend.as_ref(), 1);
         self.trunk.decode_batch(rows, &[], tokens, Some(samples))
     }
 
@@ -120,15 +122,7 @@ impl ModelForward for Qwen35Model {
         }
         let widths: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
         let flat: Vec<u32> = tokens.iter().flat_map(|t| t.iter().copied()).collect();
-        // A verifying row's tokens all come back as logits.
-        let row_samples: Vec<Option<super::GreedySampleParams<'_>>> = samples
-            .iter()
-            .zip(&widths)
-            .flat_map(|(sample, &w)| {
-                let one = if w == 1 { *sample } else { None };
-                std::iter::once(one).chain(std::iter::repeat_n(None, w - 1))
-            })
-            .collect();
+        let row_samples = super::batch_verify_samples(samples, &widths);
         let Some(outcomes) = self
             .trunk
             .decode_batch(rows, &widths, &flat, Some(&row_samples))?
@@ -151,6 +145,10 @@ impl ModelForward for Qwen35Model {
         start_pos: usize,
         slot_id: usize,
     ) -> Result<Vec<f32>> {
+        // The card idles through the host's turn between tokens, and its
+        // governor lowers the clock across it; the clock is held up
+        // through a one-token step.
+        let _clock = super::hold_clock_for_step(self.trunk.backend.as_ref(), tokens.len());
         self.trunk.forward(cache, tokens, start_pos, slot_id)
     }
 

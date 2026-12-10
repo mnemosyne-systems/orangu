@@ -68,7 +68,7 @@ fn split_label(label: &str) -> (String, Option<String>) {
 /// within [`near`] of the group's first: `[78, 79, 512]` is `[[78, 79],
 /// [512]]`. Two tokenizations of one prompt differ by a token or two; two
 /// prompt lengths a sweep asks for differ by far more.
-fn group_near(ns: &[u32]) -> Vec<Vec<u32>> {
+pub(crate) fn group_near(ns: &[u32]) -> Vec<Vec<u32>> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
     for &n in ns {
         match groups.last_mut() {

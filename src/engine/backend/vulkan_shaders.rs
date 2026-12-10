@@ -11343,20 +11343,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     )
 }
 
-/// [`shader_source_recurrent_prep`] over `em.len` consecutive tokens, each
-/// thread walking them in order: the conv history steps once a token, so
-/// one dispatch takes a verify's rows where the one-token kernel would take
-/// one dispatch a row.
-///
-/// Bindings (`elem6`): 0 the projections, each matmul's rows back to back
-/// — `[qkv mix rows | z rows | beta rows | alpha rows]`; 1 the layer's
-/// constants as for the one-token kernel; 2 unused; 3 the state mirror's
-/// scratch, the history at `em.aux`; 4 the rows' delta inputs, one
-/// `[q | k | v | beta | decay | z]` row per token from `0`; 5 the meta; 6
-/// the states behind the rows, `[state | conv]` (`state_len` and the
-/// history's length) a row, whose history half this kernel writes for
-/// every row but the last when `em.out_scale` is set.
-pub fn shader_source_recurrent_prep_rows(
+/// The declarations [`shader_source_recurrent_prep_rows`] and
+/// [`shader_source_recurrent_conv_history_rows`] share, and `x_at(i, m)`:
+/// channel `i`'s conv input at token `m` of the pass, a negative `m` read
+/// from the history the pass started from.
+fn recurrent_prep_rows_header(
     conv_channels: u32,
     d_conv: u32,
     value_dim: u32,
@@ -11388,6 +11379,40 @@ const I_BETA: u32 = CC;
 const I_DECAY: u32 = CC + NV;
 const I_Z: u32 = CC + 2u * NV;
 
+fn x_at(i: u32, m: i32) -> f32 {{
+    if (m < 0) {{
+        return st[em.aux + i * HW + u32(i32(HW) + m)];
+    }}
+    return proj[u32(m) * CC + i];
+}}
+"#
+    )
+}
+
+/// [`shader_source_recurrent_prep`] over `em.len` consecutive tokens, one
+/// thread an element of a token's delta inputs (`x`) and a token (`y`):
+/// a token's conv reads its window of the projections and, near the start,
+/// the history the pass started from, which this kernel leaves as it was
+/// ([`shader_source_recurrent_conv_history_rows`] steps it after).
+///
+/// Bindings (`elem6`): 0 the projections, each matmul's rows back to back
+/// — `[qkv mix rows | z rows | beta rows | alpha rows]`; 1 the layer's
+/// constants as for the one-token kernel; 2 unused; 3 the state mirror's
+/// scratch, the history at `em.aux`; 4 the rows' delta inputs, one
+/// `[q | k | v | beta | decay | z]` row per token from `0`; 5 the meta; 6
+/// the states behind the rows, `[state | conv]` (`state_len` and the
+/// history's length) a row, whose history half this kernel writes for
+/// every row but the last when `em.out_scale` is set.
+pub fn shader_source_recurrent_prep_rows(
+    conv_channels: u32,
+    d_conv: u32,
+    value_dim: u32,
+    n_v: u32,
+    state_len: u32,
+) -> String {
+    let header = recurrent_prep_rows_header(conv_channels, d_conv, value_dim, n_v, state_len);
+    format!(
+        r#"{header}
 fn softplus(x: f32) -> f32 {{
     return select(log(1.0 + exp(x)), x, x > 20.0);
 }}
@@ -11395,61 +11420,92 @@ fn softplus(x: f32) -> f32 {{
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let i = gid.x;
+    let r = gid.y;
     let n = em.len;
-    let hist = em.aux;
+    let ri = i32(r);
     // Where each projection's rows start.
     let p_z = n * CC;
     let p_beta = n * (CC + VD);
     let p_alpha = n * (CC + VD + NV);
     if (i < CC) {{
-        for (var r: u32 = 0u; r < n; r = r + 1u) {{
-            let x = proj[r * CC + i];
-            var sum: f32 = 0.0;
-            for (var t: u32 = 0u; t < HW; t = t + 1u) {{
-                sum = sum + st[hist + i * HW + t] * consts[i * DC + t];
-            }}
-            sum = sum + x * consts[i * DC + HW];
-            for (var t: u32 = 1u; t < HW; t = t + 1u) {{
-                st[hist + i * HW + t - 1u] = st[hist + i * HW + t];
-            }}
-            if (HW > 0u) {{
-                st[hist + i * HW + HW - 1u] = x;
-            }}
-            if (em.out_scale != 0.0 && r + 1u < n) {{
-                for (var t: u32 = 0u; t < HW; t = t + 1u) {{
-                    snap[r * SNAP + STATE_LEN + i * HW + t] = st[hist + i * HW + t];
-                }}
-            }}
-            y[r * INP + i] = sum / (1.0 + exp(-sum));
+        var sum: f32 = 0.0;
+        for (var t: u32 = 0u; t < HW; t = t + 1u) {{
+            sum = sum + x_at(i, ri - i32(HW) + i32(t)) * consts[i * DC + t];
         }}
+        sum = sum + proj[r * CC + i] * consts[i * DC + HW];
+        if (em.out_scale != 0.0 && r + 1u < n) {{
+            for (var t: u32 = 0u; t < HW; t = t + 1u) {{
+                snap[r * SNAP + STATE_LEN + i * HW + t] = x_at(i, ri + 1 - i32(HW) + i32(t));
+            }}
+        }}
+        y[r * INP + i] = sum / (1.0 + exp(-sum));
     }} else if (i < CC + NV) {{
         let h = i - CC;
-        for (var r: u32 = 0u; r < n; r = r + 1u) {{
-            y[r * INP + I_BETA + h] = 1.0 / (1.0 + exp(-proj[p_beta + r * NV + h]));
-        }}
+        y[r * INP + I_BETA + h] = 1.0 / (1.0 + exp(-proj[p_beta + r * NV + h]));
     }} else if (i < CC + 2u * NV) {{
         let h = i - CC - NV;
-        for (var r: u32 = 0u; r < n; r = r + 1u) {{
-            y[r * INP + I_DECAY + h] =
-                exp(softplus(proj[p_alpha + r * NV + h] + consts[C_DT + h]) * consts[C_A + h]);
-        }}
+        y[r * INP + I_DECAY + h] =
+            exp(softplus(proj[p_alpha + r * NV + h] + consts[C_DT + h]) * consts[C_A + h]);
     }} else if (i < CC + 2u * NV + VD) {{
         let e = i - CC - 2u * NV;
-        for (var r: u32 = 0u; r < n; r = r + 1u) {{
-            y[r * INP + I_Z + e] = proj[p_z + r * VD + e];
-        }}
+        y[r * INP + I_Z + e] = proj[p_z + r * VD + e];
     }}
 }}
 "#
     )
 }
 
+/// The conv history after [`shader_source_recurrent_prep_rows`]'s
+/// `em.len` tokens: thread `i` writes channel `i`'s last `HW` inputs over
+/// the history, in order, each read before it is overwritten. Same
+/// bindings as the prep kernel.
+pub fn shader_source_recurrent_conv_history_rows(
+    conv_channels: u32,
+    d_conv: u32,
+    value_dim: u32,
+    n_v: u32,
+    state_len: u32,
+) -> String {
+    let header = recurrent_prep_rows_header(conv_channels, d_conv, value_dim, n_v, state_len);
+    format!(
+        r#"{header}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let i = gid.x;
+    if (i >= CC) {{
+        return;
+    }}
+    let n = i32(em.len);
+    for (var t: u32 = 0u; t < HW; t = t + 1u) {{
+        st[em.aux + i * HW + t] = x_at(i, n - i32(HW) + i32(t));
+    }}
+}}
+"#
+    )
+}
+
+/// The register layout [`shader_source_gated_delta_rows`] steps a value
+/// head's state in: `(slices, rows a thread, columns a workgroup)`. Each
+/// state column is split into `slices` runs of rows, one thread each,
+/// holding its run in registers for every token; a workgroup is
+/// `columns · slices` threads.
+pub fn gated_delta_rows_layout(hd: u32) -> (u32, u32, u32) {
+    let slices = (hd / 4).clamp(1, 8);
+    (slices, hd / slices, hd.min(8))
+}
+
 /// [`shader_source_gated_delta`] over `em.len` consecutive tokens in one
-/// dispatch: workgroup `h` steps value head `h`'s state once a token, in
-/// order, reading each token's raw inputs (the prep kernel's,
-/// [`shader_source_recurrent_prep_rows`]) and norming its `q` and `k` as
-/// the one-token kernel does for raw inputs. The tiled store only: a
-/// grouped fold's permutation is the one-token path's.
+/// dispatch, without its output norm and gate (those are
+/// [`shader_source_gated_delta_rows_out`]'s, over every row at once).
+/// Workgroup `(c, h)` steps columns `c · COLS ..` of value head `h`'s state
+/// once a token, in order, reading each token's raw inputs (the prep
+/// kernel's, [`shader_source_recurrent_prep_rows`]). A state column's
+/// update depends only on that column and on `q` and `k`, so the columns
+/// are independent; each thread keeps its run of a column's rows in
+/// registers from the first token to the last ([`gated_delta_rows_layout`]),
+/// and a token costs two workgroup reductions over a column's slices: one
+/// for `k · S` and the norms of `q` and `k`, one for `q · S'`. The tiled
+/// store only: a grouped fold's permutation is the one-token path's.
 ///
 /// Bindings (`elem6`): 0 unused; 1 the norm weight; 2 unused; 3 the state
 /// mirror's scratch, the state at `0`; 4 the rows — token `r`'s inputs at
@@ -11462,12 +11518,116 @@ pub fn shader_source_gated_delta_rows(
     hd: u32,
     n_k: u32,
     n_v: u32,
-    sigmoid_gate: bool,
     grouped: bool,
     conv_len: u32,
 ) -> String {
     assert!(hd <= 256 && hd.is_power_of_two() && hd.is_multiple_of(4) && n_v.is_multiple_of(n_k));
     let key_head = key_head_of(grouped);
+    let (slices, rows, cols) = gated_delta_rows_layout(hd);
+    let wg = slices * cols;
+    // One statement per register: WGSL array locals are not kept in
+    // registers, named scalars are.
+    let each = |f: &dyn Fn(u32) -> String| (0..rows).map(f).collect::<Vec<_>>().join("\n");
+    let sum = |f: &dyn Fn(u32) -> String| (0..rows).map(f).collect::<Vec<_>>().join(" + ");
+    let load = each(&|i| format!("    var s{i}: f32 = st[base + (i0 + {i}u) * HD + j];"));
+    let store = each(&|i| format!("    st[base + (i0 + {i}u) * HD + j] = s{i};"));
+    let read_qk =
+        each(&|i| format!("        let q{i} = y[qb + {i}u];\n        let k{i} = y[kb + {i}u];"));
+    let sk = sum(&|i| format!("k{i} * s{i}"));
+    let kk = sum(&|i| format!("k{i} * k{i}"));
+    let qq = sum(&|i| format!("q{i} * q{i}"));
+    let step = each(&|i| format!("        s{i} = decay * s{i} + k{i} * dk;"));
+    let snap = each(&|i| format!("            snap[at + (i0 + {i}u) * HD + j] = s{i};"));
+    let o = sum(&|i| format!("q{i} * s{i}"));
+    format!(
+        r#"{ELEM_META}
+@group(0) @binding(0) var<storage, read> unused: array<f32>;
+@group(0) @binding(1) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(2) var<storage, read> unused2: array<f32>;
+@group(0) @binding(3) var<storage, read_write> st: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+@group(0) @binding(5) var<uniform> em: ElemMeta;
+@group(0) @binding(6) var<storage, read_write> snap: array<f32>;
+
+const HD: u32 = {hd}u;
+const NK: u32 = {n_k}u;
+const NV: u32 = {n_v}u;
+const SLICES: u32 = {slices}u;
+const ROWS: u32 = {rows}u;
+const COLS: u32 = {cols}u;
+const WG: u32 = {wg}u;
+const SNAP: u32 = NV * HD * HD + {conv_len}u;
+const K_OFF: u32 = NK * HD;
+const V_OFF: u32 = 2u * NK * HD;
+const BETA_OFF: u32 = V_OFF + NV * HD;
+const DECAY_OFF: u32 = BETA_OFF + NV;
+const Z_OFF: u32 = DECAY_OFF + NV;
+const INP: u32 = Z_OFF + NV * HD;
+// Each thread's partial `k · S`, `|k|²` and `|q|²`, then its partial
+// `q · S'`. One buffer each: a token's writes follow the barrier that
+// ends the previous token's reads.
+var<workgroup> part: array<vec4<f32>, WG>;
+var<workgroup> opart: array<f32, WG>;
+
+@compute @workgroup_size({wg})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+    let h = wid.y;
+    let kh = {key_head};
+    let c = lid.x / SLICES;
+    let first = c * SLICES;
+    let i0 = (lid.x % SLICES) * ROWS;
+    let j = wid.x * COLS + c;
+    let base = h * HD * HD;
+{load}
+    for (var r: u32 = 0u; r < em.len; r = r + 1u) {{
+        let inp = r * INP;
+        let qb = inp + kh * HD + i0;
+        let kb = inp + K_OFF + kh * HD + i0;
+{read_qk}
+        part[lid.x] = vec4<f32>({sk}, {kk}, {qq}, 0.0);
+        workgroupBarrier();
+        var tot = vec4<f32>(0.0);
+        for (var t: u32 = 0u; t < SLICES; t = t + 1u) {{
+            tot = tot + part[first + t];
+        }}
+        let kn = max(sqrt(tot.y), em.extra);
+        let qn = max(sqrt(tot.z), em.extra);
+        let beta = y[inp + BETA_OFF + h];
+        let decay = y[inp + DECAY_OFF + h];
+        let v = y[inp + V_OFF + h * HD + j];
+        let dk = beta * (v - tot.x / kn * decay) / kn;
+{step}
+        if (em.out_scale != 0.0 && r + 1u < em.len) {{
+            let at = r * SNAP + base;
+{snap}
+        }}
+        opart[lid.x] = {o};
+        workgroupBarrier();
+        if (first == lid.x) {{
+            var o: f32 = 0.0;
+            for (var t: u32 = 0u; t < SLICES; t = t + 1u) {{
+                o = o + opart[first + t];
+            }}
+            y[em.aux + r * NV * HD + h * HD + j] = o / qn * inverseSqrt(f32(HD));
+        }}
+    }}
+{store}
+}}
+"#
+    )
+}
+
+/// The output norm and gate of [`shader_source_gated_delta_rows`]'s rows,
+/// in place: workgroup `(h, r)` norms row `r`'s value head `h` and gates it
+/// with the row's `z`. Same bindings as the delta kernel; the states are
+/// not touched.
+pub fn shader_source_gated_delta_rows_out(
+    hd: u32,
+    n_k: u32,
+    n_v: u32,
+    sigmoid_gate: bool,
+) -> String {
+    assert!(hd <= 256 && hd.is_power_of_two() && n_v.is_multiple_of(n_k));
     let gate = if sigmoid_gate {
         "1.0 / (1.0 + exp(-zv))"
     } else {
@@ -11486,21 +11646,18 @@ pub fn shader_source_gated_delta_rows(
 const HD: u32 = {hd}u;
 const NK: u32 = {n_k}u;
 const NV: u32 = {n_v}u;
-const SNAP: u32 = NV * HD * HD + {conv_len}u;
-const K_OFF: u32 = NK * HD;
-const V_OFF: u32 = 2u * NK * HD;
-const BETA_OFF: u32 = V_OFF + NV * HD;
-const DECAY_OFF: u32 = BETA_OFF + NV;
-const Z_OFF: u32 = DECAY_OFF + NV;
+const Z_OFF: u32 = 2u * NK * HD + NV * HD + 2u * NV;
 const INP: u32 = Z_OFF + NV * HD;
 var<workgroup> red: array<f32, HD>;
-var<workgroup> qs: array<f32, HD>;
-var<workgroup> ks: array<f32, HD>;
 
-// The sum of `v` over the workgroup's columns; every thread calls this
-// (the barriers are uniform).
-fn column_sum(j: u32, v: f32) -> f32 {{
-    red[j] = v;
+@compute @workgroup_size({hd})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+    let h = wid.x;
+    let r = wid.y;
+    let j = lid.x;
+    let at = em.aux + r * NV * HD + h * HD + j;
+    let o = y[at];
+    red[j] = o * o;
     workgroupBarrier();
     var stride: u32 = HD / 2u;
     loop {{
@@ -11513,63 +11670,9 @@ fn column_sum(j: u32, v: f32) -> f32 {{
         workgroupBarrier();
         stride = stride / 2u;
     }}
-    let total = red[0];
-    workgroupBarrier();
-    return total;
-}}
-
-@compute @workgroup_size({hd})
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
-    let h = wid.x;
-    let kh = {key_head};
-    let j = lid.x;
-    let base = h * HD * HD;
-    for (var r: u32 = 0u; r < em.len; r = r + 1u) {{
-        let inp = r * INP;
-        let q0 = y[inp + kh * HD + j];
-        let k0 = y[inp + K_OFF + kh * HD + j];
-        let qn = max(sqrt(column_sum(j, q0 * q0)), em.extra);
-        let kn = max(sqrt(column_sum(j, k0 * k0)), em.extra);
-        // Written after the sums' barriers, which every thread reaches only
-        // once it has finished the previous token's reads of `qs`/`ks`.
-        qs[j] = q0 / qn * inverseSqrt(f32(HD));
-        ks[j] = k0 / kn;
-        workgroupBarrier();
-        let beta = y[inp + BETA_OFF + h];
-        let decay = y[inp + DECAY_OFF + h];
-        let v = y[inp + V_OFF + h * HD + j];
-        var sk: f32 = 0.0;
-        for (var i: u32 = 0u; i < HD; i = i + 4u) {{
-            let s0 = st[base + i * HD + j];
-            let s1 = st[base + (i + 1u) * HD + j];
-            let s2 = st[base + (i + 2u) * HD + j];
-            let s3 = st[base + (i + 3u) * HD + j];
-            sk = sk + ks[i] * s0 + ks[i + 1u] * s1 + ks[i + 2u] * s2 + ks[i + 3u] * s3;
-        }}
-        let d = beta * (v - sk * decay);
-        var o: f32 = 0.0;
-        for (var i: u32 = 0u; i < HD; i = i + 4u) {{
-            let s0 = decay * st[base + i * HD + j] + ks[i] * d;
-            let s1 = decay * st[base + (i + 1u) * HD + j] + ks[i + 1u] * d;
-            let s2 = decay * st[base + (i + 2u) * HD + j] + ks[i + 2u] * d;
-            let s3 = decay * st[base + (i + 3u) * HD + j] + ks[i + 3u] * d;
-            st[base + i * HD + j] = s0;
-            st[base + (i + 1u) * HD + j] = s1;
-            st[base + (i + 2u) * HD + j] = s2;
-            st[base + (i + 3u) * HD + j] = s3;
-            if (em.out_scale != 0.0 && r + 1u < em.len) {{
-                let at = r * SNAP + base;
-                snap[at + i * HD + j] = s0;
-                snap[at + (i + 1u) * HD + j] = s1;
-                snap[at + (i + 2u) * HD + j] = s2;
-                snap[at + (i + 3u) * HD + j] = s3;
-            }}
-            o = o + qs[i] * s0 + qs[i + 1u] * s1 + qs[i + 2u] * s2 + qs[i + 3u] * s3;
-        }}
-        let inv = inverseSqrt(column_sum(j, o * o) / f32(HD) + em.extra);
-        let zv = y[inp + Z_OFF + h * HD + j];
-        y[em.aux + r * NV * HD + h * HD + j] = o * inv * norm_w[j] * {gate};
-    }}
+    let inv = inverseSqrt(red[0] / f32(HD) + em.extra);
+    let zv = y[r * INP + Z_OFF + h * HD + j];
+    y[at] = o * inv * norm_w[j] * {gate};
 }}
 "#
     )
@@ -14771,9 +14874,8 @@ const SPLIT_RANGE: &str = "    let n_blocks = (we_max - pb) / BC + 1u;\n    let 
 /// its unnormalised accumulator to binding 4, in the layout of the decode
 /// split's partials, `((t * n_head + h) * runs + run)`, which the split
 /// reduce merges into the output. A fully masked row reaches that reduce with
-/// `l == 0`; the reduce does not guard it yet, so that path can produce
-/// `NaN` (see [`shader_source_attention_split_reduce`], a pre-existing issue
-/// not fixed by #459).
+/// `l == 0`, and comes out as zeros (see
+/// [`shader_source_attention_split_reduce`]).
 pub fn shader_source_attention_prefill_tiled(
     kv_storage: KvStorage,
     head_dim: u32,
@@ -15637,7 +15739,9 @@ fn main(
             acc_val = acc_val + racc[base * head_dim + d] * exp(rml[base * 2u] - m);
             s2 = s2 + 1u;
         }
-        raout[h * head_dim + d] = acc_val / l;
+        // A fully masked row has no weight in any split (`l == 0`, every
+        // accumulator 0): its output is zeros, not `0 / 0`.
+        raout[h * head_dim + d] = select(0.0, acc_val / l, l > 0.0);
         d = d + 64u;
     }
 }
@@ -15943,7 +16047,8 @@ fn main(
             acc_val = acc_val + racc[(row + s2) * head_dim + d] * split_w[s2];
             s2 = s2 + 1u;
         }
-        raout[h * head_dim + d] = acc_val / l;
+        // A fully masked row: zeros, as in the kernel above.
+        raout[h * head_dim + d] = select(0.0, acc_val / l, l > 0.0);
         d = d + 256u;
     }
 }
@@ -15951,14 +16056,23 @@ fn main(
 
 /// Merges the tiled split form's per-run `(m, l)` partials and accumulators.
 ///
-/// Both reduce variants divide by `l` without an `l == 0` guard, so a fully
-/// masked split row (`l == 0`) currently produces `NaN`. That is a
-/// pre-existing issue and is not fixed by #459.
+/// A fully masked row — no position with weight in any split, so the merged
+/// `l` is 0 — writes zeros in both variants rather than dividing by it.
 pub fn shader_source_attention_split_reduce() -> String {
     if crate::engine::env::flag_on("ORANGU_ATTN_REDUCE_NARROW") {
         return ATTENTION_SPLIT_REDUCE_SHADER.to_string();
     }
     ATTENTION_SPLIT_REDUCE_WIDE_SHADER.to_string()
+}
+
+/// Both split-reduce variants with their workgroup widths, for tests that
+/// must cover the one `ORANGU_ATTN_REDUCE_NARROW` does not select.
+#[cfg(test)]
+pub fn attention_split_reduce_variants() -> [(&'static str, &'static str); 2] {
+    [
+        ("narrow", ATTENTION_SPLIT_REDUCE_SHADER),
+        ("wide", ATTENTION_SPLIT_REDUCE_WIDE_SHADER),
+    ]
 }
 
 /// Casts `cm.len` elements of a freshly RoPE'd/normed `f32` key or value
