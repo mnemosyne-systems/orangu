@@ -120,11 +120,15 @@ fn read_key(path: &Path) -> Result<tokio_rustls::rustls::pki_types::PrivateKeyDe
     })
 }
 
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_PENDING_HANDSHAKES: usize = 256;
+
 /// A [`TcpListener`] that completes a TLS handshake before handing the
 /// connection on.
 pub struct TlsListener {
     tcp: TcpListener,
     acceptor: TlsAcceptor,
+    pending: tokio::task::JoinSet<Option<(TlsStream<TcpStream>, std::net::SocketAddr)>>,
 }
 
 impl TlsListener {
@@ -132,6 +136,7 @@ impl TlsListener {
         Self {
             tcp,
             acceptor: TlsAcceptor::from(config),
+            pending: tokio::task::JoinSet::new(),
         }
     }
 }
@@ -142,6 +147,10 @@ impl axum::serve::Listener for TlsListener {
 
     /// Accepts until a connection completes its handshake.
     ///
+    /// Handshakes run concurrently in a bounded [`tokio::task::JoinSet`] with a
+    /// timeout so a stalled or slow-loris peer cannot block the accept loop for
+    /// healthy clients.
+    ///
     /// The trait's contract is that `accept` cannot fail, so both failure
     /// modes are handled here rather than propagated. A refused handshake is
     /// **not** a server error and must not be treated as one: on any port
@@ -151,15 +160,40 @@ impl axum::serve::Listener for TlsListener {
     /// into an outage or a flooded log.
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let Ok((stream, addr)) = self.tcp.accept().await else {
-                // Out of descriptors, or the listener is wedged. Yield rather
-                // than spin; `axum`'s own TCP listener does the same.
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
-            };
-            match self.acceptor.accept(stream).await {
-                Ok(tls) => return (tls, addr),
-                Err(_) => continue,
+            if self.pending.len() >= MAX_PENDING_HANDSHAKES {
+                match self.pending.join_next().await {
+                    Some(Ok(Some(conn))) => return conn,
+                    Some(Ok(None)) | Some(Err(_)) => continue,
+                    None => {}
+                }
+            }
+
+            tokio::select! {
+                accepted = self.tcp.accept() => {
+                    let Ok((stream, addr)) = accepted else {
+                        // Out of descriptors, or the listener is wedged. Yield rather
+                        // than spin; `axum`'s own TCP listener does the same.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let acceptor = self.acceptor.clone();
+                    self.pending.spawn(async move {
+                        let Ok(Ok(tls)) = tokio::time::timeout(
+                            HANDSHAKE_TIMEOUT,
+                            acceptor.accept(stream),
+                        )
+                        .await
+                        else {
+                            return None;
+                        };
+                        Some((tls, addr))
+                    });
+                }
+                Some(res) = self.pending.join_next(), if !self.pending.is_empty() => {
+                    if let Ok(Some(conn)) = res {
+                        return conn;
+                    }
+                }
             }
         }
     }
@@ -212,6 +246,10 @@ mod tests {
                 "1",
                 "-subj",
                 "/CN=localhost",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
                 "-keyout",
                 key.to_str().unwrap(),
                 "-out",
@@ -280,6 +318,53 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("PRIVATE KEY"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_does_not_block_valid_client() {
+        use axum::serve::Listener;
+
+        let dir = tempdir("stalled");
+        let paths = write_pair(&dir);
+        let config = server_config(&paths).expect("cert and key should load");
+        let certs = read_certs(&paths.cert).expect("cert should read");
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let mut listener = TlsListener::new(tcp, config);
+
+        let server = tokio::spawn(async move { listener.accept().await });
+
+        // Open a raw TCP connection and leave it idle before ClientHello.
+        let _stalled = TcpStream::connect(addr).await.unwrap();
+
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert).unwrap();
+        }
+        let client_config = tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let server_name =
+            tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+        let client_stream = TcpStream::connect(addr).await.unwrap();
+        let tls_client = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            connector.connect(server_name, client_stream),
+        )
+        .await
+        .expect("valid client should not be blocked by stalled peer")
+        .expect("TLS handshake should succeed");
+
+        let _accepted = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("server accept should complete")
+            .unwrap();
+        drop(tls_client);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
