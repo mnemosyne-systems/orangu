@@ -17432,6 +17432,9 @@ fn main(
 /// pairs (`em.len` of them) into the final `k` (`em.aux`), writing values
 /// to `out[0..k]` and indices, as bits, to `out[k..2k]` — one buffer, one
 /// readback. Reuses the `elem4` binding shape like the argmax merge.
+/// Only the values are staged in shared memory (they are blanked as they
+/// win); the indices are read from `partial_idx` in place, which keeps the
+/// kernel under the 32 KiB of workgroup storage Metal allows.
 const TOPK_REDUCE_SHADER_BODY: &str = r#"
 @group(0) @binding(0) var<storage, read> partial_val: array<f32>;
 @group(0) @binding(1) var<storage, read> partial_idx: array<u32>;
@@ -17439,7 +17442,6 @@ const TOPK_REDUCE_SHADER_BODY: &str = r#"
 @group(0) @binding(3) var<uniform> em: ElemMeta;
 
 var<workgroup> vals: array<f32, 4096>;
-var<workgroup> ids: array<u32, 4096>;
 var<workgroup> best_val: array<f32, 256>;
 var<workgroup> best_idx: array<u32, 256>;
 
@@ -17454,7 +17456,6 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
             break;
         }
         vals[j] = partial_val[j];
-        ids[j] = partial_idx[j];
         j = j + 256u;
     }
     workgroupBarrier();
@@ -17472,7 +17473,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 break;
             }
             let v = vals[j];
-            if (v > bv || (v == bv && ids[j] < ids[bi])) {
+            if (v > bv || (v == bv && partial_idx[j] < partial_idx[bi])) {
                 bv = v;
                 bi = j;
             }
@@ -17490,7 +17491,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 let ov = best_val[local + stride];
                 let oi = best_idx[local + stride];
                 let mv = best_val[local];
-                if (ov > mv || (ov == mv && ids[oi] < ids[best_idx[local]])) {
+                if (ov > mv || (ov == mv && partial_idx[oi] < partial_idx[best_idx[local]])) {
                     best_val[local] = ov;
                     best_idx[local] = oi;
                 }
@@ -17501,7 +17502,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
         if (local == 0u) {
             let slot = best_idx[0];
             out[r] = best_val[0];
-            out[k + r] = bitcast<f32>(ids[slot]);
+            out[k + r] = bitcast<f32>(partial_idx[slot]);
             vals[slot] = -3.4028235e38;
         }
         workgroupBarrier();
@@ -18210,6 +18211,48 @@ fn() {
                         .collect::<Vec<_>>()
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sampling_lds_tests {
+    use super::*;
+
+    /// The smallest `max_compute_workgroup_storage_size` among the
+    /// backends this engine runs on (Metal's).
+    const LDS_32K: u32 = 32 * 1024;
+
+    /// Bytes of `var<workgroup>` storage `src` declares.
+    fn workgroup_bytes(src: &str) -> u32 {
+        let module = naga::front::wgsl::parse_str(src).expect("wgsl parses");
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).expect("layout computes");
+        module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, v)| layouter[v.ty].size)
+            .sum()
+    }
+
+    /// These kernels are built at device creation on every backend, with
+    /// fixed sizes: one of them over the ceiling fails the whole device.
+    #[test]
+    fn the_sampling_kernels_fit_metal_workgroup_storage() {
+        for (name, src) in [
+            ("topk_split", shader_source_topk_split()),
+            ("topk_reduce", shader_source_topk_reduce()),
+            ("argmax_split", shader_source_argmax_split()),
+            ("argmax_reduce", shader_source_argmax_reduce()),
+            ("argmax_softcap", shader_source_argmax_softcap()),
+            ("argmax_penalty", shader_source_argmax_penalty()),
+        ] {
+            let bytes = workgroup_bytes(&src);
+            assert!(
+                bytes <= LDS_32K,
+                "{name} declares {bytes} bytes of workgroup storage, over {LDS_32K}"
+            );
         }
     }
 }
