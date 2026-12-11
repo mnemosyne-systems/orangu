@@ -5855,8 +5855,9 @@ mod tests {
         assert!(!delta.yields_to_larger());
         assert!(!alpha.yields_to_larger());
         drop(smaller);
+        // `epsilon` lets go on its own thread, once it reads the close.
         for _ in 0..100 {
-            if !delta.leading.load(Ordering::Acquire) {
+            if !delta.leading.load(Ordering::Acquire) && !epsilon.is_assigned() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));

@@ -13989,6 +13989,11 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
         eprintln!("skipping: ORANGU_Q4K_MMVQ selects the unfused fallback path");
         return;
     }
+    // The steps take the arithmetic the rows take: the integer-dot decode
+    // kernel beside the integer-dot GEMM, the float one beside the float
+    // GEMM. Mixed, the 8-bit activations' error compounds through the
+    // recurrence far past any tolerance that still checks the state.
+    let _float_q4k = (!vulkan.prefill_mmq()).then(VulkanBackend::float_q4k_decode_on_this_thread);
     use crate::engine::backend::vulkan::RecurrentLayerInput;
     use crate::engine::kv_cache::{DeviceStateAccess, DeviceStateMirror, Fresh};
 
@@ -14119,8 +14124,10 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
         assert_eq!(batch.fresh, Fresh::Device);
         close("output", &want, &got, 6e-2, 1.0);
         let (state, conv) = download(&batch);
-        close("state", &want_state, &state, 1e-2, 1e-2);
-        close("conv history", &want_conv, &conv, 1e-2, 1e-2);
+        // The error is absolute, from summation order over the steps: an
+        // entry near zero is held to 1e-2, not 1e-2 of itself.
+        close("state", &want_state, &state, 1e-2, 1.0);
+        close("conv history", &want_conv, &conv, 1e-2, 1.0);
 
         assert!(
             batch.mirror.as_ref().unwrap().restore_row(0),
@@ -14128,8 +14135,8 @@ fn recurrent_rows_from_host_match_one_row_steps_and_keep_each_rows_state() {
         );
         let (state, conv) = download(&batch);
         let (first_state, first_conv) = after_first.unwrap();
-        close("state behind row 0", &first_state, &state, 1e-2, 1e-2);
-        close("conv history behind row 0", &first_conv, &conv, 1e-2, 1e-2);
+        close("state behind row 0", &first_state, &state, 1e-2, 1.0);
+        close("conv history behind row 0", &first_conv, &conv, 1e-2, 1.0);
     }
 }
 
