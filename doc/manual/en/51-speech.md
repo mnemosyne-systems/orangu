@@ -152,8 +152,10 @@ tts = cstr/qwen3-tts-1.7b-base-GGUF:Q8_0
 ```
 
 Both take a path or a model spec, as `model` does, resolved under
-`models`, and both run on the CPU. There is no role flag for speech: a
-server whose `model` is a speech model serves it alone, with no chat.
+`models`. The `tts` model and the speech model's decoder run on the CPU;
+the speech model's encoder runs on the chat model's GPU when it fits
+there (below). There is no role flag for speech: a server whose `model`
+is a speech model serves it alone, with no chat, on the CPU.
 
 `POST /v1/audio/transcriptions` is OpenAI's: a multipart form with the
 WAV as `file`, and `model`, `language` and `response_format` (`json`,
@@ -177,6 +179,36 @@ profile's `speech` and `tts` are passed to its server, and
 transcriptions go to the profile with a `speech`, and `/v1/audio/speech`
 and `/v1/audio/voices` to the profile with a `tts`.
 
+### Where the encoder runs
+
+The audio encoder is the slow half of a transcription. When the chat
+model runs on a Vulkan or Metal device, the encoder runs there too, with
+the cross-attention keys and values it hands the decoder. The decoder
+writes one token at a time, which the CPU does sooner than a round trip
+to a device, so it stays on the CPU.
+
+On the device the encoder holds its weights and the buffers it encodes
+a window with: about 600 MiB for `whisper-large-v3-turbo` at `q6_k`
+(523 MiB of weights, 73 MiB working), and 40 MiB for `whisper-tiny` at
+`f16`. It is placed after the chat model, and only where it fits in
+what the chat model's layers, a draft model, the KV cache for the
+configured context (never less than the share the KV pages always get)
+and the prefill's working memory leave.
+So a `speech` model never moves a layer of the chat model off the device
+or shortens its context; it takes its bytes from what the KV pages would
+otherwise have had beyond their share. Where it does not fit, the
+encoder stays on the CPU, and the log says which:
+
+```
+orangu-server: speech encoder on Vulkan/<device>: 523.07 MiB of weights, 73.24 MiB working
+orangu-server: speech encoder on the CPU: it needs 622.46 MiB of device memory and 310.00 MiB is left beside the chat model and its KV cache
+```
+
+The encoder also stays on the CPU on a CPU server, when the chat model
+is spread over several devices, and on the CUDA, ROCm and OpenCL
+backends, which have no memory plan to count it in.
+`orangu-server plan --json` counts it as `speech_device_bytes`.
+
 ## Languages
 
 Which languages a model hears is the model's own: Whisper's are the
@@ -199,10 +231,12 @@ A language not in the table is very likely to work with
   and the texts joined, with no overlap yet: speech that crosses a
   boundary can be cut in two, or a model can leave out the sentence it
   falls in.
-- **The CPU only, for now.** The encoder runs on the CPU and takes about
-  fifteen seconds for a short recording and twenty per thirty seconds
-  with `whisper-large-v3-turbo` at `q6_k` on a laptop; the decoder is
-  quick. The GPU backends come next.
+- **The encoder is slow on the CPU.** It takes about fifteen seconds for
+  a short recording and twenty per thirty seconds with
+  `whisper-large-v3-turbo` at `q6_k` on a laptop's CPU; the decoder is
+  quick. On a GPU its matmuls move to the device, and its attention and
+  norms stay on the CPU. How fast that is has not been measured on a
+  real GPU yet.
 - **Silence gives no text, when the model says so.** A window the model
   hears as silence (a no-speech probability above 0.6) is not decoded, so
   a silent clip transcribes to nothing rather than to a phrase like
