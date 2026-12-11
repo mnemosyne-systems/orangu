@@ -2792,14 +2792,42 @@ fn prepare(args: Args) -> Result<Prepared> {
         // report can say plainly what the numbers are.
     }
 
-    // The device's KV budget, before the slot count is settled: every slot
-    // holds its windowed layers' rings whatever its context, so a slot count
-    // whose rings take the whole budget leaves no request any context.
-    let kv_device_budget = kv_device_budget(
+    let kv_sizing = KvSizing::of(
         backend.as_wgpu(),
         footprint.as_ref(),
         draft_footprint.as_ref(),
     );
+    let kv_serves = KvServes {
+        slots: conf.slots,
+        rings: footprint.as_ref().map_or(0, |f| f.kv_fixed_bytes),
+        context: footprint
+            .as_ref()
+            .zip(context_kv_bytes)
+            .map_or(0, |(f, (context, _))| {
+                f.kv_bytes_for(context.next_multiple_of(engine::kv_pool::page_tokens()))
+            }),
+        steps: (
+            footprint.as_ref().map_or(0, |f| f.kv_bytes_per_step),
+            draft_footprint.as_ref().map_or(0, |f| f.kv_bytes_per_step),
+        ),
+    };
+    let mut speech = load_speech(&conf)?;
+    let speech_device_bytes = speech.as_mut().map_or(0, |speech| {
+        place_speech_encoder(
+            speech,
+            &backend,
+            &backend_label,
+            kv_sizing.as_ref(),
+            &kv_serves,
+        )
+    });
+    // The device's KV budget, before the slot count is settled: every slot
+    // holds its windowed layers' rings whatever its context, so a slot count
+    // whose rings take the whole budget leaves no request any context.
+    let kv_device_budget = kv_sizing.as_ref().map(|kv| {
+        kv.report(speech_device_bytes);
+        kv.budget(speech_device_bytes)
+    });
     let mut conf = conf;
     let mut footprint = footprint;
     let fitted = slots_that_fit(
@@ -3429,7 +3457,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         &tokenizer,
         &backend,
     )?;
-    let speech = load_speech(&conf)?;
+    let speech = speech.map(Arc::new);
     let tts = load_tts(&conf)?;
     // Start-up's reads are done: later ones are not recorded as reads made
     // before a tuning profile was installed.
@@ -3626,9 +3654,12 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
         .is_some_and(|arch| engine::speech::is_speech_architecture(&arch));
     let (pipeline, speech) = if hears {
         let served = load_speech_from(&path, model_label.clone())?;
-        (load_tts(&conf)?, Some(served))
+        (load_tts(&conf)?, Some(Arc::new(served)))
     } else {
-        (Some(load_tts_from(&conf, &path)?), load_speech(&conf)?)
+        (
+            Some(load_tts_from(&conf, &path)?),
+            load_speech(&conf)?.map(Arc::new),
+        )
     };
     let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf).context("building tokenizer")?);
     let loaded = if hears {
@@ -3862,8 +3893,9 @@ fn draft_tokens(configured: usize) -> usize {
         .unwrap_or(configured)
 }
 
-/// `[orangu-server].speech`, on the CPU.
-fn load_speech(conf: &config::ServerConfiguration) -> Result<Option<Arc<engine::speech::Served>>> {
+/// `[orangu-server].speech`, on the CPU until [`place_speech_encoder`]
+/// moves its encoder.
+fn load_speech(conf: &config::ServerConfiguration) -> Result<Option<engine::speech::Served>> {
     let Some(spec) = conf.speech.as_deref() else {
         return Ok(None);
     };
@@ -3872,7 +3904,7 @@ fn load_speech(conf: &config::ServerConfiguration) -> Result<Option<Arc<engine::
     load_speech_from(&path, label).map(Some)
 }
 
-fn load_speech_from(path: &Path, name: String) -> Result<Arc<engine::speech::Served>> {
+fn load_speech_from(path: &Path, name: String) -> Result<engine::speech::Served> {
     let started = std::time::Instant::now();
     let backend: Arc<dyn Backend> = Arc::new(engine::backend::CpuBackend);
     let served = engine::speech::Served::load(path, name, backend)
@@ -3884,7 +3916,122 @@ fn load_speech_from(path: &Path, name: String) -> Result<Arc<engine::speech::Ser
         served.languages().len(),
         started.elapsed().as_secs_f64()
     );
-    Ok(Arc::new(served))
+    Ok(served)
+}
+
+/// Moves `speech`'s encoder onto the chat model's device when it fits there
+/// ([`speech_encoder_fits`]) and runs faster than on the CPU, and logs where
+/// it runs. Its device bytes, or zero on the CPU.
+fn place_speech_encoder(
+    speech: &mut engine::speech::Served,
+    backend: &Arc<dyn Backend>,
+    backend_label: &str,
+    kv: Option<&KvSizing>,
+    serves: &KvServes,
+) -> u64 {
+    let needs = speech.encoder_footprint();
+    let unsupported: Vec<String> = needs
+        .types
+        .iter()
+        .filter(|&&t| !backend.supports_type(t))
+        .map(|&t| ggml_type_name(t))
+        .collect();
+    let placed = if backend.is_host() {
+        Err("the chat model runs on the CPU".to_string())
+    } else if !unsupported.is_empty() {
+        Err(format!(
+            "{backend_label} has no kernel for its {} weights",
+            unsupported.join(", ")
+        ))
+    } else if backend.split_device(0).is_some() {
+        Err("the chat model is spread over several devices".to_string())
+    } else {
+        match (backend.as_wgpu(), kv) {
+            (Some(wgpu), Some(kv)) => {
+                speech_encoder_fits(kv, serves, needs.device_bytes()).and_then(|()| {
+                    // A software rasterizer is only ever named, to run the device's path.
+                    if wgpu.device_in_use().class == DeviceClass::Software {
+                        return Ok(());
+                    }
+                    let (on_device, on_cpu) = speech.time_encoder_linear(backend.as_ref());
+                    if on_device < on_cpu {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{backend_label} takes {:.1} ms for one of its linears and the CPU \
+                             {:.1} ms",
+                            on_device.as_secs_f64() * 1e3,
+                            on_cpu.as_secs_f64() * 1e3
+                        ))
+                    }
+                })
+            }
+            (Some(_), None) => Err(format!("{backend_label} does not report its memory")),
+            _ => Err(format!("{backend_label} has no memory plan to count it in")),
+        }
+    };
+    match placed {
+        Ok(()) => {
+            speech.run_encoder_on(backend.clone());
+            log::info!(
+                "orangu-server: speech encoder on {backend_label}: {} of weights, {} working",
+                orangu::format::format_bytes(needs.weights),
+                orangu::format::format_bytes(needs.working),
+            );
+            needs.device_bytes()
+        }
+        Err(why) => {
+            log::info!("orangu-server: speech encoder on the CPU: {why}");
+            0
+        }
+    }
+}
+
+/// What the server is set to hold in its device KV.
+struct KvServes {
+    slots: usize,
+    /// One slot's windowed-layer rings.
+    rings: u64,
+    /// The configured context's pages, when one is configured.
+    context: u64,
+    /// KV bytes a step of the served model takes, and of its draft.
+    steps: (u64, u64),
+}
+
+impl KvServes {
+    /// The part of a device KV budget of `before` bytes that the slots and
+    /// the context it serves rest on.
+    fn needs(&self, before: u64) -> u64 {
+        let slots = slots_that_fit(self.slots, self.rings, Some(before)) as u64;
+        let rings = self.rings.saturating_mul(slots);
+        let (target, draft) = self.steps;
+        let pages = match (self.context, target) {
+            (0, _) => 0,
+            (context, 0) => context + rings,
+            (context, _) => ((context + rings) as u128 * (target + draft) as u128)
+                .div_ceil(target as u128) as u64,
+        };
+        pages.max(rings.saturating_mul(2)).min(before)
+    }
+}
+
+/// Whether `encoder` device bytes fit beside the chat model with its KV
+/// budget still holding every slot and the configured context it held
+/// without them. `Err` says why not.
+fn speech_encoder_fits(kv: &KvSizing, serves: &KvServes, encoder: u64) -> Result<(), String> {
+    let needed = serves.needs(kv.budget(0)).max(kv.share());
+    let free = kv.headroom.saturating_sub(kv.scratch);
+    let free = kv.driver_leaves(0).map_or(free, |driver| driver.min(free));
+    let room = free.saturating_sub(needed);
+    if encoder <= room {
+        Ok(())
+    } else {
+        Err(format!(
+            "it needs {} of device memory and {} is left beside the chat model and its KV cache",
+            orangu::format::format_bytes(encoder),
+            orangu::format::format_bytes(room)
+        ))
+    }
 }
 
 /// `[orangu-server].tts`, with its codec and voices.
@@ -5688,6 +5835,19 @@ fn run_command(
                         |v: u64| v > 0,
                     ),
                     cards: &cards,
+                    speech: if cards.is_empty() {
+                        0
+                    } else {
+                        match load_speech(&conf) {
+                            Ok(speech) => {
+                                speech.map_or(0, |s| s.encoder_footprint().device_bytes())
+                            }
+                            Err(err) => {
+                                problems.push(format!("speech: {err:#}"));
+                                0
+                            }
+                        }
+                    },
                 });
                 let kv_bytes = fit.kv_device + fit.kv_host;
                 let device_memory_bytes: u64 = cards.iter().map(|(_, b)| b).sum();
@@ -5756,6 +5916,7 @@ fn run_command(
                         "device_needs_bytes": fit.device_needs,
                         "host_needs_bytes": fit.host_needs,
                         "memory_needs_bytes": fit.memory_needs,
+                        "speech_device_bytes": fit.speech_device,
                         "needs_bytes": needs_bytes,
                         "capacity_bytes": capacity_bytes,
                         "checked": deep,
@@ -6245,6 +6406,9 @@ struct FitInputs<'a> {
     /// The dedicated cards a device backend places on, and their memory;
     /// empty on the CPU backend.
     cards: &'a [(String, u64)],
+    /// The speech encoder's device bytes: on a card only where the model
+    /// leaves room for them, never in its place.
+    speech: u64,
 }
 
 /// Where a model's bytes go, device by device.
@@ -6266,6 +6430,8 @@ struct FitPlan {
     overflow: u64,
     /// Host memory needed in all.
     memory_needs: u64,
+    /// The speech encoder's bytes a card took; zero when it runs on the CPU.
+    speech_device: u64,
 }
 
 /// Places a model card by card rather than against one pooled number: the
@@ -6286,7 +6452,7 @@ fn fit_plan(inputs: &FitInputs<'_>) -> FitPlan {
     let device_needs = device_weights + kv_device;
     let host_needs = inputs.dense.saturating_sub(device_weights) + kv_host;
     let mut left = device_needs;
-    let placed = inputs
+    let mut placed: Vec<(String, u64, u64)> = inputs
         .cards
         .iter()
         .map(|(name, memory)| {
@@ -6295,7 +6461,15 @@ fn fit_plan(inputs: &FitInputs<'_>) -> FitPlan {
             (name.clone(), *memory, here)
         })
         .collect();
+    let speech_card = placed
+        .iter_mut()
+        .find(|(_, memory, here)| inputs.speech > 0 && memory - *here >= inputs.speech);
+    let speech_device = speech_card.map_or(0, |(_, _, here)| {
+        *here += inputs.speech;
+        inputs.speech
+    });
     FitPlan {
+        speech_device,
         kv_device,
         kv_host,
         device_needs,
@@ -7612,55 +7786,91 @@ fn configure_draft_model(config: Option<&std::path::Path>, repo: &str, draft: &s
     Ok(())
 }
 
-/// The device bytes a model's KV may take beside its weights: a quarter of
-/// the headroom (`ORANGU_KV_DEVICE_SHARE`), or what the driver's memory
-/// budget leaves after the planned weights, the reserved bytes and the
-/// prefill's scratch where that is more. `None` without a device or a
-/// footprint. See the paged pool's sizing in `serve` for why each part is
-/// there.
-fn kv_device_budget(
-    wgpu: Option<&engine::backend::VulkanBackend>,
-    footprint: Option<&engine::footprint::DeviceFootprint>,
-    draft_footprint: Option<&engine::footprint::DeviceFootprint>,
-) -> Option<u64> {
-    let wgpu = wgpu?;
-    let footprint = footprint?;
-    // A draft model's weights sit on the same card, with the
-    // arena's padding, for the server's life.
-    let draft_weights = draft_footprint.map_or(0, |d| d.weights_device_bytes * 105 / 100);
-    let quarter = footprint
-        .headroom_on(wgpu.device_in_use())
-        .map(|h| h.saturating_sub(draft_weights) * kv_device_share_percent() / 100)?;
-    // `ORANGU_KV_DEVICE_BUDGET=0` keeps the quarter alone, the
-    // control arm of a sweep.
-    let budget_rule = engine::env::flag_on_unless_disabled("ORANGU_KV_DEVICE_BUDGET");
-    let Some((budget, usage)) = wgpu.device_local_budget().filter(|_| budget_rule) else {
-        return Some(quarter);
-    };
-    // The weights are placed on first use, so what is held now
-    // is not yet them; the plan, with the arena's padding, is.
-    let planned = footprint.weights_device_bytes * 105 / 100 + draft_weights;
-    let from_budget = kv_pages_from_budget(
-        budget,
-        usage,
-        planned,
-        footprint.reserved_device_bytes,
-        kv_pool_scratch_reserve_bytes(),
-    );
-    if from_budget > quarter {
-        log::info!(
-            "orangu-server: [kv] device pages sized from the driver's budget: {} of {} \
-             after {} of weights ({} held now) and {} of reserve",
-            orangu::format::format_bytes(from_budget),
-            orangu::format::format_bytes(budget),
-            orangu::format::format_bytes(planned),
-            orangu::format::format_bytes(usage),
-            orangu::format::format_bytes(
-                footprint.reserved_device_bytes + kv_pool_scratch_reserve_bytes()
-            ),
-        );
+/// What the device's KV is sized from, beside the weights of the chat model
+/// and its draft. See the paged pool's sizing in `serve` for why each part
+/// is there.
+struct KvSizing {
+    /// Device memory past the weights and the reserved bytes.
+    headroom: u64,
+    /// The driver's memory budget and what this process holds of it.
+    driver: Option<(u64, u64)>,
+    /// The weights to be placed, with the arena's padding.
+    planned: u64,
+    reserved: u64,
+    /// The prefill's.
+    scratch: u64,
+}
+
+impl KvSizing {
+    /// `None` without a device or a footprint.
+    fn of(
+        wgpu: Option<&engine::backend::VulkanBackend>,
+        footprint: Option<&DeviceFootprint>,
+        draft_footprint: Option<&DeviceFootprint>,
+    ) -> Option<Self> {
+        let wgpu = wgpu?;
+        let footprint = footprint?;
+        // A draft model's weights sit on the same card, with the
+        // arena's padding, for the server's life.
+        let draft_weights = draft_footprint.map_or(0, |d| d.weights_device_bytes * 105 / 100);
+        // `ORANGU_KV_DEVICE_BUDGET=0` keeps the quarter alone, the
+        // control arm of a sweep.
+        let budget_rule = engine::env::flag_on_unless_disabled("ORANGU_KV_DEVICE_BUDGET");
+        Some(Self {
+            headroom: footprint
+                .headroom_on(wgpu.device_in_use())?
+                .saturating_sub(draft_weights),
+            driver: wgpu.device_local_budget().filter(|_| budget_rule),
+            // The weights are placed on first use, so what is held now
+            // is not yet them; the plan, with the arena's padding, is.
+            planned: footprint.weights_device_bytes * 105 / 100 + draft_weights,
+            reserved: footprint.reserved_device_bytes,
+            scratch: kv_pool_scratch_reserve_bytes(),
+        })
     }
-    Some(from_budget.max(quarter))
+
+    /// The least the KV gets: a quarter of the headroom
+    /// (`ORANGU_KV_DEVICE_SHARE`), whatever the speech encoder takes.
+    fn share(&self) -> u64 {
+        self.headroom * kv_device_share_percent() / 100
+    }
+
+    /// What the driver's budget leaves with `encoder` bytes of speech
+    /// encoder on the device.
+    fn driver_leaves(&self, encoder: u64) -> Option<u64> {
+        let (budget, usage) = self.driver?;
+        Some(kv_pages_from_budget(
+            budget,
+            usage,
+            self.planned + encoder,
+            self.reserved,
+            self.scratch,
+        ))
+    }
+
+    /// The device bytes the KV may take: its share, or what the driver's
+    /// budget leaves where that is more.
+    fn budget(&self, encoder: u64) -> u64 {
+        self.driver_leaves(encoder).unwrap_or(0).max(self.share())
+    }
+
+    fn report(&self, encoder: u64) {
+        let (Some((budget, usage)), Some(from_budget)) = (self.driver, self.driver_leaves(encoder))
+        else {
+            return;
+        };
+        if from_budget > self.share() {
+            log::info!(
+                "orangu-server: [kv] device pages sized from the driver's budget: {} of {} \
+                 after {} of weights ({} held now) and {} of reserve",
+                orangu::format::format_bytes(from_budget),
+                orangu::format::format_bytes(budget),
+                orangu::format::format_bytes(self.planned + encoder),
+                orangu::format::format_bytes(usage),
+                orangu::format::format_bytes(self.reserved + self.scratch),
+            );
+        }
+    }
 }
 
 /// How many of `slots` fit a device whose KV may take `budget` bytes, when
@@ -8925,6 +9135,7 @@ mod tests {
             slots: 4,
             host_pool: GB,
             cards: &card,
+            speech: 0,
         };
         let fit = super::fit_plan(&inputs);
         assert_eq!(fit.kv_device, GB, "4 slots × 1/8 G elements × 2 bytes");
@@ -8954,6 +9165,111 @@ mod tests {
         assert_eq!(split.overflow, 0);
         assert_eq!(split.placed[1].2, 2 * GB);
         assert_eq!(split.memory_needs, 2 * GB);
+    }
+
+    /// The speech encoder takes a card only where the model and its KV cache
+    /// leave room for it, and never moves a layer of the model.
+    #[test]
+    fn the_speech_encoder_never_takes_a_layers_place() {
+        const GB: u64 = 1 << 30;
+        let card = [("card".to_string(), 4 * GB)];
+        let inputs = super::FitInputs {
+            dense: 3 * GB,
+            device_weights: 3 * GB,
+            kv_elements: 0,
+            slots: 1,
+            host_pool: GB,
+            cards: &card,
+            speech: GB / 2,
+        };
+        let fit = super::fit_plan(&inputs);
+        assert_eq!(fit.speech_device, GB / 2);
+        assert_eq!(fit.placed, [("card".to_string(), 4 * GB, 3 * GB + GB / 2)]);
+        assert_eq!(fit.overflow, 0);
+        let too_big = super::fit_plan(&super::FitInputs {
+            speech: 2 * GB,
+            ..inputs
+        });
+        assert_eq!(too_big.speech_device, 0);
+        assert_eq!(too_big.placed[0].2, 3 * GB);
+        let overflowing = super::fit_plan(&super::FitInputs {
+            dense: 6 * GB,
+            device_weights: 6 * GB,
+            ..inputs
+        });
+        let without = super::fit_plan(&super::FitInputs {
+            dense: 6 * GB,
+            device_weights: 6 * GB,
+            speech: 0,
+            ..inputs
+        });
+        assert_eq!(overflowing.speech_device, 0);
+        assert_eq!(overflowing, without);
+        let two = [("a".to_string(), 3 * GB), ("b".to_string(), 4 * GB)];
+        let second = super::fit_plan(&super::FitInputs {
+            dense: 4 * GB,
+            device_weights: 4 * GB,
+            cards: &two,
+            ..inputs
+        });
+        assert_eq!(second.speech_device, GB / 2);
+        assert_eq!(second.placed[1].2, GB + GB / 2);
+    }
+
+    /// The encoder is taken only where the KV budget, sized with it there,
+    /// still holds the context and the slots it held without it.
+    #[test]
+    fn the_speech_encoder_shortens_no_context_and_drops_no_slot() {
+        use super::{KvServes, KvSizing, speech_encoder_fits as fits};
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let gib = |n: f64| (n * GIB as f64) as u64;
+        let card = |budget: Option<f64>| KvSizing {
+            headroom: gib(8.0) - gib(4.4),
+            driver: budget.map(|b| (gib(b), 0)),
+            planned: gib(4.4) * 105 / 100,
+            reserved: 0,
+            scratch: 448 * MIB,
+        };
+        let serves = |context: f64| KvServes {
+            slots: 4,
+            rings: 0,
+            context: gib(context),
+            steps: (MIB, 0),
+        };
+        let encoder = gib(0.6);
+
+        // 8 GiB with 7.2 of budget: 2 GiB of context fits, but not beside it.
+        let kv = card(Some(7.2));
+        assert!(kv.budget(0) >= gib(2.0) && kv.budget(encoder) < gib(2.0));
+        assert!(fits(&kv, &serves(2.0), encoder).is_err());
+        assert!(fits(&kv, &serves(1.5), encoder).is_ok());
+        assert!(kv.budget(encoder) >= gib(1.5));
+        // A draft's cache follows the context, so the pages need more.
+        let drafted = KvServes {
+            steps: (MIB, MIB / 4),
+            ..serves(1.5)
+        };
+        assert!(fits(&kv, &drafted, encoder).is_err());
+
+        // No driver budget: the share is the same with the encoder there.
+        let kv = card(None);
+        assert_eq!(kv.budget(encoder), kv.budget(0));
+        assert!(fits(&kv, &serves(0.5), encoder).is_ok());
+        assert!(fits(&kv, &serves(0.5), gib(2.5)).is_err());
+
+        // Rings may take half the budget: four slots of 256 MiB need 2 GiB.
+        let kv = card(Some(7.2));
+        let ringed = KvServes {
+            rings: 256 * MIB,
+            ..serves(0.0)
+        };
+        assert_eq!(slots_that_fit(4, ringed.rings, Some(kv.budget(0))), 4);
+        assert_eq!(slots_that_fit(4, ringed.rings, Some(kv.budget(encoder))), 3);
+        assert!(fits(&kv, &ringed, encoder).is_err());
+
+        // A budget the share already overruns has no room for it.
+        assert!(fits(&card(Some(5.2)), &serves(0.0), MIB).is_err());
     }
 
     /// The tiers below a context step down by halves and the halfway points

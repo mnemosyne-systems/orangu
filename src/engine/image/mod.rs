@@ -718,21 +718,27 @@ pub fn time_encoder_linear(
     ]
     .iter()
     .find_map(|name| encoder.matrix(name).ok())?;
+    Some(time_linear(&w, device, n_tokens))
+}
+
+/// `w` over `n_tokens` rows on `device` and on the CPU: `(device, cpu)`,
+/// each the second of two runs.
+pub fn time_linear(
+    w: &crate::engine::loader::QuantMatrix,
+    device: &dyn Backend,
+    n_tokens: usize,
+) -> (std::time::Duration, std::time::Duration) {
     let x: Vec<f32> = (0..n_tokens * w.in_dim)
         .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.031)
         .collect();
     let time = |backend: &dyn Backend| {
-        let op = crate::engine::backend::MatmulOp {
-            x: &x,
-            n_tokens,
-            w: &w,
-        };
+        let op = crate::engine::backend::MatmulOp { x: &x, n_tokens, w };
         let _ = backend.matmul_batch(std::slice::from_ref(&op));
         let started = Instant::now();
         let _ = backend.matmul_batch(std::slice::from_ref(&op));
         started.elapsed()
     };
-    Some((time(device), time(&crate::engine::backend::CpuBackend)))
+    (time(device), time(&crate::engine::backend::CpuBackend))
 }
 
 impl Variant {

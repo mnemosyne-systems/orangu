@@ -30,7 +30,7 @@ use super::nn::{self, Attn, Conv, Ffn, Norm};
 use super::{Timings, mel, wav};
 use crate::engine::audio::meta;
 use crate::engine::backend::Backend;
-use crate::engine::loader::LoadedModel;
+use crate::engine::loader::{LoadedModel, QuantMatrix};
 use crate::engine::tensor;
 use anyhow::{Result, anyhow, ensure};
 use std::time::{Duration, Instant};
@@ -123,6 +123,38 @@ impl AudioEncoder {
         })
     }
 
+    /// Every weight a matmul reads: what a device running the encoder
+    /// holds.
+    pub fn matrices(&self) -> Vec<&QuantMatrix> {
+        let mut m: Vec<&QuantMatrix> = self.conv.iter().map(|c| &c.w).collect();
+        for b in &self.blocks {
+            let (a, f) = (&b.attn, &b.ffn);
+            m.extend([&a.q.w, &a.k.w, &a.v.w, &a.o.w, &f.up.w, &f.down.w]);
+        }
+        m
+    }
+
+    /// The bytes a device holds besides the weights while a full window
+    /// is encoded: the widest matmul's input and output, staged both ways.
+    pub fn working_bytes(&self) -> u64 {
+        let (n, dim, mels) = (self.positions, self.dim, self.n_mels);
+        let ff = self
+            .blocks
+            .iter()
+            .map(|b| b.ffn.up.w.out_dim)
+            .max()
+            .unwrap_or(dim);
+        let widest = [
+            2 * n * (3 * mels + dim),
+            n * (3 * dim + dim),
+            n * (dim + ff),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        (widest * std::mem::size_of::<f32>() * 2) as u64
+    }
+
     /// How many positions to encode `samples` of sound in.
     pub fn positions_for(&self, samples: usize, full_windows: bool) -> usize {
         if full_windows {
@@ -202,6 +234,100 @@ impl Timings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::backend::CpuBackend;
+    use nn::Linear;
+
+    fn values(len: usize, salt: f32, scale: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| (i as f32 * 0.618 + salt).sin() * scale)
+            .collect()
+    }
+
+    fn linear(i: usize, o: usize, salt: f32) -> Linear {
+        Linear {
+            w: QuantMatrix::from_f32_rows(values(i * o, salt, 0.3), i, o),
+            b: Some(values(o, salt + 0.5, 0.1)),
+        }
+    }
+
+    fn norm(dim: usize, salt: f32) -> Norm {
+        Norm {
+            w: values(dim, salt, 0.2).iter().map(|v| 1.0 + v).collect(),
+            b: values(dim, salt + 0.3, 0.1),
+        }
+    }
+
+    fn synthetic(
+        n_mels: usize,
+        dim: usize,
+        heads: usize,
+        ff: usize,
+        positions: usize,
+    ) -> AudioEncoder {
+        let conv = |i: usize, salt: f32| Conv {
+            w: QuantMatrix::from_f32_rows(values(dim * i * 3, salt, 0.2), i * 3, dim),
+            b: values(dim, salt + 0.1, 0.1),
+            inputs: i,
+        };
+        let blocks = (0..2)
+            .map(|l| {
+                let s = l as f32;
+                Block {
+                    attn: Attn {
+                        norm: norm(dim, s),
+                        q: linear(dim, dim, s + 1.0),
+                        k: linear(dim, dim, s + 2.0),
+                        v: linear(dim, dim, s + 3.0),
+                        o: linear(dim, dim, s + 4.0),
+                    },
+                    ffn: Ffn {
+                        norm: norm(dim, s + 5.0),
+                        up: linear(dim, ff, s + 6.0),
+                        down: linear(ff, dim, s + 7.0),
+                    },
+                }
+            })
+            .collect();
+        AudioEncoder {
+            n_mels,
+            filters: mel::filterbank(n_mels),
+            conv: [conv(n_mels, 0.7), conv(dim, 1.9)],
+            pos: values(positions * dim, 2.3, 0.5),
+            blocks,
+            ln_post: norm(dim, 9.0),
+            heads,
+            dim,
+            positions,
+        }
+    }
+
+    #[test]
+    fn the_footprint_counts_every_matmul_weight_and_the_widest_buffers() {
+        let enc = synthetic(4, 16, 2, 64, 100);
+        assert_eq!(enc.matrices().len(), 2 + 2 * 6);
+        // The feed-forward's input and output at 100 positions, staged both ways.
+        assert_eq!(enc.working_bytes(), (100 * (16 + 64) * 4 * 2) as u64);
+    }
+
+    #[test]
+    fn a_device_encodes_as_the_cpu_does() {
+        let Some(gpu) = crate::engine::backend::vulkan::shared_test_backend() else {
+            eprintln!("{}", crate::engine::backend::vulkan::NO_GPU_SKIP);
+            return;
+        };
+        let enc = synthetic(8, 32, 4, 128, 64);
+        let n = 64;
+        let audio = values(2 * n * mel::HOP, 0.0, 0.3);
+        let cpu = enc.encode(&CpuBackend, &audio, n, &mut Timings::default());
+        let device = enc.encode(gpu, &audio, n, &mut Timings::default());
+        assert_eq!(cpu.len(), device.len());
+        let worst = cpu
+            .iter()
+            .zip(&device)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 2e-3, "the device is {worst} off the CPU");
+    }
 
     #[test]
     fn encoder_positions_cover_the_sound_plus_a_second() {

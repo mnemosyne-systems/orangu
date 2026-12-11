@@ -266,6 +266,11 @@ impl DeviceFootprint {
         )
     }
 
+    /// The mirror bytes one sequence's growing layers take for `tokens`.
+    pub fn kv_bytes_for(&self, tokens: usize) -> u64 {
+        (self.kv_bytes_per_step as u128 * tokens as u128).div_ceil(CONTEXT_STEP as u128) as u64
+    }
+
     /// Whether this device has room for **no request at all** — the weights
     /// leave less headroom than one KV step costs.
     ///
