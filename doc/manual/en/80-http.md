@@ -208,6 +208,7 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 | `GET /health` | liveness: is this process up. Stays `200` while the server is merely busy |
 | `GET /ready` | readiness: would a request sent now be served |
 | `GET /v1/workers` | this node's place in its `[workers]` tree: role, layers, plan, workers, the channel's unserved `demand` |
+| `GET /v1/workers/responses/{id}` | a stored response from this node's own store, for the other nodes of its `[workers]` channel; `PUT` keeps one a node served for this node's client, `DELETE` removes it |
 | `POST /v1/workers/sync-bench` | times the per-token sums two nodes splitting every layer would exchange, against a free node of the channel |
 | `GET /version` | which build this is: version, commit, compiler, profile, target |
 | `GET /props` | model and server metadata: backend, devices, build, slot count, workspace |
@@ -769,16 +770,26 @@ and last `response.completed` or `response.incomplete` with the whole
 response. A failure part-way is an `error` event, then `response.failed`.
 Every event carries a `sequence_number`.
 
-Fields that change nothing are accepted and do nothing: `model`, `user`,
+Fields that change nothing are accepted and do nothing: `model` (on a
+`[workers]` channel it picks the node, as on the other endpoints), `user`,
 `service_tier`, `prompt_cache_key`, `prompt_cache_retention`,
 `safety_identifier`, `client_metadata`, `include`, `truncation: "disabled"` and
 `background: false`. Any other field is refused, as on the other OpenAI
 endpoints: `background: true`, `conversation` and `prompt` among them.
 
 Stored responses are JSON files under `[orangu-server].api_data`, in
-`responses/`, until deleted. `/v1/responses` is not routed between the nodes
-of a `[workers]` channel, so the node that keeps a response is the one a
-later request asks for it.
+`responses/`, until deleted. On a `[workers]` channel `/v1/responses` is
+routed between the nodes as the other model requests are, and a response is
+kept on the node the client asked, wherever it was served. A later request
+that names it with `previous_response_id`, and `GET` and `DELETE`, work on
+any node of the channel: a node that does not hold the response asks the
+others. A follow-up to a response the node asked holds is served there, not
+routed. When a response is not found and a node could not be asked, the
+answer is `503` with `Retry-After`, since it may be on that node, and not
+`404`; `DELETE` answers `503` the same way when a copy may be left, and
+deleting again finishes it. Every node needs the same
+`[orangu-server].api_key`. A node of an older build keeps no responses for
+the channel and is not sent a request.
 
 #### `POST /v1/completions`
 

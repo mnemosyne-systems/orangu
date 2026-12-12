@@ -42,8 +42,8 @@ use super::plan;
 use super::prefixes::{Manifest, PrefixFiles, SavedNode};
 use super::protocol::{
     ActivationFormat, Assign, Capacity, DiscoveryRecord, ErrorCode, FEATURE_FETCH,
-    FEATURE_PREFIXES, FEATURE_SWITCH, FEATURES, HelloAck, MAX_DEPTH, Message, NodeSetup,
-    PROTOCOL_VERSION, PlanEntry, ProbeState, SessionTerms, WorkerError, check_path,
+    FEATURE_PREFIXES, FEATURE_RESPONSES, FEATURE_SWITCH, FEATURES, HelloAck, MAX_DEPTH, Message,
+    NodeSetup, PROTOCOL_VERSION, PlanEntry, ProbeState, SessionTerms, WorkerError, check_path,
     parent_reads_discovery, read_frame, read_message, write_message,
 };
 use super::session::SessionStore;
@@ -553,6 +553,52 @@ pub fn note_request(asked: &str) {
     if let Some(node) = NODE.get() {
         node.note_request(asked, Instant::now());
     }
+}
+
+/// This node's id for this run of its process, as the others of its channel
+/// know it; `None` off a channel.
+pub fn own_id() -> Option<String> {
+    let node = NODE.get()?;
+    node.settings.channel.as_ref()?;
+    Some(node.id.clone())
+}
+
+/// The API of every other node of the channel that keeps stored responses
+/// ([`FEATURE_RESPONSES`]), as the last scan found them.
+pub fn response_peers() -> Vec<String> {
+    let Some(node) = NODE.get() else {
+        return Vec::new();
+    };
+    let found = node.found.lock().unwrap();
+    found
+        .0
+        .iter()
+        .filter(|f| f.node != node.id && f.features & FEATURE_RESPONSES != 0)
+        .map(|f| f.api.clone())
+        .collect()
+}
+
+/// The API of the node with id `id` when it keeps stored responses.
+pub fn response_peer(id: &str) -> Option<String> {
+    let node = NODE.get()?;
+    let found = node.found.lock().unwrap();
+    found
+        .0
+        .iter()
+        .find(|f| f.node == id && f.node != node.id && f.features & FEATURE_RESPONSES != 0)
+        .map(|f| f.api.clone())
+}
+
+/// Whether the node whose API is at `base` keeps stored responses.
+pub fn keeps_responses(base: &str) -> bool {
+    let Some(node) = NODE.get() else {
+        return false;
+    };
+    let found = node.found.lock().unwrap();
+    found
+        .0
+        .iter()
+        .any(|f| f.api == base && f.features & FEATURE_RESPONSES != 0)
 }
 
 /// The names of `orangu-server`'s roles: a request naming one names no
@@ -4699,11 +4745,12 @@ impl Node {
                             workers: self.workers_held(),
                             label: self.settings.label.clone(),
                             quant: self.settings.quant.clone(),
-                            features: if self.served.is_some() {
-                                FEATURE_FETCH
-                            } else {
-                                0
-                            },
+                            features: FEATURE_RESPONSES
+                                | if self.served.is_some() {
+                                    FEATURE_FETCH
+                                } else {
+                                    0
+                                },
                             pace: super::protocol::Pace {
                                 decode_rate: self.own_setup().decode_rate,
                                 decode_fixed_ms: self.own_setup().decode_fixed_ms,
@@ -5417,6 +5464,8 @@ mod tests {
         let found = probe_of(&beta, "lab").expect("on the channel");
         assert_eq!(found.name, "beta");
         assert_eq!(found.state, ProbeState::Idle);
+        // It keeps stored responses for the channel.
+        assert_eq!(found.features & FEATURE_RESPONSES, FEATURE_RESPONSES);
         assert!(found.whole);
         assert_eq!(found.load, 0.0);
         assert!(probe_of(&beta, "other").is_none());

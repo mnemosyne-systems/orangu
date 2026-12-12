@@ -110,12 +110,19 @@ pub const FEATURE_FETCH: u64 = 1024;
 /// rows. A parent sends none of them to a child without it.
 pub const FEATURE_ROWS: u64 = 2048;
 
+/// This node's API serves `/v1/responses` routed from another node, and
+/// keeps or gives up stored responses to the channel's nodes
+/// (`/v1/workers/responses/{id}`). Advertised per node in a
+/// [`Message::ProbeAck`], not in [`FEATURES`]; a request for it is never
+/// routed to a node without it.
+pub const FEATURE_RESPONSES: u64 = 4096;
+
 /// The most bytes one [`Message::FetchRange`] may ask for: a larger range
 /// is asked for in pieces.
 pub const MAX_FETCH_BYTES: u64 = 8 << 20;
 
 /// Every extension bit, each a distinct power of two.
-const ALL_FEATURES: [u64; 10] = [
+const ALL_FEATURES: [u64; 11] = [
     FEATURE_FORK,
     FEATURE_HEAD,
     FEATURE_ECHO,
@@ -126,6 +133,7 @@ const ALL_FEATURES: [u64; 10] = [
     FEATURE_PREFIXES,
     FEATURE_FETCH,
     FEATURE_ROWS,
+    FEATURE_RESPONSES,
 ];
 
 const _: () = {
@@ -159,6 +167,7 @@ pub fn feature_names(features: u64) -> Vec<&'static str> {
         (FEATURE_PREFIXES, "prefixes"),
         (FEATURE_FETCH, "fetch"),
         (FEATURE_ROWS, "rows"),
+        (FEATURE_RESPONSES, "responses"),
     ]
     .into_iter()
     .filter(|(bit, _)| features & bit != 0)
@@ -2203,6 +2212,11 @@ mod tests {
         assert!(ALL_FEATURES.contains(&FEATURE_ROWS));
         assert!(feature_names(FEATURES).contains(&"rows"));
         assert!(!feature_names(FEATURES & !FEATURE_ROWS).contains(&"rows"));
+        assert_eq!(FEATURE_RESPONSES, 4096);
+        assert!(ALL_FEATURES.contains(&FEATURE_RESPONSES));
+        assert!(feature_names(FEATURE_RESPONSES).contains(&"responses"));
+        // Advertised per node, by a node that serves an API.
+        assert_eq!(FEATURES & FEATURE_RESPONSES, 0);
     }
 
     /// The messages that move a prompt's rows, each through a frame and

@@ -191,9 +191,13 @@ least 0.1 less busy. A request is routed once at most. A node's load is the
 larger of its slots in use and how busy its processors are — the CPU, and a
 GPU where the driver reports its busy time — so a machine busy with
 something else counts as busy too. The requests routed are the ones that run the model:
-`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/completion`,
-`/infill`, `/embedding` and `/v1/embeddings`. The API key, if any, is
-checked first and passed on, so every node of a channel needs the same.
+`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`,
+`/completion`, `/infill`, `/embedding` and `/v1/embeddings`. The API key, if
+any, is checked first and passed on, so every node of a channel needs the
+same. A `/v1/responses` request goes only to a node that keeps stored
+responses for the channel, and the response is kept on the node the client
+asked, where a later `previous_response_id` or `GET` finds it from any node.
+A follow-up to a response the asked node holds is served there.
 A chat turn in the web console is routed the same way: its prompt goes to
 the other node as tokens, and the answer streams back into the console
 of the node it was typed on. A turn with pictures attached is served

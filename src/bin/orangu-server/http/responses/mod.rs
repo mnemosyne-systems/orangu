@@ -3,9 +3,14 @@
 //!
 //! A request is translated into a `/v1/messages` request and run by that
 //! module; the reply's pieces come back as Responses output items.
+//!
+//! On a workers channel a request may be served by another node than the one
+//! the client asked. The record is then kept on the node asked, and a node
+//! finds a response on any node of the channel (`peers`).
 
 mod convert;
 mod items;
+pub mod peers;
 mod store;
 
 use super::AppState;
@@ -18,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response, sse::Event},
 };
 use items::{Items, Tidy};
+use peers::{Deleted, Lookup};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -104,6 +110,22 @@ fn not_found(id: &str) -> Response {
         "invalid_request_error",
         format!("Response with id '{id}' not found."),
     )
+}
+
+/// What a client is told when a stored response was not found and some node
+/// of the channel could not be asked: it may be there. `503`, so it asks
+/// again, rather than `404`, so it does not drop the conversation.
+fn unavailable() -> Response {
+    let mut response = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "api_error",
+        "a stored response may be on a node of the channel that could not be asked; retry shortly",
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response
 }
 
 /// An error from the Messages module, in OpenAI's envelope: its status and
@@ -282,22 +304,46 @@ fn finished(mut response: Value, items: &Items, outcome: &Outcome) -> Value {
     response
 }
 
+/// The node a routed request was asked of, when another node routed it here:
+/// the record is kept there, where the client will ask for it.
+fn home_of(headers: &HeaderMap) -> Option<String> {
+    headers.get(super::FORWARDED_HEADER)?;
+    headers
+        .get(super::HOME_HEADER)?
+        .to_str()
+        .ok()
+        .map(str::to_string)
+}
+
 /// Keeps a finished response, with the conversation it ends, for a later
-/// `previous_response_id` and `GET`.
-fn save(state: &AppState, translated: &Translated, response: &Value) -> Result<(), String> {
+/// `previous_response_id` and `GET`: on node `home` when a request was
+/// routed from it, else here.
+async fn save(
+    state: &AppState,
+    home: Option<&str>,
+    translated: &Translated,
+    response: &Value,
+) -> Result<(), String> {
     let mut conversation = translated.conversation.messages.clone();
     conversation.extend(convert::conversation(&response["output"])?.messages);
     let id = response["id"].as_str().unwrap_or_default();
+    let record = json!({
+        "response": response,
+        "input_items": translated.input_items,
+        "system": translated.conversation.system,
+        "messages": conversation,
+    });
+    if let Some(home) = home {
+        match peers::send_home(state.api_key.as_deref(), home, id, &record).await {
+            Ok(()) => return Ok(()),
+            Err(why) => log::warn!(
+                "orangu-server: responses: could not keep '{id}' where it was asked, keeping it \
+                 here: {why}"
+            ),
+        }
+    }
     Store::at(&state.api_data)
-        .put(
-            id,
-            &json!({
-                "response": response,
-                "input_items": translated.input_items,
-                "system": translated.conversation.system,
-                "messages": conversation,
-            }),
-        )
+        .put(id, &record)
         .map_err(|err| format!("saving '{id}': {err}"))
 }
 
@@ -313,12 +359,14 @@ pub async fn create(
     OpenAiBody(req): OpenAiBody<ResponsesRequest>,
 ) -> Response {
     let history = match &req.previous_response_id {
-        Some(id) => match Store::at(&state.api_data).get(id) {
-            Some(record) => Some(record),
-            None => return not_found(id),
+        Some(id) => match peers::find(&state, id).await {
+            Lookup::Found(record) => Some(record),
+            Lookup::Missing => return not_found(id),
+            Lookup::Unavailable(_) => return unavailable(),
         },
         None => None,
     };
+    let home = home_of(&headers);
     let stream = req.stream;
     let stored = req.store;
     let (messages, mut translated) = match translate(req, history.as_ref(), &state) {
@@ -348,7 +396,8 @@ pub async fn create(
         };
         items.close();
         let response = finished(response, &items, &outcome);
-        if stored && let Err(message) = save(&state, &translated, &response) {
+        if stored && let Err(message) = save(&state, home.as_deref(), &translated, &response).await
+        {
             return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", message);
         }
         return with_server_timing(Json(response).into_response(), outcome.stats.as_ref());
@@ -394,7 +443,9 @@ pub async fn create(
                         yield sse(e);
                     }
                     let done = finished(response.clone(), &items, &outcome);
-                    if stored && let Err(message) = save(&state, &translated, &done) {
+                    if stored
+                        && let Err(message) = save(&state, home.as_deref(), &translated, &done).await
+                    {
                         eprintln!("orangu-server: [responses] {message}");
                     }
                     let kind = if done["status"] == "incomplete" {
@@ -438,17 +489,20 @@ pub async fn retrieve(
     if query.get("stream").is_some_and(|s| s == "true") {
         return invalid("streaming a stored response is not supported");
     }
-    match Store::at(&state.api_data).get(&id) {
-        Some(record) => Json(record["response"].clone()).into_response(),
-        None => not_found(&id),
+    match peers::find(&state, &id).await {
+        Lookup::Found(record) => Json(record["response"].clone()).into_response(),
+        Lookup::Missing => not_found(&id),
+        Lookup::Unavailable(_) => unavailable(),
     }
 }
 
 pub async fn delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    if Store::at(&state.api_data).delete(&id) {
-        Json(json!({"id": id, "object": "response.deleted", "deleted": true})).into_response()
-    } else {
-        not_found(&id)
+    match peers::delete_everywhere(&state, &id).await {
+        Deleted::Yes => {
+            Json(json!({"id": id, "object": "response.deleted", "deleted": true})).into_response()
+        }
+        Deleted::No => not_found(&id),
+        Deleted::Unavailable(_) => unavailable(),
     }
 }
 
@@ -467,8 +521,10 @@ pub async fn input_items(
     Path(id): Path<String>,
     Query(query): Query<ItemsQuery>,
 ) -> Response {
-    let Some(record) = Store::at(&state.api_data).get(&id) else {
-        return not_found(&id);
+    let record = match peers::find(&state, &id).await {
+        Lookup::Found(record) => record,
+        Lookup::Missing => return not_found(&id),
+        Lookup::Unavailable(_) => return unavailable(),
     };
     let mut items = record["input_items"]
         .as_array()

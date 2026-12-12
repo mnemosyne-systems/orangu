@@ -31,6 +31,11 @@ impl Store {
         self.dir.join(format!("{id}.json"))
     }
 
+    /// Whether the record exists, without reading it.
+    pub(super) fn has(&self, id: &str) -> bool {
+        valid_id(id) && self.path(id).is_file()
+    }
+
     pub(super) fn get(&self, id: &str) -> Option<Value> {
         if !valid_id(id) {
             return None;
@@ -64,6 +69,7 @@ mod tests {
         let id = new_id("resp_");
         assert!(store.get(&id).is_none());
         store.put(&id, &json!({"id": id})).unwrap();
+        assert!(store.has(&id));
         assert_eq!(store.get(&id).unwrap()["id"], id);
         assert!(store.delete(&id));
         assert!(!store.delete(&id));
