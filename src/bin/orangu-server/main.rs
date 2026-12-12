@@ -2792,6 +2792,19 @@ fn prepare(args: Args) -> Result<Prepared> {
         // report can say plainly what the numbers are.
     }
 
+    // Before the KV budget, which the speech encoder's device bytes come
+    // out of, as a draft model's weights do: never out of a layer.
+    let mut speech = load_speech(&conf)?;
+    let speech_device_bytes = speech.as_mut().map_or(0, |speech| {
+        place_speech_encoder(
+            speech,
+            &backend,
+            &backend_label,
+            footprint.as_ref(),
+            draft_footprint.as_ref(),
+            context_kv_bytes.map(|(_, kv)| kv),
+        )
+    });
     // The device's KV budget, before the slot count is settled: every slot
     // holds its windowed layers' rings whatever its context, so a slot count
     // whose rings take the whole budget leaves no request any context.
@@ -2799,6 +2812,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         backend.as_wgpu(),
         footprint.as_ref(),
         draft_footprint.as_ref(),
+        speech_device_bytes,
     );
     let mut conf = conf;
     let mut footprint = footprint;
@@ -3412,7 +3426,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         &tokenizer,
         &backend,
     )?;
-    let speech = load_speech(&conf)?;
+    let speech = speech.map(Arc::new);
     let tts = load_tts(&conf)?;
     // Start-up's reads are done: later ones are not recorded as reads made
     // before a tuning profile was installed.
@@ -3609,9 +3623,12 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
         .is_some_and(|arch| engine::speech::is_speech_architecture(&arch));
     let (pipeline, speech) = if hears {
         let served = load_speech_from(&path, model_label.clone())?;
-        (load_tts(&conf)?, Some(served))
+        (load_tts(&conf)?, Some(Arc::new(served)))
     } else {
-        (Some(load_tts_from(&conf, &path)?), load_speech(&conf)?)
+        (
+            Some(load_tts_from(&conf, &path)?),
+            load_speech(&conf)?.map(Arc::new),
+        )
     };
     let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf).context("building tokenizer")?);
     let loaded = if hears {
@@ -3845,8 +3862,9 @@ fn draft_tokens(configured: usize) -> usize {
         .unwrap_or(configured)
 }
 
-/// `[orangu-server].speech`, on the CPU.
-fn load_speech(conf: &config::ServerConfiguration) -> Result<Option<Arc<engine::speech::Served>>> {
+/// `[orangu-server].speech`, on the CPU until [`place_speech_encoder`]
+/// moves its encoder.
+fn load_speech(conf: &config::ServerConfiguration) -> Result<Option<engine::speech::Served>> {
     let Some(spec) = conf.speech.as_deref() else {
         return Ok(None);
     };
@@ -3855,7 +3873,7 @@ fn load_speech(conf: &config::ServerConfiguration) -> Result<Option<Arc<engine::
     load_speech_from(&path, label).map(Some)
 }
 
-fn load_speech_from(path: &Path, name: String) -> Result<Arc<engine::speech::Served>> {
+fn load_speech_from(path: &Path, name: String) -> Result<engine::speech::Served> {
     let started = std::time::Instant::now();
     let backend: Arc<dyn Backend> = Arc::new(engine::backend::CpuBackend);
     let served = engine::speech::Served::load(path, name, backend)
@@ -3867,7 +3885,92 @@ fn load_speech_from(path: &Path, name: String) -> Result<Arc<engine::speech::Ser
         served.languages().len(),
         started.elapsed().as_secs_f64()
     );
-    Ok(Arc::new(served))
+    Ok(served)
+}
+
+/// Moves `speech`'s encoder onto the chat model's device when it fits there
+/// ([`speech_encoder_fits`]) and logs where it runs. Its device bytes, or
+/// zero on the CPU.
+fn place_speech_encoder(
+    speech: &mut engine::speech::Served,
+    backend: &Arc<dyn Backend>,
+    backend_label: &str,
+    footprint: Option<&DeviceFootprint>,
+    draft: Option<&DeviceFootprint>,
+    context_kv: Option<u64>,
+) -> u64 {
+    let needs = speech.encoder_footprint();
+    let unsupported: Vec<String> = needs
+        .types
+        .iter()
+        .filter(|&&t| !backend.supports_type(t))
+        .map(|&t| ggml_type_name(t))
+        .collect();
+    let placed = if backend.is_host() {
+        Err("the chat model runs on the CPU".to_string())
+    } else if !unsupported.is_empty() {
+        Err(format!(
+            "{backend_label} has no kernel for its {} weights",
+            unsupported.join(", ")
+        ))
+    } else if backend.split_device(0).is_some() {
+        Err("the chat model is spread over several devices".to_string())
+    } else {
+        match (backend.as_wgpu(), footprint) {
+            (Some(wgpu), Some(footprint)) => match footprint.headroom_on(wgpu.device_in_use()) {
+                Some(headroom) => speech_encoder_fits(
+                    headroom,
+                    draft.map_or(0, |d| d.weights_device_bytes * 105 / 100),
+                    context_kv.unwrap_or(0),
+                    kv_pool_scratch_reserve_bytes(),
+                    needs.device_bytes(),
+                ),
+                None => Err(format!("{backend_label} does not report its memory")),
+            },
+            _ => Err(format!("{backend_label} has no memory plan to count it in")),
+        }
+    };
+    match placed {
+        Ok(()) => {
+            speech.run_encoder_on(backend.clone());
+            log::info!(
+                "orangu-server: speech encoder on {backend_label}: {} of weights, {} working",
+                orangu::format::format_bytes(needs.weights),
+                orangu::format::format_bytes(needs.working),
+            );
+            needs.device_bytes()
+        }
+        Err(why) => {
+            log::info!("orangu-server: speech encoder on the CPU: {why}");
+            0
+        }
+    }
+}
+
+/// Whether `encoder` device bytes fit in the `headroom` the chat model's
+/// weights leave, after a `draft` model's weights, the prefill's `scratch`
+/// and the KV the model is served with: its requested `context_kv`, or the
+/// pool's floor share where that is more. So the encoder moves no layer and
+/// shortens no context; `Err` says why it stays on the CPU.
+fn speech_encoder_fits(
+    headroom: u64,
+    draft: u64,
+    context_kv: u64,
+    scratch: u64,
+    encoder: u64,
+) -> Result<(), String> {
+    let left = headroom.saturating_sub(draft);
+    let kv = context_kv.max(left * kv_device_share_percent() / 100);
+    let room = left.saturating_sub(kv).saturating_sub(scratch);
+    if encoder <= room {
+        Ok(())
+    } else {
+        Err(format!(
+            "it needs {} of device memory and {} is left beside the chat model and its KV cache",
+            orangu::format::format_bytes(encoder),
+            orangu::format::format_bytes(room)
+        ))
+    }
 }
 
 /// `[orangu-server].tts`, with its codec and voices.
@@ -5671,6 +5774,19 @@ fn run_command(
                         |v: u64| v > 0,
                     ),
                     cards: &cards,
+                    speech: if cards.is_empty() {
+                        0
+                    } else {
+                        match load_speech(&conf) {
+                            Ok(speech) => {
+                                speech.map_or(0, |s| s.encoder_footprint().device_bytes())
+                            }
+                            Err(err) => {
+                                problems.push(format!("speech: {err:#}"));
+                                0
+                            }
+                        }
+                    },
                 });
                 let kv_bytes = fit.kv_device + fit.kv_host;
                 let device_memory_bytes: u64 = cards.iter().map(|(_, b)| b).sum();
@@ -5739,6 +5855,7 @@ fn run_command(
                         "device_needs_bytes": fit.device_needs,
                         "host_needs_bytes": fit.host_needs,
                         "memory_needs_bytes": fit.memory_needs,
+                        "speech_device_bytes": fit.speech_device,
                         "needs_bytes": needs_bytes,
                         "capacity_bytes": capacity_bytes,
                         "checked": deep,
@@ -6228,6 +6345,9 @@ struct FitInputs<'a> {
     /// The dedicated cards a device backend places on, and their memory;
     /// empty on the CPU backend.
     cards: &'a [(String, u64)],
+    /// The speech encoder's device bytes: on a card only where the model
+    /// leaves room for them, never in its place.
+    speech: u64,
 }
 
 /// Where a model's bytes go, device by device.
@@ -6249,6 +6369,8 @@ struct FitPlan {
     overflow: u64,
     /// Host memory needed in all.
     memory_needs: u64,
+    /// The speech encoder's bytes a card took; zero when it runs on the CPU.
+    speech_device: u64,
 }
 
 /// Places a model card by card rather than against one pooled number: the
@@ -6269,7 +6391,7 @@ fn fit_plan(inputs: &FitInputs<'_>) -> FitPlan {
     let device_needs = device_weights + kv_device;
     let host_needs = inputs.dense.saturating_sub(device_weights) + kv_host;
     let mut left = device_needs;
-    let placed = inputs
+    let mut placed: Vec<(String, u64, u64)> = inputs
         .cards
         .iter()
         .map(|(name, memory)| {
@@ -6278,7 +6400,15 @@ fn fit_plan(inputs: &FitInputs<'_>) -> FitPlan {
             (name.clone(), *memory, here)
         })
         .collect();
+    let speech_card = placed
+        .iter_mut()
+        .find(|(_, memory, here)| inputs.speech > 0 && memory - *here >= inputs.speech);
+    let speech_device = speech_card.map_or(0, |(_, _, here)| {
+        *here += inputs.speech;
+        inputs.speech
+    });
     FitPlan {
+        speech_device,
         kv_device,
         kv_host,
         device_needs,
@@ -7578,12 +7708,14 @@ fn kv_device_budget(
     wgpu: Option<&engine::backend::VulkanBackend>,
     footprint: Option<&engine::footprint::DeviceFootprint>,
     draft_footprint: Option<&engine::footprint::DeviceFootprint>,
+    speech_device: u64,
 ) -> Option<u64> {
     let wgpu = wgpu?;
     let footprint = footprint?;
-    // A draft model's weights sit on the same card, with the
-    // arena's padding, for the server's life.
-    let draft_weights = draft_footprint.map_or(0, |d| d.weights_device_bytes * 105 / 100);
+    // A draft model's weights and the speech encoder sit on the same card,
+    // with the arena's padding, for the server's life.
+    let draft_weights =
+        draft_footprint.map_or(0, |d| d.weights_device_bytes * 105 / 100) + speech_device;
     let quarter = footprint
         .headroom_on(wgpu.device_in_use())
         .map(|h| h.saturating_sub(draft_weights) * kv_device_share_percent() / 100)?;
@@ -8861,6 +8993,7 @@ mod tests {
             slots: 4,
             host_pool: GB,
             cards: &card,
+            speech: 0,
         };
         let fit = super::fit_plan(&inputs);
         assert_eq!(fit.kv_device, GB, "4 slots × 1/8 G elements × 2 bytes");
@@ -8890,6 +9023,75 @@ mod tests {
         assert_eq!(split.overflow, 0);
         assert_eq!(split.placed[1].2, 2 * GB);
         assert_eq!(split.memory_needs, 2 * GB);
+    }
+
+    /// The speech encoder takes a card only where the model and its KV cache
+    /// leave room for it, and never moves a layer of the model.
+    #[test]
+    fn the_speech_encoder_never_takes_a_layers_place() {
+        const GB: u64 = 1 << 30;
+        let card = [("card".to_string(), 4 * GB)];
+        let inputs = super::FitInputs {
+            dense: 3 * GB,
+            device_weights: 3 * GB,
+            kv_elements: 0,
+            slots: 1,
+            host_pool: GB,
+            cards: &card,
+            speech: GB / 2,
+        };
+        let fit = super::fit_plan(&inputs);
+        assert_eq!(fit.speech_device, GB / 2);
+        assert_eq!(fit.placed, [("card".to_string(), 4 * GB, 3 * GB + GB / 2)]);
+        assert_eq!(fit.overflow, 0);
+        let too_big = super::fit_plan(&super::FitInputs {
+            speech: 2 * GB,
+            ..inputs
+        });
+        assert_eq!(too_big.speech_device, 0);
+        assert_eq!(too_big.placed[0].2, 3 * GB);
+        let overflowing = super::fit_plan(&super::FitInputs {
+            dense: 6 * GB,
+            device_weights: 6 * GB,
+            ..inputs
+        });
+        let without = super::fit_plan(&super::FitInputs {
+            dense: 6 * GB,
+            device_weights: 6 * GB,
+            speech: 0,
+            ..inputs
+        });
+        assert_eq!(overflowing.speech_device, 0);
+        assert_eq!(overflowing, without);
+        let two = [("a".to_string(), 3 * GB), ("b".to_string(), 4 * GB)];
+        let second = super::fit_plan(&super::FitInputs {
+            dense: 4 * GB,
+            device_weights: 4 * GB,
+            cards: &two,
+            ..inputs
+        });
+        assert_eq!(second.speech_device, GB / 2);
+        assert_eq!(second.placed[1].2, GB + GB / 2);
+    }
+
+    /// On the server's device the encoder gets what is left after a draft
+    /// model, the KV cache (its requested context or the pool's floor share)
+    /// and the prefill's scratch.
+    #[test]
+    fn the_speech_encoder_fits_only_in_what_the_chat_model_leaves() {
+        use super::speech_encoder_fits as fits;
+        const GB: u64 = 1 << 30;
+        let half = GB / 2;
+        // A quarter of 8 G for the KV floor and half a G of scratch.
+        assert!(fits(8 * GB, 0, 0, half, 5 * GB + half).is_ok());
+        assert!(fits(8 * GB, 0, 0, half, 5 * GB + half + 1).is_err());
+        // A requested context's cache past the floor comes out first.
+        assert!(fits(8 * GB, 0, 4 * GB, half, 3 * GB + half).is_ok());
+        assert!(fits(8 * GB, 0, 4 * GB, half, 3 * GB + half + 1).is_err());
+        // So does a draft model's weights.
+        assert!(fits(8 * GB, 4 * GB, 0, half, 2 * GB + half).is_ok());
+        assert!(fits(8 * GB, 4 * GB, 0, half, 3 * GB).is_err());
+        assert!(fits(0, 0, 0, half, 1).is_err());
     }
 
     /// The tiers below a context step down by halves and the halfway points

@@ -30,7 +30,7 @@ pub mod whisper;
 
 use crate::engine::audio::meta;
 use crate::engine::backend::Backend;
-use crate::engine::loader::LoadedModel;
+use crate::engine::loader::{LoadedModel, QuantMatrix};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -91,6 +91,16 @@ pub trait Recognizer: Send + Sync {
     /// The codes of the languages it hears.
     fn languages(&self) -> Vec<String>;
 
+    /// The weights of the encoder and of what reads its output once a
+    /// window: what runs on the encoder's backend.
+    fn encoder_matrices(&self) -> Vec<&QuantMatrix>;
+
+    /// What the encoder holds besides its weights while it encodes.
+    fn encoder_working_bytes(&self) -> u64;
+
+    /// Encodes on `backend` from now on; the rest stays where it was loaded.
+    fn run_encoder_on(&mut self, backend: Arc<dyn Backend>);
+
     /// The text of `audio`, mono at [`wav::SAMPLE_RATE`].
     fn transcribe(&self, audio: &[f32], options: &Options) -> Result<Transcript>;
 }
@@ -110,6 +120,37 @@ pub fn load(path: &Path, backend: Arc<dyn Backend>) -> Result<Box<dyn Recognizer
             path.display(),
             whisper::ARCH
         ),
+    }
+}
+
+/// What a device running a recognizer's encoder holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncoderFootprint {
+    pub weights: u64,
+    pub working: u64,
+    /// The weights' `ggml_type`s, each once.
+    pub types: Vec<u32>,
+}
+
+impl EncoderFootprint {
+    pub fn of(recognizer: &dyn Recognizer) -> Self {
+        let matrices = recognizer.encoder_matrices();
+        let mut types: Vec<u32> = matrices.iter().map(|m| m.ggml_type()).collect();
+        types.sort_unstable();
+        types.dedup();
+        Self {
+            weights: matrices
+                .iter()
+                .map(|m| (m.row_bytes() * m.out_dim) as u64)
+                .sum(),
+            working: recognizer.encoder_working_bytes(),
+            types,
+        }
+    }
+
+    /// Device bytes in all, the weights with the arena's padding.
+    pub fn device_bytes(&self) -> u64 {
+        self.weights * 105 / 100 + self.working
     }
 }
 
@@ -135,6 +176,14 @@ impl Served {
 
     pub fn family(&self) -> &'static str {
         self.recognizer.family()
+    }
+
+    pub fn encoder_footprint(&self) -> EncoderFootprint {
+        EncoderFootprint::of(self.recognizer.as_ref())
+    }
+
+    pub fn run_encoder_on(&mut self, backend: Arc<dyn Backend>) {
+        self.recognizer.run_encoder_on(backend);
     }
 
     pub fn languages(&self) -> Vec<String> {

@@ -22,6 +22,8 @@
 //! frames; its output head is the token embedding. It writes greedily
 //! from `<|startoftranscript|> <|lang|> <|transcribe|> <|notimestamps|>`,
 //! the language detected from the first window unless one is given.
+//! The encoder and the cross-attention keys and values it feeds may run on
+//! a device; the decoder's one-row steps stay where the model was loaded.
 //! Longer sound is cut into back-to-back thirty-second windows; a window
 //! the model calls silent (`<|nospeech|>`) is not decoded.
 
@@ -62,6 +64,7 @@ struct Ids {
 
 pub struct Whisper {
     backend: Arc<dyn Backend>,
+    encoder_backend: Arc<dyn Backend>,
     tokenizer: Tokenizer,
     encoder: AudioEncoder,
     dim: usize,
@@ -152,6 +155,7 @@ impl Whisper {
             ids,
             text_ctx,
             tokenizer,
+            encoder_backend: backend.clone(),
             backend,
         })
     }
@@ -223,7 +227,7 @@ impl Whisper {
         full_windows: bool,
         timings: &mut Timings,
     ) -> Result<(String, String, f32)> {
-        let backend = self.backend.as_ref();
+        let backend = self.encoder_backend.as_ref();
         let n = self.encoder.positions_for(audio.len(), full_windows);
         let enc = self.encoder.encode(backend, audio, n, timings);
         let started = Instant::now();
@@ -325,6 +329,24 @@ impl Recognizer for Whisper {
 
     fn languages(&self) -> Vec<String> {
         self.ids.languages.iter().map(|(c, _)| c.clone()).collect()
+    }
+
+    fn encoder_matrices(&self) -> Vec<&QuantMatrix> {
+        let mut m = self.encoder.matrices();
+        m.extend(
+            self.blocks
+                .iter()
+                .flat_map(|b| [&b.cross.k.w, &b.cross.v.w]),
+        );
+        m
+    }
+
+    fn encoder_working_bytes(&self) -> u64 {
+        self.encoder.working_bytes()
+    }
+
+    fn run_encoder_on(&mut self, backend: Arc<dyn Backend>) {
+        self.encoder_backend = backend;
     }
 
     fn transcribe(&self, audio: &[f32], options: &Options) -> Result<Transcript> {
