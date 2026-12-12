@@ -1426,6 +1426,10 @@ pub struct VulkanBackend {
     /// (`vulkan_shaders::shader_source_q6k_i8_tokens`).
     mmq_q6k_narrow_pipeline: Option<wgpu::ComputePipeline>,
     mmq_q6k_pipeline: Option<wgpu::ComputePipeline>,
+    /// The token tile [`Self::mmq_q6k_pipeline`] was built at — the
+    /// widest that fits the device's workgroup storage
+    /// (`vulkan_shaders::mmq_q6k_tile_tokens`).
+    mmq_q6k_tile_tokens: u32,
     mmq_q6k_wide_pipeline: Option<wgpu::ComputePipeline>,
     mmq_q6k_mid_pipeline: Option<wgpu::ComputePipeline>,
     /// The byte-unpacked wide kernels
@@ -6033,8 +6037,15 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         // that one projection on the float kernel.
         let mmq_q6k =
             prefill_mmq && crate::engine::env::flag_on_unless_disabled("ORANGU_PREFILL_MMQ_Q6K");
-        let mmq_q6k_pipeline =
-            mmq_q6k.then(|| build_mmq_pipeline(vulkan_shaders::shader_source_mmq_q6k()));
+        // Its token tile is the widest the device's workgroup storage
+        // holds: the full tile is over the 32 KiB some devices allow.
+        let mmq_q6k_tile_tokens =
+            vulkan_shaders::mmq_q6k_tile_tokens(device.limits().max_compute_workgroup_storage_size);
+        let mmq_q6k_pipeline = mmq_q6k_tile_tokens
+            .filter(|_| mmq_q6k)
+            .map(|tokens| build_mmq_pipeline(vulkan_shaders::shader_source_mmq_q6k(tokens)));
+        let mmq_q6k_tile_tokens =
+            mmq_q6k_tile_tokens.unwrap_or(vulkan_shaders::MMQ_Q6K_TILE_TOKENS);
         let mmq_q6k_narrow_pipeline =
             (mmq_q6k && supports_subgroup && *Q4K_I8_TOKENS >= 2).then(|| {
                 build_mmq_pipeline(vulkan_shaders::shader_source_q6k_i8_tokens(
@@ -6666,6 +6677,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             mmq_q4k_wide_pipeline,
             mmq_q4k_mid_pipeline,
             mmq_q6k_pipeline,
+            mmq_q6k_tile_tokens,
             mmq_q6k_wide_pipeline,
             mmq_q6k_mid_pipeline,
             mmq_bytes_pipelines: mmq_wide.then(|| Mutex::new(HashMap::new())),
@@ -12255,8 +12267,10 @@ pub enum MmqKernel {
 }
 
 impl MmqKernel {
-    /// The output tile one workgroup computes, `(rows, tokens)`.
-    fn tile(self) -> (u32, u32) {
+    /// The output tile one workgroup computes, `(rows, tokens)`, on a
+    /// device whose `Q6_K` token tile is `q6k_tile_tokens`
+    /// ([`VulkanBackend::mmq_tile`]).
+    fn tile(self, q6k_tile_tokens: u32) -> (u32, u32) {
         match self {
             MmqKernel::Q4k => (
                 vulkan_shaders::MMQ_TILE_ROWS,
@@ -12272,10 +12286,7 @@ impl MmqKernel {
             ),
             MmqKernel::Q4kShort { rows } => (8 * rows, *Q4K_I8_TOKENS as u32),
             MmqKernel::Q6kNarrow => (*Q6K_I8_TOKENS_ROWS as u32, *Q4K_I8_TOKENS as u32),
-            MmqKernel::Q6k => (
-                vulkan_shaders::MMQ_TILE_ROWS,
-                vulkan_shaders::MMQ_Q6K_TILE_TOKENS,
-            ),
+            MmqKernel::Q6k => (vulkan_shaders::MMQ_TILE_ROWS, q6k_tile_tokens),
             MmqKernel::Q6kWide => (
                 vulkan_shaders::MMQ_WIDE_TILE_ROWS,
                 vulkan_shaders::MMQ_WIDE_TILE_TOKENS,
@@ -12663,10 +12674,10 @@ impl VulkanBackend {
         // probe.
         let rows_pinned = mmq_rows_pinned();
         for (kernel, min) in [(wide, 2 * floor), (mid, floor)] {
-            if rows_pinned != 0 && kernel.tile().0 != rows_pinned {
+            if rows_pinned != 0 && self.mmq_tile(kernel).0 != rows_pinned {
                 continue;
             }
-            let (rows, full) = kernel.tile();
+            let (rows, full) = self.mmq_tile(kernel);
             let workgroups = (w.out_dim / rows as usize) * n_tokens.div_ceil(toks as usize);
             if w.out_dim.is_multiple_of(rows as usize)
                 && workgroups >= min
@@ -12697,6 +12708,12 @@ impl VulkanBackend {
             return Some(MmqKernel::Q6kNarrow);
         }
         narrow.filter(|k| self.mmq_pipeline(*k).is_some())
+    }
+
+    /// The output tile one workgroup of `kernel` computes on this device,
+    /// `(rows, tokens)`.
+    fn mmq_tile(&self, kernel: MmqKernel) -> (u32, u32) {
+        kernel.tile(self.mmq_q6k_tile_tokens)
     }
 
     /// The pipeline of an integer-dot kernel. A `wgpu` pipeline is a
@@ -13032,7 +13049,7 @@ impl VulkanBackend {
         let mut tables: Vec<Vec<u32>> = Vec::with_capacity(ops.len());
         let mut grids: Vec<(u32, u32, u32)> = Vec::with_capacity(ops.len());
         for (op, kernel) in ops.iter().zip(&kernels) {
-            let (rows, toks) = kernel.tile();
+            let (rows, toks) = self.mmq_tile(*kernel);
             let toks = toks as usize;
             let n_tiles: usize = groups.iter().map(|(_, t)| t.len().div_ceil(toks)).sum();
             let mut entries: Vec<u32> = Vec::with_capacity(n_tiles * 8);
@@ -14338,7 +14355,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let kernel = self
             .mmq_kernel_for(w, entry.n_tokens)
             .expect("mmq_for admitted the op");
-        let (rows, toks) = kernel.tile();
+        let (rows, toks) = self.mmq_tile(kernel);
         let grid = if matches!(
             kernel,
             MmqKernel::Q4kNarrow | MmqKernel::Q4kShort { .. } | MmqKernel::Q6kNarrow

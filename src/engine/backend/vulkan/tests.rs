@@ -16452,6 +16452,10 @@ fn mmq_q4k_gemm_matches_the_cpu_product() {
         (crate::engine::quant::GGML_TYPE_Q6_K, 1536, 256, 13),
         (crate::engine::quant::GGML_TYPE_Q6_K, 2304, 1024, 31),
         (crate::engine::quant::GGML_TYPE_Q6_K, 6144, 1536, 9),
+        // `Q6_K`'s own 64-row tile: too few rows for the tall ones, too
+        // many tokens for the multi-position form, and a partial token
+        // tile at whichever width the device's workgroup storage holds.
+        (crate::engine::quant::GGML_TYPE_Q6_K, 1536, 256, 70),
     ] {
         let mut bytes = Vec::new();
         let (_, block_elems) =

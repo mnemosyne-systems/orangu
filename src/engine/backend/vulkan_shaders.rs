@@ -6963,6 +6963,28 @@ const MMQ_THREAD_ROWS: u32 = 8;
 pub const MMQ_Q4K_TILE_TOKENS: u32 = 32;
 pub const MMQ_Q6K_TILE_TOKENS: u32 = 64;
 
+/// Bytes of workgroup storage [`shader_source_mmq_q6k`] declares at a
+/// token tile of `tile_tokens`: the unpacked rows, the tokens and the
+/// scales.
+pub fn mmq_q6k_workgroup_bytes(tile_tokens: u32) -> u32 {
+    MMQ_TILE_ROWS * 17 * 16 + tile_tokens * 25 * 16 + MMQ_TILE_ROWS * 17 * 4
+}
+
+/// The `Q6_K` kernel's token tile on a device allowing `lds_limit` bytes
+/// of workgroup storage: the lower of [`MMQ_Q6K_TILE_TOKENS`] and the
+/// widest tile that fits, halving down to 16 (one token per thread
+/// column). `None` where not even that fits.
+pub fn mmq_q6k_tile_tokens(lds_limit: u32) -> Option<u32> {
+    let mut tokens = MMQ_Q6K_TILE_TOKENS;
+    while mmq_q6k_workgroup_bytes(tokens) > lds_limit {
+        if tokens == 16 {
+            return None;
+        }
+        tokens /= 2;
+    }
+    Some(tokens)
+}
+
 /// The widest token tile any integer-dot kernel stages — what the q8
 /// activation buffer is padded to.
 pub const MMQ_MAX_TILE_TOKENS: u32 = MMQ_WIDE_TILE_TOKENS;
@@ -8614,15 +8636,17 @@ pub fn mmq_wide_bytes_types() -> &'static [u32] {
 /// The scale table holds `d·sc` per sixteen values, at a row stride of 17
 /// floats, and the unpacked rows at a stride of 17 `vec4` — both so the
 /// lanes' reads spread across the banks, as in the `Q4_K` kernel. Shared
-/// memory: 17.4 KiB of rows, 25.6 KiB of tokens, 4.3 KiB of scales.
+/// memory: 17.4 KiB of rows, 4.3 KiB of scales, and 400 bytes a token of
+/// the `tile_tokens` tile ([`mmq_q6k_workgroup_bytes`]; 25.6 KiB at 64).
 ///
 /// Shapes: `in_dim` a multiple of 256, `out_dim` of `MMQ_TILE_ROWS`, any
-/// `n_tokens`. Bindings as the `Q4_K` kernel's, with the weights as
-/// `array<u32>`.
-pub fn shader_source_mmq_q6k() -> String {
+/// `n_tokens`; `tile_tokens` a multiple of 16 (see
+/// [`mmq_q6k_tile_tokens`]). Bindings as the `Q4_K` kernel's, with the
+/// weights as `array<u32>`.
+pub fn shader_source_mmq_q6k(tile_tokens: u32) -> String {
+    assert!(tile_tokens >= 16 && tile_tokens.is_multiple_of(16));
     let tr = MMQ_THREAD_ROWS as usize;
-    let tt = (MMQ_Q6K_TILE_TOKENS / 16) as usize;
-    let tile_tokens = MMQ_Q6K_TILE_TOKENS;
+    let tt = (tile_tokens / 16) as usize;
     let mut src = String::new();
     src.push_str(&format!(
         r#"
@@ -18234,6 +18258,26 @@ mod sampling_lds_tests {
             .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
             .map(|(_, v)| layouter[v.ty].size)
             .sum()
+    }
+
+    /// The `Q6_K` integer-dot GEMM is built at device creation at the
+    /// widest token tile the device's limit holds: the full tile on a
+    /// 64 KiB device, a narrower one on a 32 KiB one, none below its
+    /// floor — and the size it is chosen by is the size it declares.
+    #[test]
+    fn the_q6k_gemm_tile_fits_the_device_limit() {
+        assert_eq!(mmq_q6k_tile_tokens(64 * 1024), Some(MMQ_Q6K_TILE_TOKENS));
+        assert_eq!(mmq_q6k_tile_tokens(LDS_32K), Some(16));
+        assert_eq!(mmq_q6k_tile_tokens(16 * 1024), None);
+        for tokens in [16, 32, 64] {
+            assert_eq!(
+                workgroup_bytes(&shader_source_mmq_q6k(tokens)),
+                mmq_q6k_workgroup_bytes(tokens),
+                "tile of {tokens} tokens"
+            );
+        }
+        let tokens = mmq_q6k_tile_tokens(LDS_32K).expect("fits");
+        assert!(workgroup_bytes(&shader_source_mmq_q6k(tokens)) <= LDS_32K);
     }
 
     /// These kernels are built at device creation on every backend, with
