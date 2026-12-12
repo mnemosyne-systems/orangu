@@ -224,6 +224,7 @@ Only `models` is required.
 | `role` | No | Role the server is tuned for: `all`, `code`, `review`, `explorer`, `embedding`, `image`, `video`, or `audio`. Read only under `--daemon`; otherwise the command-line flag (or `all`) decides. An image model is always served as `image`, a video model as `video`, a speech model as `audio` |
 | `slots` | No | Concurrent requests, each with its own KV cache. Defaults to `8` for `embedding` and `1` for every other role; must be at least `1` |
 | `context_shift` | No | `yes` drops a conversation's oldest tokens when it outgrows the context window, instead of refusing or stopping. Defaults to `no`. `context_keep` (default `0`) and `context_shift_drop` (default `0.5`) shape it. See the server chapter's *Context shift*. |
+| `context_compaction` | No | `on` summarizes the oldest messages of a chat conversation that outgrows the context window, for requests that do not set `context_compaction` themselves. Defaults to `off`. See the server chapter's *Context compaction*. |
 | `queue_limit` | No | Requests allowed to wait for a slot before the server answers `503`. Defaults to `0`, unbounded |
 | `context` | No | Context, in tokens, one request must be able to hold on the device. Unset, every layer goes to the card when it fits and the context is what is left, unless that is under 2048 tokens; set, layers move to the host until the card has room for this much KV cache. Must be at least `1` |
 | `api_key` | No | Bearer token every API request must carry. Unset leaves the server open. `ORANGU_API_KEY` takes precedence |

@@ -129,6 +129,10 @@ pub struct PromptFields {
     /// "skills": [{"type": "custom", "skill_id": …, "version": …}]}`.
     #[serde(default)]
     container: Option<Value>,
+    /// `"auto"` summarizes the oldest messages of a conversation that
+    /// outgrows the context, and `"off"` refuses it — see `http::compaction`.
+    #[serde(default)]
+    context_compaction: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1342,6 +1346,19 @@ async fn render_turn(
     prompt: &Prompt,
     first: bool,
 ) -> Result<RenderedChat, Box<Response>> {
+    match render_messages(state, prompt, &prompt.chat, first).await {
+        Ok(rendered) => Ok(rendered),
+        Err(rejection) => Err(Box::new(rewrap(*rejection).await)),
+    }
+}
+
+/// `messages` rendered as `prompt`'s turn, a rejection still plain text.
+async fn render_messages(
+    state: &AppState,
+    prompt: &Prompt,
+    messages: &[ChatMessage],
+    first: bool,
+) -> Result<RenderedChat, Box<Response>> {
     let options = RenderOptions {
         reasoning: reasoning_for(state, prompt.role, &prompt.fields),
         continue_from: if first {
@@ -1355,16 +1372,45 @@ async fn render_turn(
             None
         },
     };
-    match render_chat(
+    render_chat(state, prompt.role, messages, prompt.tools.as_ref(), options).await
+}
+
+/// [`render_turn`], with the conversation compacted to fit when the request
+/// asks for it — see `http::compaction`. A compacted conversation replaces
+/// `prompt.chat`, so later turns of the same reply go on from it.
+async fn render_fitted(
+    state: &AppState,
+    prompt: &mut Prompt,
+    first: bool,
+    max_tokens: usize,
+) -> Result<RenderedChat, Box<Response>> {
+    let compacting =
+        match crate::http::compaction::requested(prompt.fields.context_compaction.as_ref()) {
+            Ok(on) => on,
+            Err(message) => return Err(Box::new(error_response(StatusCode::BAD_REQUEST, message))),
+        };
+    if !compacting {
+        return render_turn(state, prompt, first).await;
+    }
+    let shown: &Prompt = prompt;
+    let fitted = crate::http::compaction::fit(
         state,
-        prompt.role,
-        &prompt.chat,
-        prompt.tools.as_ref(),
-        options,
+        shown.role,
+        &shown.chat,
+        shown.tools.as_ref(),
+        max_tokens,
+        |messages: Vec<ChatMessage>| -> crate::http::compaction::Rendering<'_> {
+            Box::pin(async move { render_messages(state, shown, &messages, first).await })
+        },
     )
-    .await
-    {
-        Ok(rendered) => Ok(rendered),
+    .await;
+    match fitted {
+        Ok((rendered, compacted)) => {
+            if let Some(chat) = compacted {
+                prompt.chat = chat;
+            }
+            Ok(rendered)
+        }
         Err(rejection) => Err(Box::new(rewrap(*rejection).await)),
     }
 }
@@ -1412,8 +1458,9 @@ pub(crate) async fn start(
     if let Some(rejection) = reject_unknown_slot(state, req.id_slot) {
         return Err(Box::new(rewrap(rejection).await));
     }
-    let prompt = prepare(state, headers, req.prompt, true).await?;
-    let first = render_turn(state, &prompt, true).await?;
+    let mut prompt = prepare(state, headers, req.prompt, true).await?;
+    let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let first = render_fitted(state, &mut prompt, true, max_tokens).await?;
     if let Some(rejection) = crate::http::reject_oversized_context(state, first.tokens.len()) {
         return Err(Box::new(rewrap(rejection).await));
     }
@@ -1437,7 +1484,7 @@ pub(crate) async fn start(
         prompt,
         first,
         sampling,
-        max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        max_tokens,
         stop_sequences: req.stop_sequences,
         cache_prompt: req.cache_prompt,
         id_slot: req.id_slot,
@@ -2046,7 +2093,8 @@ async fn drive_turns(
                 ..Default::default()
             });
         }
-        rendered = render_turn(state, &prepared.prompt, false).await?;
+        let max_tokens = prepared.max_tokens;
+        rendered = render_fitted(state, &mut prepared.prompt, false, max_tokens).await?;
         if let Some(rejection) = crate::http::reject_oversized_context(state, rendered.tokens.len())
         {
             return Err(Box::new(rewrap(rejection).await));

@@ -3105,6 +3105,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         );
     }
     engine::generate::set_kv_device_token_ceiling(kv_ceiling);
+    http::compaction::set_default(conf.context_compaction);
 
     if engine::kv_pool::paged_kv_enabled() && !paged_supported {
         log::info!(

@@ -768,6 +768,10 @@ pub struct ChatCompletionRequest {
     /// reprefilling on a stranger's. See `engine::generate::GenerateRequest`.
     #[serde(default)]
     id_slot: Option<usize>,
+    /// `"auto"` summarizes the oldest messages of a conversation that
+    /// outgrows the context, and `"off"` refuses it — see `http::compaction`.
+    #[serde(default)]
+    context_compaction: Option<serde_json::Value>,
     /// llama.cpp's field: attach a `timings` object to every streamed chunk,
     /// not only the last one. A client showing a live decode rate has no
     /// other honest source for it.
@@ -1547,23 +1551,35 @@ pub async fn chat_completions(
             crate::engine::tool_learn::CallGrammar::build(template, tools, start)
         })
         .map(Arc::new);
+    let max_tokens = req
+        .max_tokens
+        .or(req.max_completion_tokens)
+        .unwrap_or(DEFAULT_MAX_TOKENS);
+    let compacting = match crate::http::compaction::requested(req.context_compaction.as_ref()) {
+        Ok(on) => on,
+        Err(message) => return invalid_request(message),
+    };
+    let options = || RenderOptions {
+        reasoning,
+        suffix: prefix.as_deref(),
+        ..Default::default()
+    };
+    let rendered = if compacting {
+        let (shared, options) = (&*state, &options);
+        let render = |messages: Vec<ChatMessage>| -> crate::http::compaction::Rendering<'_> {
+            Box::pin(async move { render_chat(shared, role, &messages, tools, options()).await })
+        };
+        crate::http::compaction::fit(&state, role, &req.messages, tools, max_tokens, render)
+            .await
+            .map(|(rendered, _)| rendered)
+    } else {
+        render_chat(&state, role, &req.messages, tools, options()).await
+    };
     let RenderedChat {
         tokens,
         cache_point,
         shared_point,
-    } = match render_chat(
-        &state,
-        role,
-        &req.messages,
-        tools,
-        RenderOptions {
-            reasoning,
-            suffix: prefix.as_deref(),
-            ..Default::default()
-        },
-    )
-    .await
-    {
+    } = match rendered {
         Ok(rendered) => rendered,
         Err(rejection) => return *rejection,
     };
@@ -1582,10 +1598,6 @@ pub async fn chat_completions(
             logit_bias: bias,
         },
     );
-    let max_tokens = req
-        .max_tokens
-        .or(req.max_completion_tokens)
-        .unwrap_or(DEFAULT_MAX_TOKENS);
     let json_schema = match response_schema(req.response_format.as_ref()) {
         Ok(schema) => schema,
         Err(rejection) => return *rejection,

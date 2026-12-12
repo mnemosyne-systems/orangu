@@ -359,6 +359,7 @@ pub fn bundled_configuration(
         // not a decision it can make.
         queue_limit: 0,
         context_shift: None,
+        context_compaction: false,
         context: None,
         // A bundle carries one model. Pairing it with a draft would mean
         // embedding a second, which is a different product decision than
@@ -802,6 +803,10 @@ pub struct ServerConfiguration {
     /// `context_shift_drop`: what to do when a conversation outgrows the
     /// context window. `None` refuses or stops, as it does unset.
     pub context_shift: Option<crate::engine::context_shift::ContextShift>,
+    /// `[orangu-server].context_compaction`: whether a chat request that
+    /// does not say is compacted when its conversation outgrows the context
+    /// window — see `http::compaction`. Off unset.
+    pub context_compaction: bool,
     /// `[orangu-server].context`: the context, in tokens, one request must
     /// be able to hold on the device. Unset, the model's layers all go to
     /// the card when they fit and the context is whatever the card has
@@ -1524,6 +1529,10 @@ pub fn load_server_configuration(
     };
 
     let context_shift = parse_context_shift(&section)?;
+    let context_compaction = match section.get("context_compaction") {
+        Some(value) => parse_bool(SERVER_SECTION, "context_compaction", value)?,
+        None => false,
+    };
 
     let context = match section.get("context") {
         Some(value) => {
@@ -1881,6 +1890,7 @@ pub fn load_server_configuration(
         read_size,
         queue_limit,
         context_shift,
+        context_compaction,
         context,
         draft_model,
         draft_tokens,
@@ -3897,6 +3907,32 @@ mod tests {
         ] {
             assert!(load(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn loads_the_context_compaction_key() {
+        let load = |extra: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(file, "[orangu-server]\nmodels = /srv/models\n{extra}").unwrap();
+            load_server_configuration(file.path(), None, false)
+        };
+        assert!(!load("").unwrap().context_compaction);
+        assert!(
+            !load("context_compaction = off\n")
+                .unwrap()
+                .context_compaction
+        );
+        assert!(
+            load("context_compaction = on\n")
+                .unwrap()
+                .context_compaction
+        );
+        assert!(
+            load("context_compaction = yes\n")
+                .unwrap()
+                .context_compaction
+        );
+        assert!(load("context_compaction = sometimes\n").is_err());
     }
 
     /// One device runs the model unless something says otherwise — a config

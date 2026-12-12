@@ -1775,6 +1775,10 @@ https://…` and `TLS Yes`, and a certificate that will not load is a
   how many of the first tokens always stay (default `0`, which keeps the first
   token only), and `context_shift_drop` is the share of the rest one step drops
   (default `0.5`).
+- `context_compaction` — `on` summarizes the oldest messages of a
+  `/v1/chat/completions` or `/v1/messages` conversation that outgrows the
+  context window, for every request that does not set `context_compaction`
+  itself (default `off`; see **Context compaction** below).
 - `queue_limit` — how many requests may **wait** for a slot before the server
   starts refusing (default `16`; `0` is unbounded). Beyond the limit a request is
   answered immediately with `503 Service Unavailable` and `Retry-After: 1`
@@ -2070,6 +2074,7 @@ shown.
 | `context_shift`         | `no`                                       | drop the oldest tokens when a conversation outgrows the window, instead of refusing or stopping |
 | `context_keep`          | `0`                                        | first tokens a context shift always keeps; at least the first token, at most half the window |
 | `context_shift_drop`    | `0.5`                                      | share of the tokens after those that one step of a context shift drops, above `0`, up to `1` |
+| `context_compaction`    | `off`                                      | summarize a chat conversation's oldest messages when it outgrows the window, for requests that do not set `context_compaction` themselves |
 | `queue_limit`           | `16`                                       | requests allowed to wait for a slot before `503`; `0` is unbounded                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `context`               | —                                          | tokens one request must fit on the device; when the card cannot hold that much KV cache beside the weights, the largest context tier below it that fits is served instead, with every layer on the card, and `/props` reports it under `context_tier`                                                                                                                                                                                                                                                |
 | `api_key`               | —                                          | bearer token every request must carry; unset leaves the server open                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -2300,6 +2305,59 @@ does not do it.
 A reply reports what was dropped, as `context_dropped_tokens` in `usage` and
 `timings`, and the log has a line for each shift. `prompt_tokens` counts what was
 left of the prompt after the cut, and the two together are what the client sent.
+
+### Context compaction
+
+A client of `/v1/chat/completions` or `/v1/messages` sends its whole
+conversation on every turn. When that conversation outgrows the context window
+it is refused with a `400`, and a client that cannot shorten its own history has
+to start over. With compaction, the server shortens it instead: the model
+summarizes the oldest messages, the summary is added to the system message, and
+the turn runs on the summary and the last exchanges, which stay word for word.
+
+A request asks for it with `context_compaction`:
+
+```json
+{"messages": [...], "context_compaction": "auto"}
+```
+
+`"auto"` (or `true`) compacts when needed and `"off"` (or `false`) never does.
+A request that leaves the field out follows the server's setting, which is off
+unless the configuration turns it on:
+
+```ini
+[orangu-server]
+context_compaction = on
+```
+
+**When it happens.** The conversation is compacted when its prompt leaves the
+answer less room than `max_tokens` asks for, up to a quarter of the window. The
+window is the model's context length, or the device's room for one request where
+that is less. The verbatim tail starts at a user turn and takes up to a quarter
+of the window. Everything before it is summarized, without its pictures, in as
+few requests as fit, and a single message too long to summarize is replaced by
+a note that it was there. When nothing older than the last user turn is left to
+summarize and the prompt still does not fit, the request is refused as it would
+be without compaction.
+
+**Across turns, the summary is reused.** The server remembers each summary under
+the exact messages it replaces (the leading system messages and the
+conversation up to that point). The client goes on sending its whole history;
+the next turn finds the same summary and renders the same shortened prompt, so
+that prompt is served from the cache and only the new messages are read. A new
+summary is written only when the shortened conversation outgrows the window in
+turn. The server keeps the most recently used 256 summaries in memory; after a
+restart, a conversation is summarized once more.
+
+**What a summary loses.** A summary keeps what the model judges is still needed
+(requests, facts, names, numbers, decisions, code and file names, open
+questions), but it is the model's own wording, and details it leaves out are
+gone for the rest of the conversation. Writing it is a generation, which takes
+time when it happens. Clients that manage their own history, as `orangu` does,
+do not need this. Where both are on, compaction applies first, and a context
+shift (see **Context shift**) handles only what still does not fit.
+
+The log has a line for each summary written.
 
 ### Your own fine-tune: `text_lora`
 

@@ -21,6 +21,7 @@
 pub mod anthropic;
 pub mod audio;
 mod chat_choice;
+pub mod compaction;
 pub mod images;
 pub mod infill;
 pub mod native;
