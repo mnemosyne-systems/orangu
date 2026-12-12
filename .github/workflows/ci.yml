@@ -178,6 +178,153 @@ jobs:
           fi
           rm -f probe.log
 
+  # The Vulkan backend's tests on a real Vulkan device. A hosted runner has
+  # no GPU, so `test` above skips every test that needs one. Mesa's lavapipe
+  # is a Vulkan driver that runs on the CPU: slow, but a conformant device,
+  # so every kernel is built by a real driver and every GPU result is
+  # checked against the CPU's. `ORANGU_TEST_DEVICE` names it, because a
+  # software device is never chosen on its own.
+  vulkan:
+    name: vulkan (lavapipe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: vulkan
+      - name: Show the device
+        run: vulkaninfo --summary
+      - name: Run the Vulkan backend's tests on lavapipe
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          ORANGU_TEST_DEVICE: llvmpipe
+        run: cargo test --lib engine::backend::vulkan
+
+  # The CUDA backend compiles its kernels with NVRTC when it starts. A hosted
+  # runner has no NVIDIA GPU, but a compile needs none: this installs each
+  # supported toolkit's NVRTC, without the development symlink a user's
+  # runtime-only install also lacks, and compiles every kernel through the
+  # loader the backend uses.
+  build-cuda:
+    name: cuda (${{ matrix.cuda }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ['12.9.1', '13.2.0']
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ matrix.cuda }}
+          sub-packages: '["nvcc", "cudart", "nvrtc"]'
+          method: 'network'
+      - name: Show the toolkit
+        run: nvcc --version
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cuda
+      - name: Compile every CUDA kernel with NVRTC
+        run: cargo test --lib engine::backend::nvrtc -- --ignored --nocapture
+
+  # A statically linked build against musl, the libc of Alpine and of a
+  # binary that runs on any Linux. Only that it builds and links: the test
+  # suite runs against glibc in `test`.
+  musl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+      - name: Build every binary for musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --locked --target x86_64-unknown-linux-musl --bins
+
+  # Miri runs the tests of the modules whose `unsafe` is plain Rust, and
+  # reports undefined behaviour a test passing natively can hide: an
+  # out-of-bounds pointer, a read of uninitialised memory, a shared page in
+  # `kv_pool` aliased against the rules its `unsafe impl Sync` relies on.
+  # Twice: once with the baseline x86-64 features, which takes the portable
+  # paths, and once with AVX2 and FMA, which takes the SIMD kernels.
+  miri:
+    name: miri (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [baseline, avx2]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-${{ matrix.features }}
+      - name: Run the unsafe modules' tests under Miri
+        env:
+          # Isolation off for the tests that read files; leaks ignored because
+          # rayon's worker threads outlive a test, which Miri otherwise
+          # refuses, and a leak is not undefined behaviour.
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
+          RUSTFLAGS: ${{ matrix.features == 'avx2' && '-C target-feature=+avx2,+fma,+ssse3,+sse4.1' || '' }}
+        run: |
+          cargo miri setup
+          cargo miri test --lib -- \
+            engine::kv_pool:: engine::vecdot:: engine::tensor:: dequantize::
+
+  # AddressSanitizer over the `unsafe` Miri cannot run: memory maps, file
+  # reads into raw buffers and calls into the C library. Reports a
+  # use-after-free or an out-of-bounds access where the native run would
+  # only, perhaps, crash. The standard library is rebuilt with the same
+  # flag (`-Zbuild-std`), as a sanitizer must cover every crate it links.
+  sanitizer:
+    name: address sanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: asan
+      - name: Run the unsafe modules' tests with AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          cargo test -Zbuild-std --lib --target x86_64-unknown-linux-gnu -- \
+            engine::kv_pool:: engine::vecdot:: engine::tensor:: dequantize:: \
+            engine::page_cache:: engine::loader:: engine::expert_read:: os:: hardware::
+
   # The Emacs package, compiled the way a release compiles it (a warning is
   # an error) and tested, on the oldest Emacs it supports, on the one
   # ubuntu-latest has for the release job, and on the newest. Otherwise a

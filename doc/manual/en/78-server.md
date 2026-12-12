@@ -4614,9 +4614,15 @@ which is why `matmul_matches_cpu_backend_for_iq1_m` exists rather than being
 folded into a generic sweep.
 
 `cudarc` and the resolved `opencl3` version both dlopen their vendor
-library (`libcuda.so`/`libnvrtc.so`, `libOpenCL.so`) at runtime and return
-a real error if it can't be found, so `cuda`/`opencl` are always compiled
-in — nothing extra is needed to *build* `orangu-server`. `cubecl-hip-sys`
+library (`libcuda.so`, `libOpenCL.so`) at runtime and return a real error
+if it can't be found, so `cuda`/`opencl` are always compiled in — nothing
+extra is needed to *build* `orangu-server`. NVRTC, which compiles the CUDA
+kernels at startup, is opened by `engine::backend::nvrtc` from whichever
+toolkit is installed — CUDA 13, 12 or 11 — by its versioned library name
+(`libnvrtc.so.13`, `libnvrtc.so.12`, `libnvrtc.so.11.2`, or
+`nvrtc64_*.dll`), so a runtime-only install without the unversioned
+`libnvrtc.so` is found too. It looks on the loader's own search path first,
+then under `CUDA_PATH`/`CUDA_HOME`, then `/usr/local/cuda`. `cubecl-hip-sys`
 (ROCm's underlying bindings) is different: it directly links
 `-lamdhip64 -lhiprtc` at *build* time whenever its build script finds a
 ROCm install, which would break a plain build on a machine without ROCm —

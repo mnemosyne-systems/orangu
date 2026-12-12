@@ -47,6 +47,7 @@ pub mod cuda;
 pub mod device;
 pub mod metal;
 pub mod multi;
+pub mod nvrtc;
 pub mod opencl;
 pub mod probe_blocks;
 pub mod rknpu;

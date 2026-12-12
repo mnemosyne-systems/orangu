@@ -13,10 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! CUDA backend, via `cudarc`'s driver-API + NVRTC bindings (dlopens
-//! `libcuda.so`/`libnvrtc.so` at runtime — no CUDA toolkit needed to
-//! *build* orangu-server, only to *run* it with GPU acceleration on a
-//! machine with an NVIDIA driver installed). Structurally mirrors
+//! CUDA backend, via `cudarc`'s driver-API bindings and the NVRTC of
+//! whichever CUDA toolkit is installed (see `super::nvrtc`), both opened at
+//! runtime — no CUDA toolkit needed to *build* orangu-server, only to *run*
+//! it with GPU acceleration on a machine with an NVIDIA driver installed). Structurally mirrors
 //! `engine::backend::vulkan`: one dequantizing matmul kernel per
 //! `ggml_type`, compiled once at [`CudaBackend::try_init`] time, weight
 //! uploads cached by [`QuantMatrix::cache_key`] so a layer's weights are
@@ -207,8 +207,8 @@ impl CudaBackend {
         let mut functions = HashMap::new();
         for &ggml_type in SUPPORTED_TYPES {
             let source = kernel_source(ggml_type, workgroup)?;
-            let ptx = cudarc::nvrtc::compile_ptx(&source).ok()?;
-            let module = ctx.load_module(ptx).ok()?;
+            let ptx = super::nvrtc::compile_ptx(&source).ok()?;
+            let module = ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx)).ok()?;
             let function = module.load_function(KERNEL_NAME).ok()?;
             functions.insert(ggml_type, function);
         }
