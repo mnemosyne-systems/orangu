@@ -4860,7 +4860,10 @@ handle, config, workspace root, start time); `http::openai` and
 one, runs it with `http::anthropic::start` and `drive`, and writes the
 reply's pieces back as output items and their stream events
 (`responses::items::Items`), keeping stored responses as JSON files under
-`api_data/responses` (`responses::store`); `http::files` holds the file-lifecycle API (see the next section);
+`api_data/responses` (`responses::store`). On a `[workers]` channel the node a
+client asked keeps the record of a response another node served
+(`responses::peers`, `FEATURE_RESPONSES`), and a lookup falls back to the
+channel's other nodes; `http::files` holds the file-lifecycle API (see the next section);
 `/v1/shutdown` lives in `http::mod` itself since it's neither. Ctrl+C,
 `SIGINT`, and `POST /v1/shutdown` all converge on the same shutdown path via
 `tokio::select!`, mirroring `orangu-coordinator`'s own pattern. What that

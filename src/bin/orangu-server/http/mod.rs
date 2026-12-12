@@ -131,8 +131,9 @@ const OPEN_PATHS: &[&str] = &["/health", "/ready"];
 const OPEN_WHILE_WORKING: &[&str] = &["/health", "/ready", "/metrics", "/v1/workers"];
 
 /// The requests a node on a workers channel may serve elsewhere: the ones
-/// that run the model. `/v1/responses` is not one: the node that serves it
-/// keeps the response, and a later `previous_response_id` must find it.
+/// that run the model. A routed `/v1/responses` is kept on the node the
+/// client asked, and a node finds a stored response on any node of the
+/// channel (`responses::peers`); it goes only to a node that keeps them.
 const ROUTED: &[&str] = &[
     "/completion",
     "/infill",
@@ -140,8 +141,24 @@ const ROUTED: &[&str] = &[
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/messages",
+    "/v1/responses",
     "/v1/embeddings",
 ];
+
+/// On a routed `/v1/responses`: the id of the node the client asked, where
+/// the response is kept. Set by that node, and read only on a request that
+/// carries [`FORWARDED_HEADER`].
+const HOME_HEADER: &str = "x-orangu-home";
+
+/// Whether a request is served while this node works for a parent: the
+/// ones that run no model and need none of its layers. Stored responses
+/// are read and deleted here whichever node a client asked.
+fn open_while_working(method: &axum::http::Method, path: &str) -> bool {
+    OPEN_WHILE_WORKING.contains(&path)
+        || path.starts_with("/v1/workers/responses/")
+        || (path.starts_with("/v1/responses/")
+            && (method == axum::http::Method::GET || method == axum::http::Method::DELETE))
+}
 
 /// Marks a request one node routed to another, which serves it whatever
 /// its own load: a request is routed once at most.
@@ -188,6 +205,28 @@ async fn route_or_pause(
         if base.is_none() {
             base = crate::workers::node::route_async(forwarded).await;
         }
+        // An older node cannot keep or give up a stored response.
+        if request.uri().path() == "/v1/responses"
+            && base
+                .as_deref()
+                .is_some_and(|b| !crate::workers::node::keeps_responses(b))
+        {
+            base = None;
+        }
+        // A follow-up to a response this node holds is served here: the node
+        // it would go to has to ask this one for the record, and a node it
+        // cannot reach is a 404 the client never had.
+        if request.uri().path() == "/v1/responses" && base.is_some() {
+            let limit = routed_body_limit(&state, request.uri().path());
+            let (previous, read) = previous_response_named(request, limit).await;
+            request = match read {
+                Ok(request) => request,
+                Err(response) => return *response,
+            };
+            if previous.is_some_and(|id| responses::peers::held_here(&state.api_data, &id)) {
+                base = None;
+            }
+        }
         if let Some(base) = base {
             request = match forward(&base, request).await {
                 Ok(response) => return response,
@@ -198,7 +237,9 @@ async fn route_or_pause(
             };
         }
     }
-    if crate::workers::node::api_paused() && !OPEN_WHILE_WORKING.contains(&request.uri().path()) {
+    if crate::workers::node::api_paused()
+        && !open_while_working(request.method(), request.uri().path())
+    {
         let message = if crate::workers::node::parent_suspect() {
             "this orangu-server is working for a parent node that does not answer; its own API \
              comes back once the parent is taken for gone"
@@ -224,7 +265,7 @@ async fn route_or_pause(
 /// accepts (see [`build_router`]), so reading the body to find the model
 /// it names refuses nothing the handler would take.
 fn routed_body_limit(state: &AppState, path: &str) -> usize {
-    if path == "/v1/messages" {
+    if path == "/v1/messages" || path == "/v1/responses" {
         anthropic::REQUEST_BODY_LIMIT
     } else {
         api_body_limit(state)
@@ -239,6 +280,50 @@ fn routed_body_limit(state: &AppState, path: &str) -> usize {
 async fn model_named(
     request: axum::extract::Request,
     limit: usize,
+) -> (
+    Option<String>,
+    Result<axum::extract::Request, Box<axum::response::Response>>,
+) {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        model: Option<serde_json::Value>,
+    }
+    body_read(request, limit, |bytes| {
+        serde_json::from_slice::<Named>(bytes)
+            .ok()
+            .and_then(|n| n.model)
+            .and_then(|m| m.as_str().map(str::to_string))
+    })
+    .await
+}
+
+/// The `previous_response_id` a `/v1/responses` body names, and the request
+/// put back intact, as [`model_named`] does for the model.
+async fn previous_response_named(
+    request: axum::extract::Request,
+    limit: usize,
+) -> (
+    Option<String>,
+    Result<axum::extract::Request, Box<axum::response::Response>>,
+) {
+    #[derive(serde::Deserialize)]
+    struct Previous {
+        previous_response_id: Option<String>,
+    }
+    body_read(request, limit, |bytes| {
+        serde_json::from_slice::<Previous>(bytes)
+            .ok()
+            .and_then(|p| p.previous_response_id)
+    })
+    .await
+}
+
+/// Reads a request's body once for what `pick` finds in it, and puts it
+/// back, for [`model_named`] and [`previous_response_named`].
+async fn body_read(
+    request: axum::extract::Request,
+    limit: usize,
+    pick: fn(&[u8]) -> Option<String>,
 ) -> (
     Option<String>,
     Result<axum::extract::Request, Box<axum::response::Response>>,
@@ -267,16 +352,9 @@ async fn model_named(
             );
         }
     };
-    #[derive(serde::Deserialize)]
-    struct Named {
-        model: Option<serde_json::Value>,
-    }
-    let named = serde_json::from_slice::<Named>(&bytes)
-        .ok()
-        .and_then(|n| n.model)
-        .and_then(|m| m.as_str().map(str::to_string));
+    let picked = pick(&bytes);
     (
-        named,
+        picked,
         Ok(axum::extract::Request::from_parts(
             parts,
             axum::body::Body::from(bytes),
@@ -318,6 +396,13 @@ async fn forward(
         headers.remove(hop);
     }
     headers.insert(FORWARDED_HEADER, axum::http::HeaderValue::from_static("1"));
+    headers.remove(HOME_HEADER);
+    if parts.uri.path() == "/v1/responses"
+        && let Some(home) = crate::workers::node::own_id()
+        && let Ok(home) = axum::http::HeaderValue::from_str(&home)
+    {
+        headers.insert(HOME_HEADER, home);
+    }
     let sent = client
         .post(format!("{base}{path}"))
         .headers(headers)
@@ -895,6 +980,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/workers", get(native::workers))
         .route("/v1/workers/sync-bench", post(native::sync_bench))
         .route(peer::PATH, post(peer::generate))
+        .route(
+            "/v1/workers/responses/{id}",
+            get(responses::peers::get)
+                .put(responses::peers::put)
+                .delete(responses::peers::remove)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    responses::peers::RECORD_LIMIT,
+                )),
+        )
         // The file-lifecycle API, mounted from the shared router
         // `orangu-coordinator` mounts too, so both front doors serve the
         // same eight endpoints over the same implementation.
@@ -1102,6 +1196,53 @@ mod tests {
                 "{expected}
 {body}"
             );
+        }
+    }
+
+    /// A node working for a parent still reads and deletes stored responses,
+    /// and answers its peers about them, but runs no request of its own.
+    #[test]
+    fn stored_responses_stay_open_while_working_and_the_model_does_not() {
+        use axum::http::Method;
+        for (method, path) in [
+            (Method::GET, "/health"),
+            (Method::GET, "/v1/responses/resp_a"),
+            (Method::GET, "/v1/responses/resp_a/input_items"),
+            (Method::DELETE, "/v1/responses/resp_a"),
+            (Method::GET, "/v1/workers/responses/resp_a"),
+            (Method::PUT, "/v1/workers/responses/resp_a"),
+            (Method::DELETE, "/v1/workers/responses/resp_a"),
+        ] {
+            assert!(open_while_working(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::POST, "/v1/responses"),
+            (Method::POST, "/v1/messages"),
+            (Method::GET, "/v1/models"),
+        ] {
+            assert!(!open_while_working(&method, path), "{method} {path}");
+        }
+    }
+
+    /// A `/v1/responses` body's `previous_response_id` is read, and the body
+    /// goes on intact.
+    #[tokio::test]
+    async fn a_responses_body_is_read_for_its_previous_response() {
+        let body = r#"{"input":"hi","previous_response_id":"resp_abc","model":"m"}"#;
+        let request = axum::extract::Request::post("/v1/responses")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let (previous, request) = previous_response_named(request, 1024).await;
+        assert_eq!(previous.as_deref(), Some("resp_abc"));
+        let read = axum::body::to_bytes(request.unwrap().into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(read, body.as_bytes());
+        for none in [r#"{"input":"hi"}"#, r#"{"previous_response_id":7}"#, "no"] {
+            let request = axum::extract::Request::post("/v1/responses")
+                .body(axum::body::Body::from(none))
+                .unwrap();
+            assert_eq!(previous_response_named(request, 1024).await.0, None);
         }
     }
 
