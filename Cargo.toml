@@ -2,6 +2,7 @@
 name = "orangu"
 version = "2.1.0"
 edition = "2024"
+rust-version = "1.98"
 # Not the default `./build.rs`: all source in this package lives under `src/`,
 # and a build script is source.
 build = "src/build.rs"

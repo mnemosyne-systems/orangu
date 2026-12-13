@@ -8,9 +8,27 @@ file inventory tool (`orangu-server`, see [doc/SERVER.md](SERVER.md)).
 
 ## Prerequisites
 
-- Rust toolchain with `cargo`
+- Rust toolchain with `cargo` (see [Rust version](#rust-version))
 - A running `orangu-server` exposing its OpenAI-compatible API (see
   [doc/SERVER.md](SERVER.md))
+
+### Rust version
+
+Building from source requires Rust 1.98.0 or newer. Cargo enforces this
+minimum on all targets. Rust 1.98.0 stabilized the
+[AArch64 dot-product intrinsic](https://doc.rust-lang.org/stable/core/arch/aarch64/fn.vdotq_s32.html)
+used by the CPU backend on AArch64, including Apple Silicon and Linux.
+
+Check the active compiler with `rustc -V`. For rustup installations, update
+and select the stable toolchain for this build.
+
+```sh
+rustup update stable
+cargo +stable build --locked
+```
+
+If you installed Rust with Homebrew, use `brew upgrade rust`, then check
+`rustc -V` again before running `cargo build --locked`.
 
 ## Build
 
