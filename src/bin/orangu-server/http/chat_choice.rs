@@ -563,6 +563,31 @@ mod tests {
         assert_eq!(split.calls.len(), 1);
     }
 
+    /// When `</tool_call><tool_call>` arrives in one chunk while the first
+    /// call is still open, `ArgumentStream` must stop at the closer and not
+    /// leak the second call's arguments into the first.
+    #[test]
+    fn closer_followed_by_second_call_does_not_leak_arguments() {
+        let chunks = [
+            "<tool_call><function=write><parameter=path>a.rs</parameter>",
+            "</function></tool_call><tool_call><function=write><parameter=path>b.rs</parameter><parameter=body>hi</parameter>",
+            "</function></tool_call>",
+        ];
+        let (got, reason) = stream(CallRules::default(), &chunks, FinishReason::Stop);
+        assert_eq!(reason, "tool_calls");
+        assert_eq!(got.calls.len(), 2);
+        assert_eq!(got.calls[&0].1, "write");
+        assert_eq!(
+            serde_json::from_str::<Value>(&got.calls[&0].2).unwrap(),
+            json!({"path": "a.rs"})
+        );
+        assert_eq!(got.calls[&1].1, "write");
+        assert_eq!(
+            serde_json::from_str::<Value>(&got.calls[&1].2).unwrap(),
+            json!({"path": "b.rs", "body": "hi"})
+        );
+    }
+
     /// `tool_choice` naming a function: the call's head is in the prompt, so
     /// the model only writes the rest. Both paths read it as written.
     #[test]

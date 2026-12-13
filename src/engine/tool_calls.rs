@@ -1213,6 +1213,7 @@ fn scan_arguments(inner: &str) -> (Option<usize>, Tail) {
 #[derive(Default)]
 pub struct ArgumentStream {
     syntax: Syntax,
+    close: &'static str,
     /// A JSON call's arguments: the bytes of their text already sent.
     raw_sent: usize,
     /// ...and that text.
@@ -1284,19 +1285,33 @@ impl ArgumentStream {
 
     /// A stream for the call `opener` (one of [`FORMATS`]' openers) opens.
     pub fn new(opener: &str) -> Self {
-        let syntax = FORMATS
+        let (close, syntax) = FORMATS
             .iter()
             .find(|(open, _, _)| *open == opener)
-            .map_or(Syntax::GemmaDsl, |(_, _, syntax)| *syntax);
+            .map_or(("", Syntax::GemmaDsl), |(_, close, syntax)| {
+                (*close, *syntax)
+            });
         Self {
             syntax,
+            close,
             ..Self::default()
+        }
+    }
+
+    fn clip<'a>(&self, span: &'a str) -> &'a str {
+        if !self.close.is_empty()
+            && let Some(end) = span.find(self.close)
+        {
+            &span[..end]
+        } else {
+            span
         }
     }
 
     /// What to send now: `span` is the call's text so far, after its
     /// opener.
     pub fn advance(&mut self, span: &str) -> String {
+        let span = self.clip(span);
         match self.syntax {
             Syntax::GemmaDsl => self.advance_gemma(span),
             Syntax::JsonArray => self.advance_json(span),
@@ -1438,6 +1453,7 @@ impl ArgumentStream {
     /// The rest of the JSON, once the whole call parsed to `arguments`, and
     /// whether everything sent before agrees with them.
     pub fn finish(mut self, span: &str, arguments: &str) -> (String, bool) {
+        let span = self.clip(span);
         if self.raw_sent > 0 {
             let written = json_call_head(span).and_then(|(_, start)| {
                 let end = json_value_end(span, start)?;
@@ -1559,9 +1575,11 @@ pub fn may_be_partial(text: &str) -> bool {
         open.char_indices()
             .skip(1)
             .any(|(n, _)| text.ends_with(&open[..n]))
-            // ...or a complete, still-unclosed span.
-            || (text.contains(open) && !close.is_empty() && !text.contains(close))
-            || (text.contains(open) && close.is_empty())
+            // ...or a complete, still-unclosed span (checking after the last
+            // opener so an earlier closed call does not mask a new one).
+            || text.rfind(open).is_some_and(|at| {
+                close.is_empty() || !text[at + open.len()..].contains(close)
+            })
     })
 }
 
@@ -2109,6 +2127,27 @@ mod tests {
         assert!(may_be_partial("<|tool_call>call:ls{"));
         assert!(!may_be_partial("an ordinary answer"));
         assert!(!may_be_partial("<|tool_call>call:ls{}<tool_call|>"));
+        assert!(may_be_partial(
+            "<tool_call>{\"name\":\"a\"}</tool_call><tool_call>{\"name\":\"b\""
+        ));
+        assert!(may_be_partial("</tool_call><tool_call>{\"name\":\"a\""));
+        assert!(!may_be_partial(
+            "<tool_call>{\"name\":\"a\"}</tool_call><tool_call>{\"name\":\"b\"}</tool_call>"
+        ));
+    }
+
+    #[test]
+    fn streaming_holds_second_call_when_first_closes_in_same_chunk() {
+        let tokens = [
+            "<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call><tool_call>",
+            "{\"name\":\"b\",\"arguments\":{\"x\":1}}",
+            "</tool_call>",
+        ];
+        let (seen, calls) = stream(&tokens);
+        assert_eq!(seen, "");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "a");
+        assert_eq!(calls[1].name, "b");
     }
 
     /// GLM writes the name bare and then `<arg_key>`/`<arg_value>` pairs,
