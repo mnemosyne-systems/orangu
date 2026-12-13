@@ -271,6 +271,12 @@ mod tests {
         let v: Vec<f32> = (0..nk * width).map(|i| value(i, 2.9)).collect();
         let out = full_attention(&q, nq, &k, &v, nk, heads, hd);
         let scale = 1.0 / (hd as f32).sqrt();
+        // `bfmmla` rounds the probabilities and the values to `bf16`.
+        use crate::engine::image::transformer::{ValueProduct, value_product};
+        let tolerance = match value_product() {
+            ValueProduct::Bf16 => 3e-3,
+            ValueProduct::Rten | ValueProduct::Orangu => 1e-4,
+        };
         for t in 0..nq {
             for h in 0..heads {
                 let qh = &q[t * width + h * hd..][..hd];
@@ -282,7 +288,7 @@ mod tests {
                     let want: f32 = (0..nk).map(|j| s[j] * v[j * width + h * hd + d]).sum();
                     let got = out[t * width + h * hd + d];
                     assert!(
-                        (got - want).abs() < 1e-4,
+                        (got - want).abs() < tolerance,
                         "t {t} h {h} d {d}: {got} vs {want}"
                     );
                 }
