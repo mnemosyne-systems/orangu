@@ -17,11 +17,13 @@
 //! files, the workspace's own checker runs and its errors are shown to the
 //! model with that round's results.
 
+mod lsp;
+
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -44,6 +46,8 @@ pub struct DiagnosticsConfig {
     /// `file:line[:column]: message` lines.
     pub command: Option<String>,
     pub timeout_seconds: u64,
+    pub lsp_enabled: bool,
+    pub lsp_servers: BTreeMap<String, String>,
 }
 
 impl Default for DiagnosticsConfig {
@@ -52,6 +56,8 @@ impl Default for DiagnosticsConfig {
             enabled: true,
             command: None,
             timeout_seconds: default_timeout_seconds(),
+            lsp_enabled: true,
+            lsp_servers: BTreeMap::new(),
         }
     }
 }
@@ -114,12 +120,16 @@ impl Diagnostics {
             return None;
         }
         let checks = plan(&self.workspace, &self.config, &edited);
-        if checks.is_empty() {
-            return None;
-        }
         let timeout = Duration::from_secs(self.config.timeout_seconds.max(1));
         let mut sections = Vec::new();
         let mut any_errors = false;
+        if self.config.lsp_enabled && self.config.command.is_none() {
+            let found = dedup(lsp::check(&self.workspace, &edited, &self.config.lsp_servers).await);
+            if !found.is_empty() {
+                any_errors = true;
+                sections.push(render_errors("language server", found, &edited));
+            }
+        }
         for check in &checks {
             let outcome = run(check, &self.workspace, timeout).await;
             any_errors |= matches!(&outcome, Outcome::Errors(found) if !found.is_empty())
@@ -447,20 +457,22 @@ fn render(
         )),
         Outcome::Failed(output) => Some(format!("{label} failed:\n{output}")),
         Outcome::Errors(found) if found.is_empty() => Some(format!("{label}: no errors.")),
-        Outcome::Errors(mut found) => {
-            found.sort_by_key(|d| !edited.contains(&d.file));
-            let count = found.len();
-            let mut lines = vec![format!(
-                "{label}: {count} error{}",
-                if count == 1 { "" } else { "s" }
-            )];
-            lines.extend(found.iter().take(MAX_SHOWN).map(format_diagnostic));
-            if count > MAX_SHOWN {
-                lines.push(format!("… and {} more", count - MAX_SHOWN));
-            }
-            Some(lines.join("\n"))
-        }
+        Outcome::Errors(found) => Some(render_errors(&label, found, edited)),
     }
+}
+
+fn render_errors(label: &str, mut found: Vec<Diagnostic>, edited: &BTreeSet<String>) -> String {
+    found.sort_by_key(|d| !edited.contains(&d.file));
+    let count = found.len();
+    let mut lines = vec![format!(
+        "{label}: {count} error{}",
+        if count == 1 { "" } else { "s" }
+    )];
+    lines.extend(found.iter().take(MAX_SHOWN).map(format_diagnostic));
+    if count > MAX_SHOWN {
+        lines.push(format!("… and {} more", count - MAX_SHOWN));
+    }
+    lines.join("\n")
 }
 
 fn format_diagnostic(diagnostic: &Diagnostic) -> String {

@@ -69,6 +69,8 @@ theme = classic
 | `diagnostics` | No | After a round of tool calls that edited files, run the workspace's checker and show its errors to the model with that round's results. Defaults to `on`. Options: `on`, `true`, `1`, `off`, `false`, `0`. See **Diagnostics after edits** in the Configuration chapter of the manual |
 | `diagnostics_command` | No | Command to run instead of the detected checkers, through the shell, in the workspace. Its output is read as `file:line[:column]: message` lines. Unset by default |
 | `diagnostics_timeout` | No | Seconds a check may take before it is stopped and the round reported as unchecked. Defaults to `120` |
+| `diagnostics_lsp` | No | Collect errors for edited files from language servers found on PATH. Defaults to `on` |
+| `diagnostics_lsp_<extension>` | No | Override a server executable for a supported extension, or set it to `off` |
 
 #### Prompt
 
