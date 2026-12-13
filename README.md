@@ -209,7 +209,8 @@ Useful CLI switches:
 
 - **Fedora / RHEL:** `sudo dnf install -y git rust cargo`
 - **Debian / Ubuntu:** `sudo apt-get install -y git curl && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
-- **macOS:** `brew install rust`
+- **macOS:** `brew install rust`.
+  See the [Rust version requirements](doc/BUILDING.md#rust-version).
 
 ### Compilation
 
