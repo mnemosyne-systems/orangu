@@ -133,6 +133,9 @@ pub struct Kimi3Model {
     mla: MlaShape,
     kv_dims: Vec<usize>,
     recurrent_specs: Vec<RecurrentSpec>,
+    /// The layer each cache slot and recurrent state belongs to.
+    kv_owner: Vec<usize>,
+    recurrent_owner: Vec<usize>,
     layers: Vec<Kimi3Layer>,
 }
 
@@ -266,6 +269,8 @@ impl Kimi3Model {
 
         let mut kv_dims = Vec::new();
         let mut recurrent_specs = Vec::new();
+        let mut kv_owner = Vec::new();
+        let mut recurrent_owner = Vec::new();
         let mut layers = Vec::with_capacity(n_layer);
         for (i, &kv_heads) in head_count_kv.iter().take(n_layer).enumerate() {
             let get = |suffix: &str| -> Result<Vec<f32>> {
@@ -290,6 +295,7 @@ impl Kimi3Model {
 
             let attn = if kv_heads == 0 {
                 recurrent_specs.push(kda.recurrent_spec());
+                recurrent_owner.push(i);
                 Attn::Kda(Box::new(KdaLayer::load(
                     loaded,
                     i,
@@ -299,6 +305,7 @@ impl Kimi3Model {
                 )?))
             } else {
                 kv_dims.push(mla.kv_row);
+                kv_owner.push(i);
                 Attn::Mla(Box::new(MlaLayer::load(
                     loaded,
                     i,
@@ -369,6 +376,8 @@ impl Kimi3Model {
             mla,
             kv_dims,
             recurrent_specs,
+            kv_owner,
+            recurrent_owner,
             layers,
         })
     }
@@ -378,6 +387,95 @@ impl Kimi3Model {
     /// once for all of them and each row's state and keys its own.
     fn run_layers(&self, seqs: &mut Seqs<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
         let n_tokens = tokens.len();
+        let mut x = self.token_embeddings(tokens)?;
+        // The banked cross-layer residual checkpoints, each a full
+        // `[n_tokens, n_embd]` slab.
+        let mut banked: Vec<Vec<f32>> = Vec::new();
+        self.run_range(seqs, &mut x, &mut banked, n_tokens, 0..self.layers.len());
+        Ok(self.output(&banked, &x, n_tokens))
+    }
+
+    fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let n_embd = self.config.n_embd;
+        let mut x = vec![0f32; tokens.len() * n_embd];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let tok = tok as usize;
+            anyhow::ensure!(
+                tok < self.config.n_vocab,
+                "token id {tok} is out of vocab range"
+            );
+            x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
+        }
+        Ok(x)
+    }
+
+    /// The checkpoints banked by the layers before `at`.
+    fn banks_before(&self, at: usize) -> usize {
+        if self.res_block_size == 0 {
+            0
+        } else {
+            at.div_ceil(self.res_block_size)
+        }
+    }
+
+    /// The last residual mix and the output norm.
+    fn output(&self, banked: &[Vec<f32>], x: &[f32], n_tokens: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.res_mix_into(&mut out, banked, x, &self.output_res_score, n_tokens);
+        tensor::rmsnorm_inplace(
+            &mut out,
+            &self.output_norm,
+            n_tokens,
+            self.config.n_embd,
+            self.config.rms_eps,
+        );
+        out
+    }
+
+    /// A position's row on the wire: the stream, then every checkpoint
+    /// banked so far.
+    fn pack(&self, x: &[f32], banked: &[Vec<f32>], n_tokens: usize) -> Vec<f32> {
+        let n_embd = self.config.n_embd;
+        let mut out = Vec::with_capacity(n_tokens * n_embd * (1 + banked.len()));
+        for t in 0..n_tokens {
+            let span = t * n_embd..(t + 1) * n_embd;
+            out.extend_from_slice(&x[span.clone()]);
+            for b in banked {
+                out.extend_from_slice(&b[span.clone()]);
+            }
+        }
+        out
+    }
+
+    fn unpack(
+        &self,
+        hidden: &[f32],
+        n_tokens: usize,
+        n_banked: usize,
+    ) -> (Vec<f32>, Vec<Vec<f32>>) {
+        let n_embd = self.config.n_embd;
+        let mut x = Vec::with_capacity(n_tokens * n_embd);
+        let mut banked = vec![Vec::with_capacity(n_tokens * n_embd); n_banked];
+        for row in hidden.chunks_exact((1 + n_banked) * n_embd) {
+            let (stream, banks) = row.split_at(n_embd);
+            x.extend_from_slice(stream);
+            for (b, bank) in banked.iter_mut().zip(banks.chunks_exact(n_embd)) {
+                b.extend_from_slice(bank);
+            }
+        }
+        (x, banked)
+    }
+
+    /// Layers `range` over the stream `x` and the checkpoints banked before
+    /// `range.start`, banking any more there.
+    fn run_range(
+        &self,
+        seqs: &mut Seqs<'_, '_>,
+        x: &mut Vec<f32>,
+        banked: &mut Vec<Vec<f32>>,
+        n_tokens: usize,
+        range: std::ops::Range<usize>,
+    ) {
         // **Hold the card's clock, and stamp the dispatches.** This family
         // orchestrates from the host — the delta rule, the routed experts
         // and the projections all run on the cores — and hands the card a
@@ -398,20 +496,6 @@ impl Kimi3Model {
         let _clock = super::hold_clock_for_step(backend, n_tokens);
         let _ops = super::OpSpan::open(backend, seqs.pos(0));
         let n_embd = self.config.n_embd;
-
-        let mut x = vec![0f32; n_tokens * n_embd];
-        for (t, &tok) in tokens.iter().enumerate() {
-            let tok = tok as usize;
-            anyhow::ensure!(
-                tok < self.config.n_vocab,
-                "token id {tok} is out of vocab range"
-            );
-            x[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
-        }
-
-        // The banked cross-layer residual checkpoints, each a full
-        // `[n_tokens, n_embd]` slab.
-        let mut banked: Vec<Vec<f32>> = Vec::new();
         // Projection buffers, grown once and reused by every layer — see
         // `Backend::matmul_into`.
         let mut attn_out: Vec<f32> = Vec::new();
@@ -425,8 +509,9 @@ impl Kimi3Model {
         let mut attn_mix: Vec<f32> = Vec::new();
         let mut ffn_mix: Vec<f32> = Vec::new();
 
-        for (il, layer) in self.layers.iter().enumerate() {
-            self.res_mix_into(&mut attn_mix, &banked, &x, &layer.attn_res_score, n_tokens);
+        for il in range {
+            let layer = &self.layers[il];
+            self.res_mix_into(&mut attn_mix, banked, x, &layer.attn_res_score, n_tokens);
             let cur = &mut attn_mix;
             // A checkpoint layer banks its *raw* input, and the residual
             // stream then restarts from this layer's attention output —
@@ -462,12 +547,12 @@ impl Kimi3Model {
                 // output. A swap rather than a move: `x`'s old buffer was
                 // already banked by value above, so handing it to `attn_out`
                 // costs nothing and gives the next layer its capacity back.
-                std::mem::swap(&mut x, &mut attn_out);
+                std::mem::swap(x, &mut attn_out);
             } else {
-                tensor::add_inplace(&mut x, &attn_out);
+                tensor::add_inplace(x, &attn_out);
             }
 
-            self.res_mix_into(&mut ffn_mix, &banked, &x, &layer.ffn_res_score, n_tokens);
+            self.res_mix_into(&mut ffn_mix, banked, x, &layer.ffn_res_score, n_tokens);
             let cur = &mut ffn_mix;
             tensor::rmsnorm_inplace(cur, &layer.ffn_norm, n_tokens, n_embd, self.config.rms_eps);
             match &layer.ffn {
@@ -479,19 +564,8 @@ impl Kimi3Model {
                 }
                 Ffn::Moe(moe) => ffn_out = self.latent_moe(backend, moe, cur, n_tokens),
             }
-            tensor::add_inplace(&mut x, &ffn_out);
+            tensor::add_inplace(x, &ffn_out);
         }
-
-        let mut out = Vec::new();
-        self.res_mix_into(&mut out, &banked, &x, &self.output_res_score, n_tokens);
-        tensor::rmsnorm_inplace(
-            &mut out,
-            &self.output_norm,
-            n_tokens,
-            n_embd,
-            self.config.rms_eps,
-        );
-        Ok(out)
     }
 
     /// The cross-layer residual mix: a softmax over the banked
@@ -683,6 +757,93 @@ impl ModelForward for Kimi3Model {
         KvCache::new_mixed(capacity, &self.kv_dims, &self.recurrent_specs)
     }
 
+    /// The banked checkpoints travel with the stream, and every slot and
+    /// recurrent state belongs to the one layer that writes it, so any cut
+    /// is exact.
+    fn supports_layer_split(&self) -> bool {
+        true
+    }
+
+    fn stream_width(&self, at: usize) -> usize {
+        self.config.n_embd * (1 + self.banks_before(at))
+    }
+
+    fn new_kv_cache_for_layers(&self, layers: std::ops::Range<usize>, capacity: usize) -> KvCache {
+        let dims: Vec<usize> = self
+            .kv_dims
+            .iter()
+            .zip(&self.kv_owner)
+            .map(|(&dim, il)| if layers.contains(il) { dim } else { 0 })
+            .collect();
+        let specs: Vec<RecurrentSpec> = self
+            .recurrent_specs
+            .iter()
+            .zip(&self.recurrent_owner)
+            .map(|(spec, il)| {
+                if layers.contains(il) {
+                    *spec
+                } else {
+                    RecurrentSpec::delta_net(0, 0, 0, 0)
+                }
+            })
+            .collect();
+        KvCache::new_mixed(capacity, &dims, &specs)
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.token_embeddings(tokens)
+    }
+
+    fn forward_layers(
+        &self,
+        cache: &mut KvCache,
+        hidden: Vec<f32>,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        anyhow::ensure!(
+            layers.start <= layers.end && layers.end <= self.layers.len(),
+            "layers {layers:?} of a {}-layer model",
+            self.layers.len()
+        );
+        let n_tokens = tokens.len();
+        let width = self.stream_width(layers.start);
+        anyhow::ensure!(
+            hidden.len() == n_tokens * width,
+            "hidden state holds {} values, expected {n_tokens} rows of {width}",
+            hidden.len()
+        );
+        let (mut x, mut banked) = self.unpack(&hidden, n_tokens, self.banks_before(layers.start));
+        self.run_range(
+            &mut Seqs::One { cache, start_pos },
+            &mut x,
+            &mut banked,
+            n_tokens,
+            layers,
+        );
+        Ok(self.pack(&x, &banked, n_tokens))
+    }
+
+    fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
+        let n_layer = self.layers.len();
+        let width = self.stream_width(n_layer);
+        anyhow::ensure!(
+            hidden.len() == n_rows * width,
+            "hidden state holds {} values, expected {n_rows} rows of {width}",
+            hidden.len()
+        );
+        let (x, banked) = self.unpack(&hidden, n_rows, self.banks_before(n_layer));
+        Ok(self.output(&banked, &x, n_rows))
+    }
+
+    fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
+        let x = self.final_norm(hidden.to_vec(), n_rows)?;
+        Ok(x.chunks_exact(self.config.n_embd)
+            .map(|h| self.backend.matmul(h, 1, &self.output_weight))
+            .collect())
+    }
+
     fn forward(
         &self,
         cache: &mut KvCache,
@@ -782,5 +943,206 @@ mod tests {
         for i in 0..3 {
             assert!((got[i] - situ(gate[i], up[i], 4.0, 25.0)).abs() < 1e-9);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::gguf::GgufValue;
+    use crate::gguf_write::TensorPlan;
+
+    const VOCAB: u64 = 300;
+    const EMBD: u64 = 64;
+    const HEADS: u64 = 4;
+    const KDA_DIM: u64 = 8;
+    const D_INNER: u64 = HEADS * KDA_DIM;
+    const D_CONV: u64 = 4;
+    const Q_LORA: u64 = 16;
+    const KV_LORA: u64 = 16;
+    const ROPE: u64 = 4;
+    const HEAD_K: u64 = 16;
+    const HEAD_V: u64 = 16;
+    const EXPERTS: u64 = 4;
+    const LATENT: u64 = 16;
+    const FF: u64 = 16;
+    /// Layers 0, 3 and 6 bank their input.
+    const BLOCK: u64 = 3;
+    /// `attention.head_count_kv`: 0 marks a KDA layer.
+    const KV_HEADS: [u32; 7] = [1, 0, 0, 0, 1, 0, 0];
+
+    fn weights(name: &str, n: usize, scale: f32) -> Vec<f32> {
+        let mut h: u64 = name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        (0..n)
+            .map(|_| {
+                h ^= h << 13;
+                h ^= h >> 7;
+                h ^= h << 17;
+                ((h >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn synthetic_model() -> Kimi3Model {
+        let p = |s: &str| format!("kimi-k3.{s}");
+        let metadata: Vec<(String, GgufValue)> = vec![
+            (
+                "general.architecture".into(),
+                GgufValue::String("kimi-k3".into()),
+            ),
+            (p("vocab_size"), GgufValue::U32(VOCAB as u32)),
+            (p("block_count"), GgufValue::U32(KV_HEADS.len() as u32)),
+            (p("context_length"), GgufValue::U32(256)),
+            (p("embedding_length"), GgufValue::U32(EMBD as u32)),
+            (p("feed_forward_length"), GgufValue::U32(FF as u32)),
+            (p("attention.head_count"), GgufValue::U32(HEADS as u32)),
+            (
+                p("attention.head_count_kv"),
+                GgufValue::Array(KV_HEADS.iter().map(|&h| GgufValue::U32(h)).collect()),
+            ),
+            (p("attention.key_length"), GgufValue::U32(HEAD_K as u32)),
+            (p("attention.value_length"), GgufValue::U32(HEAD_V as u32)),
+            (p("rope.dimension_count"), GgufValue::U32(ROPE as u32)),
+            (p("attention.layer_norm_rms_epsilon"), GgufValue::F32(1e-5)),
+            (p("kda.head_dim"), GgufValue::U32(KDA_DIM as u32)),
+            (p("ssm.conv_kernel"), GgufValue::U32(D_CONV as u32)),
+            (p("kda.gate_lower_bound"), GgufValue::F32(-5.0)),
+            (p("attention.kv_lora_rank"), GgufValue::U32(KV_LORA as u32)),
+            (p("attention.key_length_mla"), GgufValue::U32(HEAD_K as u32)),
+            (
+                p("attention.value_length_mla"),
+                GgufValue::U32(HEAD_V as u32),
+            ),
+            (p("expert_count"), GgufValue::U32(EXPERTS as u32)),
+            (p("expert_used_count"), GgufValue::U32(2)),
+            (p("expert_gating_func"), GgufValue::U32(2)),
+            (p("expert_feed_forward_length"), GgufValue::U32(FF as u32)),
+            (p("expert_shared_count"), GgufValue::U32(1)),
+            (p("expert_weights_norm"), GgufValue::Bool(true)),
+            (p("expert_latent_length"), GgufValue::U32(LATENT as u32)),
+            (p("leading_dense_block_count"), GgufValue::U32(1)),
+            (p("attn_res.block_size"), GgufValue::U32(BLOCK as u32)),
+            (p("activation.situ_beta"), GgufValue::F32(4.0)),
+            (p("activation.situ_linear_beta"), GgufValue::F32(8.0)),
+        ];
+
+        let mut plans: Vec<(TensorPlan, f32)> = Vec::new();
+        let mut add = |name: String, dims: &[u64], scale: f32| {
+            plans.push((
+                TensorPlan {
+                    name,
+                    dims: dims.to_vec(),
+                    ggml_type: crate::engine::quant::GGML_TYPE_F32,
+                },
+                scale,
+            ));
+        };
+        // A scale of 0 marks a norm weight, written as ones.
+        add("token_embd.weight".into(), &[EMBD, VOCAB], 1.0);
+        add("output_norm.weight".into(), &[EMBD], 0.0);
+        add("output.weight".into(), &[EMBD, VOCAB], 0.3);
+        add("output_res_score.weight".into(), &[EMBD], 0.5);
+        for (i, &kv_heads) in KV_HEADS.iter().enumerate() {
+            let mut layer = |s: &str, dims: &[u64], scale: f32| {
+                add(format!("blk.{i}.{s}"), dims, scale);
+            };
+            layer("attn_norm.weight", &[EMBD], 0.0);
+            layer("attn_res_score.weight", &[EMBD], 0.5);
+            layer("ffn_res_score.weight", &[EMBD], 0.5);
+            if kv_heads == 0 {
+                for part in ["q", "k", "v"] {
+                    layer(&format!("attn_{part}.weight"), &[EMBD, D_INNER], 0.3);
+                    layer(
+                        &format!("ssm_conv1d_{part}.weight"),
+                        &[D_CONV, D_INNER],
+                        0.4,
+                    );
+                }
+                layer("ssm_a", &[HEADS], 0.5);
+                layer("ssm_f_a.weight", &[EMBD, KDA_DIM], 0.3);
+                layer("ssm_f_b.weight", &[KDA_DIM, D_INNER], 0.3);
+                layer("ssm_g.weight", &[EMBD, D_INNER], 0.3);
+                layer("ssm_dt.bias", &[D_INNER], 0.5);
+                layer("ssm_beta.weight", &[EMBD, HEADS], 0.3);
+                layer("ssm_norm.weight", &[KDA_DIM], 0.0);
+                layer("attn_output.weight", &[D_INNER, EMBD], 0.3);
+            } else {
+                layer("attn_q_a.weight", &[EMBD, Q_LORA], 0.3);
+                layer("attn_q_a_norm.weight", &[Q_LORA], 0.0);
+                layer("attn_q_b.weight", &[Q_LORA, HEADS * HEAD_K], 0.3);
+                layer("attn_kv_a_mqa.weight", &[EMBD, KV_LORA + ROPE], 0.3);
+                layer("attn_kv_a_norm.weight", &[KV_LORA], 0.0);
+                layer("attn_k_b.weight", &[HEAD_K - ROPE, KV_LORA, HEADS], 0.3);
+                layer("attn_v_b.weight", &[KV_LORA, HEAD_V, HEADS], 0.3);
+                layer("attn_gate.weight", &[EMBD, HEADS * HEAD_V], 0.3);
+                layer("attn_output.weight", &[HEADS * HEAD_V, EMBD], 0.3);
+            }
+            layer("ffn_norm.weight", &[EMBD], 0.0);
+            if i == 0 {
+                layer("ffn_gate.weight", &[EMBD, FF], 0.3);
+                layer("ffn_up.weight", &[EMBD, FF], 0.3);
+                layer("ffn_down.weight", &[FF, EMBD], 0.3);
+            } else {
+                layer("ffn_gate_inp.weight", &[EMBD, EXPERTS], 0.5);
+                layer("exp_probs_b.bias", &[EXPERTS], 0.1);
+                layer("ffn_routed_down.weight", &[EMBD, LATENT], 0.3);
+                layer("ffn_routed_norm.weight", &[LATENT], 0.0);
+                layer("ffn_routed_up.weight", &[LATENT, EMBD], 0.3);
+                layer("ffn_gate_exps.weight", &[LATENT, FF, EXPERTS], 0.3);
+                layer("ffn_up_exps.weight", &[LATENT, FF, EXPERTS], 0.3);
+                layer("ffn_down_exps.weight", &[FF, LATENT, EXPERTS], 0.3);
+                layer("ffn_gate_shexp.weight", &[EMBD, FF], 0.3);
+                layer("ffn_up_shexp.weight", &[EMBD, FF], 0.3);
+                layer("ffn_down_shexp.weight", &[FF, EMBD], 0.3);
+            }
+        }
+
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "orangu-kimi3-synthetic-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let scales: std::collections::HashMap<String, f32> =
+            plans.iter().map(|(t, s)| (t.name.clone(), *s)).collect();
+        let tensors: Vec<TensorPlan> = plans.into_iter().map(|(t, _)| t).collect();
+        crate::gguf_write::write(
+            &path,
+            &metadata,
+            &tensors,
+            |t| {
+                let scale = scales[&t.name];
+                Ok(if scale == 0.0 {
+                    vec![1.0; t.elements()]
+                } else {
+                    weights(&t.name, t.elements(), scale)
+                })
+            },
+            &|_, _, _| {},
+        )
+        .expect("write the synthetic model");
+        let loaded = LoadedModel::open(&path).expect("open the synthetic model");
+        std::fs::remove_file(&path).ok();
+        Kimi3Model::load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+            .expect("build the synthetic model")
+    }
+
+    #[test]
+    fn the_pieces_compute_what_one_pass_does_at_every_split() {
+        let model = synthetic_model();
+        let tokens: Vec<u32> = (0..12).map(|i| 17 + i * 11 % 250).collect();
+        let cuts = crate::engine::arch::split_checks::check_every_split(&model, &tokens, 8);
+        assert_eq!(cuts, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn the_stream_widens_by_one_row_per_banked_checkpoint() {
+        let model = synthetic_model();
+        let rows: Vec<usize> = (0..=KV_HEADS.len())
+            .map(|at| model.stream_width(at) / EMBD as usize)
+            .collect();
+        assert_eq!(rows, vec![1, 2, 2, 2, 3, 3, 3, 4]);
     }
 }

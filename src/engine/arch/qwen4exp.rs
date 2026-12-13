@@ -1134,7 +1134,7 @@ impl ModelForward for Qwen4ExpModel {
         true
     }
 
-    fn stream_width(&self) -> usize {
+    fn stream_width(&self, _at: usize) -> usize {
         self.hc * self.dims.n_embd
     }
 
@@ -1172,7 +1172,7 @@ impl ModelForward for Qwen4ExpModel {
         layers: std::ops::Range<usize>,
         start_pos: usize,
     ) -> Result<Vec<f32>> {
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         anyhow::ensure!(
             hidden.len() == tokens.len() * width,
             "hidden state holds {} values, expected {} rows of {width}",
@@ -1205,7 +1205,7 @@ impl ModelForward for Qwen4ExpModel {
 
     /// The head mixer's collapse, the model's last normalization.
     fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         anyhow::ensure!(
             hidden.len() == n_rows * width,
             "hidden state holds {} values, expected {n_rows} rows of {width}",
@@ -1217,7 +1217,7 @@ impl ModelForward for Qwen4ExpModel {
     }
 
     fn head(&self, hidden: &[f32], n_rows: usize) -> Result<Vec<Vec<f32>>> {
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         anyhow::ensure!(
             hidden.len() == n_rows * width,
             "hidden state holds {} values, expected {n_rows} rows of {width}",

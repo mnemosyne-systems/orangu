@@ -684,7 +684,7 @@ pub fn sync_bench(
         peer,
         tokens: tokens.unwrap_or(50),
         layers: layers.unwrap_or(config.n_layer),
-        hidden: hidden.unwrap_or(node.model.stream_width()),
+        hidden: hidden.unwrap_or(node.model.stream_width(config.n_layer)),
     };
     ask.check().map_err(|why| (400, why))?;
     node.sync_bench(&ask)
@@ -1924,9 +1924,10 @@ impl Node {
         }))
     }
 
-    /// The bytes of the hidden state that cross a link each way, a position.
-    fn hidden_bytes(&self) -> f64 {
-        let width = self.model.stream_width() as f64;
+    /// The bytes a position of the hidden state takes crossing a link at a
+    /// cut before layer `at`.
+    fn hidden_bytes(&self, at: usize) -> f64 {
+        let width = self.model.stream_width(at) as f64;
         match self.settings.activations {
             ActivationFormat::F32 => 4.0 * width,
             ActivationFormat::F16 => 2.0 * width,
@@ -2073,12 +2074,13 @@ impl Node {
         }
         let model = self.model.clone();
         let allowed = move |at: usize| model.split_allowed(at);
+        let hidden_bytes = |at: usize| self.hidden_bytes(at);
         super::divide::tree_ms(
             &members,
             &super::divide::Model {
                 layer_bytes: &self.layer_bytes,
                 head_bytes: self.head_bytes,
-                hidden_bytes: self.hidden_bytes(),
+                hidden_bytes: &hidden_bytes,
                 local_layers: self.settings.local_layers,
                 allowed: &allowed,
             },
@@ -3256,17 +3258,16 @@ impl Node {
                         .iter()
                         .find(|(name, _)| *name == e.node)
                         .and_then(|(_, link)| *link),
+                    hidden_bytes: self.hidden_bytes(e.layer_start as usize),
                 }
             })
             .collect();
-        let hidden_bytes = self.hidden_bytes();
         let width = super::pipeline::sub_chunk();
         super::prefill::Inputs {
             tree_tokens,
             all_tokens,
             part: super::prefill::width(),
             pipelined: width > 0 && super::pipeline::pipelining(),
-            hidden_bytes,
             total_bytes: self.layer_bytes.iter().sum(),
             nodes,
             local_row_bytes: rows_of(pipeline.local_layers()),
@@ -3886,6 +3887,7 @@ impl Node {
         path: &[String],
         terms: Terms,
     ) -> Box<dyn Stage> {
+        let width = self.model.stream_width(layers.start);
         let stage = MessageStage::over(link.clone(), layers.clone(), terms.activations);
         if self.standby_links().is_empty() {
             return Box::new(stage);
@@ -3898,7 +3900,6 @@ impl Node {
                 .ok_or_else(|| anyhow::anyhow!("the node has stopped"))?;
             node.take_standby(layers, &path, terms, lost)
         });
-        let width = self.model.stream_width();
         match GuardedStage::new(Arc::new(stage), width, take) {
             Some(guarded) => Box::new(guarded),
             None => {

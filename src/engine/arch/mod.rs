@@ -4393,9 +4393,8 @@ pub trait ModelForward: Send + Sync {
     /// [`Self::head`] — which is what spreading one model over a tree of
     /// workers needs (`crate::workers`). `false` by default: an architecture
     /// whose layers pass state between them that does not fit in a row of
-    /// [`Self::stream_width`] values (banked residuals, cross-layer
-    /// residuals) cannot be cut at a layer boundary until that state has a
-    /// place on the wire.
+    /// [`Self::stream_width`] values cannot be cut at a layer boundary until
+    /// that state has a place on the wire.
     fn supports_layer_split(&self) -> bool {
         false
     }
@@ -4445,16 +4444,18 @@ pub trait ModelForward: Send + Sync {
         self.new_kv_cache(capacity)
     }
 
-    /// How many values one position's row of the stream between layers
-    /// holds: what [`Self::embed`] and [`Self::forward_layers`] return and
-    /// [`Self::head`] reads. `n_embd`, unless the model carries more than
-    /// one residual vector (hyper-connections).
-    fn stream_width(&self) -> usize {
+    /// How many values one position's row of the stream entering layer
+    /// `at` holds: what [`Self::embed`] (`at == 0`) and
+    /// [`Self::forward_layers`] return and [`Self::head`] (`at == n_layer`)
+    /// reads. `n_embd`, unless the model carries more than one residual
+    /// vector (hyper-connections) or banks earlier ones (Kimi-K3).
+    fn stream_width(&self, at: usize) -> usize {
+        let _ = at;
         self.config().n_embd
     }
 
     /// The residual stream entering layer 0 for `tokens`: `[n_tokens,
-    /// stream_width]`, row-major. Only valid when
+    /// stream_width(0)]`, row-major. Only valid when
     /// [`Self::supports_layer_split`].
     fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         let _ = tokens;
@@ -6961,7 +6962,7 @@ pub mod split_checks {
     ) -> Vec<usize> {
         assert!(model.supports_layer_split());
         let n = model.config().n_layer;
-        let width = model.stream_width();
+        let width = model.stream_width(n);
         let capacity = tokens.len();
         let chunks =
             || std::iter::once((0, prompt)).chain((prompt..tokens.len()).map(|pos| (pos, pos + 1)));
@@ -6986,6 +6987,7 @@ pub mod split_checks {
                     let x = model
                         .forward_layers(&mut first, x, chunk, 0..at, from)
                         .unwrap();
+                    assert_eq!(x.len(), chunk.len() * model.stream_width(at));
                     let x = model
                         .forward_layers(&mut second, x, chunk, at..n, from)
                         .unwrap();

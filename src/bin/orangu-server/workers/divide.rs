@@ -105,8 +105,9 @@ pub struct Model<'a> {
     pub layer_bytes: &'a [u64],
     /// The output head's bytes, read on the top-level node once a token.
     pub head_bytes: u64,
-    /// Bytes of the hidden state that cross each link, each way, a token.
-    pub hidden_bytes: f64,
+    /// Bytes of the hidden state a token at a cut before a layer: what
+    /// crosses a link there.
+    pub hidden_bytes: &'a dyn Fn(usize) -> f64,
     pub local_layers: LocalLayers,
     /// Where the model may be cut (`ModelForward::split_allowed`).
     pub allowed: &'a dyn Fn(usize) -> bool,
@@ -150,7 +151,9 @@ pub fn tree_ms(members: &[Member], model: &Model) -> Option<f64> {
             let compute = step_ms(bytes, member.rate, member.fixed_ms).unwrap_or(f64::INFINITY);
             let hop = member.hop.map_or(0.0, |(rtt, bandwidth)| {
                 let moving = if bandwidth > 0.0 {
-                    2.0 * model.hidden_bytes / bandwidth * 1e3
+                    ((model.hidden_bytes)(layers.start) + (model.hidden_bytes)(layers.end))
+                        / bandwidth
+                        * 1e3
                 } else {
                     0.0
                 };
@@ -421,7 +424,7 @@ mod tests {
         Model {
             layer_bytes: layers,
             head_bytes: 0,
-            hidden_bytes: 4096.0,
+            hidden_bytes: &|_| 4096.0,
             local_layers: LocalLayers::Auto,
             allowed,
         }
