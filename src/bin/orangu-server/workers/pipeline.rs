@@ -705,7 +705,7 @@ impl LayerPipeline {
     /// rows through the model's output head, which only the node running the
     /// final layer may apply.
     fn finish(&self, mut x: Vec<f32>, rows: Rows) -> Result<Vec<f32>> {
-        let width = self.model.stream_width();
+        let width = self.model.stream_width(self.local.end);
         match rows {
             Rows::None => x.clear(),
             Rows::Last | Rows::LastLogits if x.len() > width => {

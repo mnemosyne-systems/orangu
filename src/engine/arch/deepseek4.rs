@@ -1307,7 +1307,7 @@ impl ModelForward for Deepseek4Model {
     ) -> Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "forward called with no tokens");
         let x = self.trunk(&mut Seqs::One { cache, start_pos }, tokens)?;
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         Ok(self
             .head(&x[(tokens.len() - 1) * width..], 1)?
             .pop()
@@ -1320,7 +1320,7 @@ impl ModelForward for Deepseek4Model {
         true
     }
 
-    fn stream_width(&self) -> usize {
+    fn stream_width(&self, _at: usize) -> usize {
         self.hyper.count * self.config.n_embd
     }
 
@@ -1356,7 +1356,7 @@ impl ModelForward for Deepseek4Model {
         layers: std::ops::Range<usize>,
         start_pos: usize,
     ) -> Result<Vec<f32>> {
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         anyhow::ensure!(
             hidden.len() == tokens.len() * width,
             "hidden state holds {} values, expected {} rows of {width}",
@@ -1373,7 +1373,7 @@ impl ModelForward for Deepseek4Model {
     }
 
     fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         anyhow::ensure!(
             hidden.len() == n_rows * width,
             "hidden state holds {} values, expected {n_rows} rows of {width}",

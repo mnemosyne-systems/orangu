@@ -923,7 +923,10 @@ impl SessionStore {
         let session = forward.session;
         let start_pos = forward.start_pos as usize;
         let n_tokens = forward.tokens.len();
-        let width = self.pipeline.model().stream_width();
+        let width = self
+            .pipeline
+            .model()
+            .stream_width(self.pipeline.layers().start);
         if n_tokens == 0
             || forward.hidden.rows as usize != n_tokens
             || forward.hidden.width as usize != width
@@ -1012,8 +1015,8 @@ impl SessionStore {
     }
 
     fn result(&self, forward: &Forward, out: Vec<f32>) -> ForwardResult {
-        let width = self.pipeline.model().stream_width();
         let layers = self.pipeline.layers();
+        let width = self.pipeline.model().stream_width(layers.end);
         ForwardResult {
             session: forward.session,
             step: forward.step,

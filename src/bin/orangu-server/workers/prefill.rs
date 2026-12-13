@@ -110,6 +110,8 @@ pub struct TreeNode {
     /// The link from this node's parent to it, when the top-level node timed
     /// it: round trip and bytes a second each way.
     pub link: Option<(Duration, f64)>,
+    /// Bytes a position of the stream entering its layers takes.
+    pub hidden_bytes: f64,
 }
 
 /// A worker directly below the top-level node: who its rows go to.
@@ -149,8 +151,6 @@ pub struct Inputs {
     /// The width the tree's parts are cut to, and whether they overlap.
     pub part: usize,
     pub pipelined: bool,
-    /// Bytes a position of the residual stream takes between two nodes.
-    pub hidden_bytes: f64,
     /// Every layer's weights, in bytes.
     pub total_bytes: u64,
     /// The plan's nodes, in layer order.
@@ -213,7 +213,7 @@ pub fn tree_seconds(inputs: &Inputs) -> Option<f64> {
         }
         let compute = node.bytes as f64 / (node.rate as f64 * 1e9) * scale;
         let hop = node.link.map_or(0.0, |(rtt, bandwidth)| {
-            part as f64 * inputs.hidden_bytes / bandwidth.max(1.0) + rtt.as_secs_f64() / 2.0
+            part as f64 * node.hidden_bytes / bandwidth.max(1.0) + rtt.as_secs_f64() / 2.0
         });
         times.push(compute + node.fixed_ms as f64 / 1e3 + hop);
     }
@@ -443,7 +443,7 @@ pub fn run_whole(
     ensure!(!tokens.is_empty(), "a prompt needs at least one token");
     movable(model).map_err(|why| anyhow::anyhow!(why))?;
     let n_layer = model.config().n_layer;
-    let row = model.stream_width();
+    let row = model.stream_width(n_layer);
     let mut cache = model.new_kv_cache_for_layers(0..n_layer, tokens.len());
     let mut last = Vec::new();
     for (i, part) in tokens.chunks(width.max(1)).enumerate() {
@@ -541,6 +541,7 @@ mod tests {
             rate: 0.5,
             fixed_ms: 5.0,
             link,
+            hidden_bytes: 2.0 * 2048.0,
         };
         let branch = |addr: &str| Branch {
             addr: addr.to_string(),
@@ -553,7 +554,6 @@ mod tests {
             all_tokens: tokens,
             part: 128,
             pipelined: true,
-            hidden_bytes: 2.0 * 2048.0,
             total_bytes: 900_000_000,
             nodes: vec![node(None), node(Some((MS, LAN))), node(Some((MS, LAN)))],
             local_row_bytes: 8 * 1024 * 5,

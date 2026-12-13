@@ -831,7 +831,7 @@ impl Deepseek41Model {
     fn pack(&self, x: &[f32], pre: Option<&[f32]>, n_tokens: usize) -> Vec<f32> {
         let hc = self.hyper.count;
         let streams = hc * self.config.n_embd;
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         let mut rows = vec![0f32; n_tokens * width];
         for (t, row) in rows.chunks_exact_mut(width).enumerate() {
             row[..streams].copy_from_slice(&x[t * streams..(t + 1) * streams]);
@@ -847,7 +847,7 @@ impl Deepseek41Model {
         let hc = self.hyper.count;
         let streams = hc * self.config.n_embd;
         let (mut x, mut pre) = (Vec::new(), Vec::new());
-        for row in rows.chunks_exact(self.stream_width()) {
+        for row in rows.chunks_exact(self.stream_width(0)) {
             x.extend_from_slice(&row[..streams]);
             pre.extend_from_slice(&row[streams..streams + hc]);
         }
@@ -1382,7 +1382,7 @@ impl ModelForward for Deepseek41Model {
         })
     }
 
-    fn stream_width(&self) -> usize {
+    fn stream_width(&self, _at: usize) -> usize {
         self.hyper.count * self.config.n_embd + self.pre_width()
     }
 
@@ -1429,7 +1429,7 @@ impl ModelForward for Deepseek41Model {
         layers: std::ops::Range<usize>,
         start_pos: usize,
     ) -> Result<Vec<f32>> {
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         anyhow::ensure!(
             hidden.len() == tokens.len() * width,
             "hidden state holds {} values, expected {} rows of {width}",
@@ -1450,7 +1450,7 @@ impl ModelForward for Deepseek41Model {
     }
 
     fn final_norm(&self, hidden: Vec<f32>, n_rows: usize) -> Result<Vec<f32>> {
-        let width = self.stream_width();
+        let width = self.stream_width(0);
         anyhow::ensure!(
             hidden.len() == n_rows * width,
             "hidden state holds {} values, expected {n_rows} rows of {width}",
@@ -2043,7 +2043,7 @@ mod batch_tests {
         let tokens: Vec<u32> = (0..40u32).map(|i| 100 + (i * 53) % 2000).collect();
         let cuts = crate::engine::arch::split_checks::check_every_split(&model, &tokens, 33);
         assert_eq!(cuts, vec![1, 3]);
-        assert_eq!(model.stream_width() % 32, 0);
+        assert_eq!(model.stream_width(0) % 32, 0);
     }
 
     /// Only a slice with an Engram layer (1 and 4) keeps the token ids.
