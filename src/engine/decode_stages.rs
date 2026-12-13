@@ -141,11 +141,19 @@ pub enum Stage {
     Ple,
     /// A sparse-attention indexer choosing each query's key set.
     Indexer,
+    /// Block attention residuals: a softmax over depth that mixes earlier
+    /// blocks' outputs into a sub-layer's input.
+    DepthMix,
+    /// Causal short convolutions over a sub-layer's input or output.
+    Conv,
+    /// A looped core's message controllers, gating the previous pass into
+    /// each sub-layer's input.
+    LoopControl,
 }
 
 impl Stage {
     /// Every stage, in report order.
-    pub const ALL: [Stage; 21] = [
+    pub const ALL: [Stage; 24] = [
         Stage::Forward,
         Stage::Embed,
         Stage::RecurrentProject,
@@ -167,6 +175,9 @@ impl Stage {
         Stage::HcMix,
         Stage::Ple,
         Stage::Indexer,
+        Stage::DepthMix,
+        Stage::Conv,
+        Stage::LoopControl,
     ];
 
     /// The name this stage is reported under. Dotted, so a reader can see the
@@ -194,6 +205,9 @@ impl Stage {
             Stage::HcMix => "hc.mix",
             Stage::Ple => "ple",
             Stage::Indexer => "indexer",
+            Stage::DepthMix => "depth.mix",
+            Stage::Conv => "conv",
+            Stage::LoopControl => "loop.control",
         }
     }
 
@@ -228,6 +242,9 @@ impl Stage {
             Stage::HcMix => 18,
             Stage::Ple => 19,
             Stage::Indexer => 20,
+            Stage::DepthMix => 21,
+            Stage::Conv => 22,
+            Stage::LoopControl => 23,
         }
     }
 }

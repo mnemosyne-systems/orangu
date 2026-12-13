@@ -78,6 +78,7 @@ use std::sync::Arc;
 
 use super::{ExpertProjection, ModelForward, Seqs};
 use crate::engine::backend::{Backend, MatmulOp};
+use crate::engine::decode_stages::{self, Stage};
 use crate::engine::kv_cache::{KvCache, RecurrentSpec};
 use crate::engine::loader::{ExpertQuantMatrix, LoadedModel, ModelConfig, QuantMatrix};
 use crate::engine::moe_stats;
@@ -703,6 +704,7 @@ impl Inkling2Model {
         ctrl: usize,
         n_tokens: usize,
     ) -> Vec<f32> {
+        let _stage = decode_stages::enter(Stage::LoopControl);
         let n_embd = self.config.n_embd;
         let mut joined = vec![0f32; n_tokens * 2 * n_embd];
         joined
@@ -713,6 +715,9 @@ impl Inkling2Model {
                 rms_norm_plain(a, &cur[t * n_embd..(t + 1) * n_embd]);
                 rms_norm_plain(b, &message[t * n_embd..(t + 1) * n_embd]);
             });
+        if let Some(out) = control_f32(&joined, cur, message, lp, ctrl, n_tokens, n_embd) {
+            return out;
+        }
         let g = backend.matmul(&joined, n_tokens, &lp.down[ctrl]);
         let mut gf = backend.matmul_batch(&[
             MatmulOp {
@@ -898,6 +903,7 @@ impl Inkling2Model {
                 w: vp,
             });
         }
+        let project = decode_stages::enter(Stage::AttnProject);
         let mut outs = backend.matmul_batch(&ops).into_iter();
         let mut q = outs.next().unwrap();
         let mut k = outs.next().unwrap();
@@ -907,6 +913,7 @@ impl Inkling2Model {
         let sinks = outs.next().unwrap();
         let k_dyn = outs.next();
         let v_dyn = outs.next();
+        drop(project);
 
         let base = slot * CONV_PER_SLOT;
         self.convolve(
@@ -928,6 +935,7 @@ impl Inkling2Model {
             v_dyn.as_deref().map(|d| (d, n_head_kv)),
         );
 
+        let core = decode_stages::enter(Stage::Attn);
         let positions: Vec<usize> = (0..n_tokens).map(|t| seqs.pos(t)).collect();
         // Queries and bias coefficients: per-channel scale, clip, and the
         // length temperature on a full-attention layer.
@@ -973,63 +981,85 @@ impl Inkling2Model {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let extent = layer.extent;
 
+        // One task a (token, KV head): the group's query heads walk the keys
+        // and values together, so each cached row is read once per group
+        // rather than once per query head. `ctx` holds a group's heads
+        // contiguously, `[t][kv_head][group][head_dim]`.
         let mut ctx = vec![0f32; n_tokens * q_dim];
-        ctx.par_chunks_mut(head_dim).enumerate().for_each_init(
-            || (Vec::<f32>::new(), Vec::<f32>::new()),
-            |(bias, scores), (index, out)| {
-                let t = index / n_head;
-                let h = index % n_head;
-                let qpos = positions[t];
-                let cache = layer_caches[t];
-                let first = if layer.is_swa {
-                    qpos.saturating_sub(self.n_swa - 1)
-                } else {
-                    0
-                };
-                let n_keys = qpos - first + 1;
+        ctx.par_chunks_mut(group * head_dim)
+            .enumerate()
+            .for_each_init(
+                || (Vec::<f32>::new(), Vec::<f32>::new()),
+                |(bias, scores), (index, out)| {
+                    let t = index / n_head_kv;
+                    let kv_head = index % n_head_kv;
+                    let qpos = positions[t];
+                    let cache = layer_caches[t];
+                    let first = if layer.is_swa {
+                        qpos.saturating_sub(self.n_swa - 1)
+                    } else {
+                        0
+                    };
+                    let n_keys = qpos - first + 1;
+                    let heads = kv_head * group..(kv_head + 1) * group;
 
-                // This (token, head)'s bias per distance, out to the
-                // distances this query reaches; zero past the bank.
-                let width = extent.min(n_keys);
-                let coeffs = &r[(t * n_head + h) * n_rel..(t * n_head + h + 1) * n_rel];
-                bias.clear();
-                bias.extend(
-                    (0..width)
-                        .map(|d| tensor::dot(&layer.rel_bias[d * n_rel..(d + 1) * n_rel], coeffs)),
-                );
+                    // Each head's bias per distance, out to the distances this
+                    // query reaches; zero past the bank. `bias` and `scores` are
+                    // `[group][..]`.
+                    let width = extent.min(n_keys);
+                    bias.clear();
+                    for h in heads.clone() {
+                        let coeffs = &r[(t * n_head + h) * n_rel..(t * n_head + h + 1) * n_rel];
+                        bias.extend((0..width).map(|d| {
+                            tensor::dot(&layer.rel_bias[d * n_rel..(d + 1) * n_rel], coeffs)
+                        }));
+                    }
 
-                let qv = &q[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
-                let kv_head = h / group;
-                scores.clear();
-                scores.extend((first..=qpos).map(|p| {
-                    let dist = qpos - p;
-                    let b = if dist < width { bias[dist] } else { 0.0 };
-                    tensor::dot(qv, cache.key_at(p, kv_head, head_dim)) * scale + b
-                }));
-                // The sink takes part in the normalization and adds no
-                // value.
-                let sink = sinks[t * n_head + h];
-                let max = scores.iter().copied().fold(sink, f32::max);
-                let mut denom = (sink - max).exp();
-                for s in scores.iter_mut() {
-                    *s = (*s - max).exp();
-                    denom += *s;
-                }
-                let inv = 1.0 / denom;
-                for (i, &w) in scores.iter().enumerate() {
-                    tensor::axpy_inplace(
-                        out,
-                        cache.value_at(first + i, kv_head, head_dim),
-                        w * inv,
-                    );
-                }
-            },
-        );
+                    scores.clear();
+                    scores.resize(group * n_keys, 0.0);
+                    for (i, p) in (first..=qpos).enumerate() {
+                        let key = cache.key_at(p, kv_head, head_dim);
+                        let dist = qpos - p;
+                        for (g, h) in heads.clone().enumerate() {
+                            let qv = &q[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
+                            let b = if dist < width {
+                                bias[g * width + dist]
+                            } else {
+                                0.0
+                            };
+                            scores[g * n_keys + i] = tensor::dot(qv, key) * scale + b;
+                        }
+                    }
+                    // The sink takes part in the normalization and adds no
+                    // value.
+                    for (g, h) in heads.clone().enumerate() {
+                        let row = &mut scores[g * n_keys..(g + 1) * n_keys];
+                        let sink = sinks[t * n_head + h];
+                        let max = row.iter().copied().fold(sink, f32::max);
+                        let mut denom = (sink - max).exp();
+                        for s in row.iter_mut() {
+                            *s = (*s - max).exp();
+                            denom += *s;
+                        }
+                        let inv = 1.0 / denom;
+                        row.iter_mut().for_each(|s| *s *= inv);
+                    }
+                    for i in 0..n_keys {
+                        let value = cache.value_at(first + i, kv_head, head_dim);
+                        for (g, dst) in out.chunks_exact_mut(head_dim).enumerate() {
+                            tensor::axpy_inplace(dst, value, scores[g * n_keys + i]);
+                        }
+                    }
+                },
+            );
         ctx.par_iter_mut()
             .zip(gate.par_iter())
             .for_each(|(c, &g)| *c *= tensor::sigmoid(g));
+        drop(core);
 
+        let out_stage = decode_stages::enter(Stage::AttnOut);
         let mut out = backend.matmul(&ctx, n_tokens, &layer.wo);
+        drop(out_stage);
         self.convolve(
             seqs,
             base + CONV_ATTN,
@@ -1060,6 +1090,7 @@ impl Inkling2Model {
         kernel: &[f32],
         dynamic: Option<(&[f32], usize)>,
     ) {
+        let _stage = decode_stages::enter(Stage::Conv);
         let taps = self.conv_taps;
         let hist_w = taps - 1;
         let factor = if dynamic.is_some() { 2 } else { 1 };
@@ -1104,6 +1135,7 @@ impl Inkling2Model {
 
         let logits = super::moe_router_logits(backend, normed, n_tokens, &layer.gate_inp);
         let n_logit = self.n_expert;
+        let select = decode_stages::enter(Stage::FfnSelect);
         let mut selection: Vec<Vec<(usize, f32)>> = (0..n_tokens)
             .map(|t| {
                 let probs: Vec<f32> = logits[t * n_logit..(t + 1) * n_logit]
@@ -1131,6 +1163,7 @@ impl Inkling2Model {
         for picks in &selection {
             picks.iter().for_each(|&(e, _)| recorder.select(e));
         }
+        drop(select);
 
         let (beta, lb) = (self.situ_beta, self.situ_linear_beta);
         let situ = |gate: &[f32], up: &[f32]| -> Vec<f32> {
@@ -1141,9 +1174,11 @@ impl Inkling2Model {
         };
         let gu_scale = layer.gate_up_scale.as_deref();
         let down_scale = layer.down_scale.as_deref();
-        let contribs = if (super::gpu_experts() || super::expert_gemm_wide(selection.len()))
-            && backend.as_wgpu().is_some()
-        {
+        // The streamed device GEMM loses to the host at every width this
+        // model's chunks reach, so it runs only when the operator sets
+        // `ORANGU_EXPERT_GEMM_TOKENS` (or `ORANGU_GPU_EXPERTS`).
+        let streamed = super::expert_gemm_tokens_set() && super::expert_gemm_wide(selection.len());
+        let contribs = if (super::gpu_experts() || streamed) && backend.as_wgpu().is_some() {
             super::evaluate_routed_experts_batched_views(
                 backend,
                 &selection,
@@ -1216,6 +1251,7 @@ impl Inkling2Model {
         };
         recorder.loaded_once_per_distinct_expert();
 
+        let combine = decode_stages::enter(Stage::FfnCombine);
         let mut out = vec![0f32; n_tokens * n_embd];
         for (t, parts) in contribs.iter().enumerate() {
             let dst = &mut out[t * n_embd..(t + 1) * n_embd];
@@ -1223,6 +1259,7 @@ impl Inkling2Model {
                 tensor::add_inplace(dst, part);
             }
         }
+        drop(combine);
         recorder.commit(n_tokens);
         out
     }
@@ -1242,6 +1279,7 @@ impl Inkling2Model {
             );
         }
 
+        let embed = decode_stages::enter(Stage::Embed);
         let mut cur = vec![0f32; n_tokens * n_embd];
         for (t, &tok) in tokens.iter().enumerate() {
             let tok = tok as usize;
@@ -1249,6 +1287,7 @@ impl Inkling2Model {
             cur[t * n_embd..(t + 1) * n_embd].copy_from_slice(&self.tok_embeddings.row(tok));
         }
         tensor::rmsnorm_inplace(&mut cur, &self.tok_embd_norm, n_tokens, n_embd, cfg.rms_eps);
+        drop(embed);
 
         let decode = crate::engine::backend::DecodeKernels::for_batch(
             self.backend.as_ref(),
@@ -1327,6 +1366,7 @@ impl Inkling2Model {
     /// The vocabulary projection, softcap and padding mask over `n_rows`
     /// final hidden states.
     fn project_logits(&self, backend: &dyn Backend, hidden: &[f32], n_rows: usize) -> Vec<f32> {
+        let _stage = decode_stages::enter(Stage::Head);
         let mut logits = backend.matmul(hidden, n_rows, &self.output_weight);
         if self.softcap > 0.0 {
             tensor::softcap_inplace(&mut logits, self.softcap);
@@ -1339,6 +1379,112 @@ impl Inkling2Model {
         }
         logits
     }
+}
+
+/// The tokens at or under which [`control_f32`] splits a controller's rows
+/// across the pool; a wider step splits its tokens.
+const CONTROL_F32_MAX_TOKENS: usize = 4;
+
+/// A loop controller read straight from its `F32`
+/// weights on the host: `down` (`rank` rows of `2 * n_embd`) split a row a
+/// task across the pool, then `gain` and `forget` (`n_embd` rows of
+/// `rank`) row by row with the update `c - tanh(f) c + tanh(g) m` fused in.
+/// The backend's matmul keeps a 64-row floor per task, which ran the
+/// 64-row `down` on one core, and a wide step's controller paid two device
+/// round trips. `None` for other weight types: the caller's backend path
+/// then runs.
+fn control_f32(
+    joined: &[f32],
+    cur: &[f32],
+    message: &[f32],
+    lp: &LoopLayer,
+    ctrl: usize,
+    n_tokens: usize,
+    n_embd: usize,
+) -> Option<Vec<f32>> {
+    fn rows(m: &QuantMatrix) -> Option<&[f32]> {
+        if m.ggml_type() != crate::engine::quant::GGML_TYPE_F32 {
+            return None;
+        }
+        bytemuck::try_cast_slice(m.raw_bytes()).ok()
+    }
+    let (down, gain, forget) = (
+        rows(&lp.down[ctrl])?,
+        rows(&lp.gain[ctrl])?,
+        rows(&lp.forget[ctrl])?,
+    );
+    let in_dim = 2 * n_embd;
+    let rank = lp.down[ctrl].out_dim;
+    if lp.down[ctrl].in_dim != in_dim
+        || lp.gain[ctrl].in_dim != rank
+        || lp.forget[ctrl].in_dim != rank
+        || lp.gain[ctrl].out_dim != n_embd
+        || lp.forget[ctrl].out_dim != n_embd
+    {
+        return None;
+    }
+
+    if n_tokens > CONTROL_F32_MAX_TOKENS {
+        // A wide step: one task a token, each reading the controller's
+        // 2.4 MB of weights from the cache, both projections and the
+        // update in the task.
+        let mut out = vec![0f32; n_tokens * n_embd];
+        out.par_chunks_mut(n_embd)
+            .enumerate()
+            .for_each_init(Vec::new, |g, (t, dst)| {
+                let x = &joined[t * in_dim..(t + 1) * in_dim];
+                g.clear();
+                g.extend((0..rank).map(|r| tensor::dot(&down[r * in_dim..(r + 1) * in_dim], x)));
+                let (c, m) = (
+                    &cur[t * n_embd..(t + 1) * n_embd],
+                    &message[t * n_embd..(t + 1) * n_embd],
+                );
+                for (r, o) in dst.iter_mut().enumerate() {
+                    let ga = tensor::dot(&gain[r * rank..(r + 1) * rank], g);
+                    let fo = tensor::dot(&forget[r * rank..(r + 1) * rank], g);
+                    *o = c[r] - fo.tanh() * c[r] + ga.tanh() * m[r];
+                }
+            });
+        return Some(out);
+    }
+
+    // `[n_tokens][rank]`.
+    let mut g = vec![0f32; n_tokens * rank];
+    let by_row: Vec<[f32; CONTROL_F32_MAX_TOKENS]> = (0..rank)
+        .into_par_iter()
+        .map(|r| {
+            let w = &down[r * in_dim..(r + 1) * in_dim];
+            let mut v = [0f32; CONTROL_F32_MAX_TOKENS];
+            for (t, slot) in v.iter_mut().enumerate().take(n_tokens) {
+                *slot = tensor::dot(w, &joined[t * in_dim..(t + 1) * in_dim]);
+            }
+            v
+        })
+        .collect();
+    for (r, v) in by_row.iter().enumerate() {
+        for t in 0..n_tokens {
+            g[t * rank + r] = v[t];
+        }
+    }
+
+    let mut out = vec![0f32; n_tokens * n_embd];
+    for t in 0..n_tokens {
+        let gt = &g[t * rank..(t + 1) * rank];
+        let (c, m) = (
+            &cur[t * n_embd..(t + 1) * n_embd],
+            &message[t * n_embd..(t + 1) * n_embd],
+        );
+        out[t * n_embd..(t + 1) * n_embd]
+            .par_iter_mut()
+            .with_min_len(128)
+            .enumerate()
+            .for_each(|(r, o)| {
+                let ga = tensor::dot(&gain[r * rank..(r + 1) * rank], gt);
+                let fo = tensor::dot(&forget[r * rank..(r + 1) * rank], gt);
+                *o = c[r] - fo.tanh() * c[r] + ga.tanh() * m[r];
+            });
+    }
+    Some(out)
 }
 
 /// `x / sqrt(mean(x²) + 1e-6)`, out of place.
@@ -1393,6 +1539,7 @@ fn mix(
     n_embd: usize,
     n_tokens: usize,
 ) -> Vec<Vec<f32>> {
+    let _stage = decode_stages::enter(Stage::DepthMix);
     let n_q = queries.len() / n_embd;
     let n_states = blocks.len() + 1;
     let scale = 1.0 / (n_embd as f32).sqrt();
@@ -1471,9 +1618,30 @@ impl ModelForward for Inkling2Model {
         _slot_id: usize,
     ) -> Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "forward called with no tokens");
+        // A decode token alternates between the host's experts and the
+        // card's projections; hold the card's clock up across it.
+        let _clock = super::hold_clock_for_step(self.backend.as_ref(), tokens.len());
         let n_embd = self.config.n_embd;
         let x = self.run_layers(&mut Seqs::One { cache, start_pos }, tokens)?;
         Ok(self.project_logits(self.backend.as_ref(), &x[(tokens.len() - 1) * n_embd..], 1))
+    }
+
+    /// Every position's logits, from one pass over `tokens`. The short
+    /// convolutions' windows cannot be truncated, so this serves scoring
+    /// (`/logits`) and not a speculative verify, which a model with
+    /// recurrent state and no device verify does not run.
+    fn forward_all_logits(
+        &self,
+        cache: &mut KvCache,
+        tokens: &[u32],
+        start_pos: usize,
+        _slot_id: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(!tokens.is_empty(), "forward called with no tokens");
+        let x = self.run_layers(&mut Seqs::One { cache, start_pos }, tokens)?;
+        let flat = self.project_logits(self.backend.as_ref(), &x, tokens.len());
+        let n_vocab = flat.len() / tokens.len();
+        Ok(flat.chunks_exact(n_vocab).map(<[f32]>::to_vec).collect())
     }
 
     fn batches_decode(&self) -> bool {
@@ -1513,6 +1681,49 @@ impl ModelForward for Inkling2Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wide step's controller (one task a token) against the narrow form
+    /// (rows split across the pool) run one token at a time: the same dots
+    /// over the same weights, so the same values.
+    #[test]
+    fn wide_controller_matches_the_narrow_one_per_token() {
+        let (n_embd, rank, n_tokens) = (64usize, 8usize, CONTROL_F32_MAX_TOKENS + 3);
+        let wave = |n: usize, k: f32| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32 + 1.0) * k).sin() * 0.5).collect()
+        };
+        let lp = LoopLayer {
+            msg_query: Vec::new(),
+            down: (0..CTRL_COUNT)
+                .map(|_| {
+                    QuantMatrix::from_f32_rows(wave(rank * 2 * n_embd, 0.37), 2 * n_embd, rank)
+                })
+                .collect(),
+            gain: (0..CTRL_COUNT)
+                .map(|_| QuantMatrix::from_f32_rows(wave(n_embd * rank, 0.11), rank, n_embd))
+                .collect(),
+            forget: (0..CTRL_COUNT)
+                .map(|_| QuantMatrix::from_f32_rows(wave(n_embd * rank, 0.23), rank, n_embd))
+                .collect(),
+        };
+        let joined = wave(n_tokens * 2 * n_embd, 0.71);
+        let cur = wave(n_tokens * n_embd, 0.13);
+        let message = wave(n_tokens * n_embd, 0.29);
+        let wide = control_f32(&joined, &cur, &message, &lp, CTRL_K, n_tokens, n_embd)
+            .expect("F32 weights take the host path");
+        for t in 0..n_tokens {
+            let one = control_f32(
+                &joined[t * 2 * n_embd..(t + 1) * 2 * n_embd],
+                &cur[t * n_embd..(t + 1) * n_embd],
+                &message[t * n_embd..(t + 1) * n_embd],
+                &lp,
+                CTRL_K,
+                1,
+                n_embd,
+            )
+            .unwrap();
+            assert_eq!(one, wide[t * n_embd..(t + 1) * n_embd], "token {t}");
+        }
+    }
 
     /// The depth mixing of a single state is that state, normed: the
     /// softmax over one score is one.
@@ -1577,6 +1788,31 @@ mod tests {
 #[cfg(test)]
 mod real_model_tests {
     use super::*;
+
+    /// A batch runs every projection and expert over all of its rows at
+    /// once and a solo step over one; the short convolutions and the loop's
+    /// messages carry the difference forward.
+    const BATCH_TOLERANCE: f64 = 4e-2;
+
+    /// Run with `ORANGU_TEST_INKLING2_MODEL=/path/to/model.gguf cargo test
+    /// inkling2::real_model_tests -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_decode_batch_matches_each_rows_solo_step() {
+        let Some(vulkan) = crate::engine::backend::vulkan::VulkanBackend::try_init() else {
+            println!("no Vulkan device; nothing to check");
+            return;
+        };
+        let path =
+            std::env::var("ORANGU_TEST_INKLING2_MODEL").expect("set ORANGU_TEST_INKLING2_MODEL");
+        let loaded = LoadedModel::open(std::path::Path::new(&path)).expect("load model");
+        let model =
+            Inkling2Model::load_with_backend(&loaded, Arc::new(vulkan)).expect("build model");
+        super::super::batch_checks::decode_batch_matches_each_rows_solo_step(
+            &model,
+            BATCH_TOLERANCE,
+        );
+    }
 
     /// End-to-end against a real `unsloth/Inkling-2-Mini-GGUF` file: the
     /// predicted token, not logits within a tolerance — see

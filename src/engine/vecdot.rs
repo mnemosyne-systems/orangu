@@ -1709,6 +1709,167 @@ fn unpack_nvfp4(row: &[u8], out: &mut UnpackedRow) {
     }
 }
 
+/// An `NVFP4` sub-block scale as `(m, e)` with `ue4m3_to_f32_half(x) ==
+/// m * 2^(e - 11)`: `m` is `8 + mantissa` for a normal value and the
+/// mantissa for a subnormal one (`e` then 1); `(0, 0)` for a zero scale.
+#[inline(always)]
+fn ue4m3_parts(x: u8) -> (i16, i32) {
+    let exp = i32::from((x >> 3) & 0xF);
+    let man = i16::from(x & 0x7);
+    if x == 0x7F || (exp == 0 && man == 0) || x == 0 {
+        (0, 0)
+    } else if exp == 0 {
+        (man, 1)
+    } else {
+        (8 + man, exp)
+    }
+}
+
+/// The largest left shift an `NVFP4` sub-block's weights take to share
+/// their 32-element block's power of two in `i16`: `12 * 15 << 7` is
+/// 23040.
+const NVFP4_WIDE_MAX_SHIFT: i32 = 7;
+
+/// An `NVFP4` row unpacked for the routed-expert GEMM: each 32-element
+/// block's two sub-block mantissas folded into `i16` weights and the
+/// block's shared power of two left as one scale. A block then dots like a
+/// per-32 type, with one scale where the `i8` form has two.
+pub struct UnpackedRow16 {
+    q: Vec<i16>,
+    /// Per 32-element block.
+    scale: Vec<f32>,
+}
+
+impl UnpackedRow16 {
+    pub fn new() -> Self {
+        Self {
+            q: Vec::new(),
+            scale: Vec::new(),
+        }
+    }
+}
+
+impl Default for UnpackedRow16 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Unpacks an `NVFP4` row into [`UnpackedRow16`]. `false`, with `out`
+/// unspecified, when a block's two sub-block scales are more than
+/// [`NVFP4_WIDE_MAX_SHIFT`] powers of two apart: the caller then takes
+/// [`unpack_row`].
+pub fn unpack_nvfp4_wide(row: &[u8], in_dim: usize, out: &mut UnpackedRow16) -> bool {
+    out.q.resize(in_dim, 0);
+    out.scale.resize(in_dim / ACT_BLOCK, 0.0);
+    let mut w = [0i8; 32];
+    for (b, block) in row.as_chunks::<NVFP4_BLOCK_BYTES>().0.iter().enumerate() {
+        for pair in 0..2 {
+            let (ma, ea) = ue4m3_parts(block[pair * 2]);
+            let (mb, eb) = ue4m3_parts(block[pair * 2 + 1]);
+            let at = b * NVFP4_BLOCK + pair * 32;
+            let blk = at / ACT_BLOCK;
+            let emin = match (ma, mb) {
+                (0, 0) => {
+                    out.q[at..at + 32].fill(0);
+                    out.scale[blk] = 0.0;
+                    continue;
+                }
+                (0, _) => eb,
+                (_, 0) => ea,
+                _ => ea.min(eb),
+            };
+            let (sa, sb) = (
+                if ma == 0 { 0 } else { ea - emin },
+                if mb == 0 { 0 } else { eb - emin },
+            );
+            if sa > NVFP4_WIDE_MAX_SHIFT || sb > NVFP4_WIDE_MAX_SHIFT {
+                return false;
+            }
+            unpack_nvfp4_pair(&block[4 + pair * 16..], &mut w);
+            let dst = &mut out.q[at..at + 32];
+            let (fa, fb) = (ma << sa, mb << sb);
+            for j in 0..16 {
+                dst[j] = i16::from(w[j]) * fa;
+                dst[16 + j] = i16::from(w[16 + j]) * fb;
+            }
+            out.scale[blk] = f32::from_bits(((emin - 11 + 127) as u32) << 23);
+        }
+    }
+    true
+}
+
+/// [`dot_unpacked_multi`] for an [`UnpackedRow16`].
+pub fn dot_unpacked16_multi(w: &UnpackedRow16, acts: &[ActQ8], out: &mut [f32]) {
+    debug_assert_eq!(acts.len(), out.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // Safety: both features checked at run time.
+        return unsafe { dot_unpacked16_multi_avx2(w, acts, out) };
+    }
+    for (a, o) in acts.iter().zip(out.iter_mut()) {
+        *o = dot_unpacked16_portable(w, a);
+    }
+}
+
+fn dot_unpacked16_portable(w: &UnpackedRow16, a: &ActQ8) -> f32 {
+    w.scale
+        .iter()
+        .enumerate()
+        .map(|(b, &sc)| {
+            let isum: i32 = w.q[b * 32..b * 32 + 32]
+                .iter()
+                .zip(&a.q[b * 32..b * 32 + 32])
+                .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                .sum();
+            sc * a.d[b] * isum as f32
+        })
+        .sum()
+}
+
+/// [`dot_unpacked_multi_avx2_tiled`]'s per-32 branch with the weights
+/// loaded as `i16` rather than widened from `i8`. `|w| <= 23040` and
+/// `|x| <= 127`, so a lane's two `madd` pairs stay far inside `i32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_unpacked16_multi_avx2(w: &UnpackedRow16, acts: &[ActQ8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = acts.len();
+    let n_block = w.scale.len();
+    // SAFETY: `w.q` is `in_dim` elements, every `a.q` too, `w.scale` and
+    // every `a.d` one per 32-element block of it.
+    unsafe {
+        let mut t0 = 0;
+        while t0 < n {
+            let tile = (n - t0).min(TOKEN_TILE);
+            let mut accf = [_mm256_setzero_ps(); TOKEN_TILE];
+            for b in 0..n_block {
+                let wp = w.q.as_ptr().add(b * 32);
+                let w0 = _mm256_loadu_si256(wp as *const __m256i);
+                let w1 = _mm256_loadu_si256(wp.add(16) as *const __m256i);
+                let sc = w.scale[b];
+                for k in 0..tile {
+                    let a = &acts[t0 + k];
+                    let xp = a.q.as_ptr().add(b * 32);
+                    let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const _));
+                    let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(16) as *const _));
+                    let sum =
+                        _mm256_add_epi32(_mm256_madd_epi16(w0, x0), _mm256_madd_epi16(w1, x1));
+                    accf[k] = _mm256_fmadd_ps(
+                        _mm256_cvtepi32_ps(sum),
+                        _mm256_set1_ps(a.d[b] * sc),
+                        accf[k],
+                    );
+                }
+            }
+            for k in 0..tile {
+                out[t0 + k] = hsum_ps_avx2(accf[k]);
+            }
+            t0 += tile;
+        }
+    }
+}
+
 /// Fused `NVFP4` decode: each 32-element activation block holds two
 /// sub-blocks, so it is [`dot_q3_k`]'s shape — two 16-element dots, each at
 /// its own scale, one activation scale.
@@ -1965,26 +2126,37 @@ unsafe fn dot_unpacked_multi_avx2_tiled(w: &UnpackedRow, acts: &[ActQ8], out: &m
                     }
                 }
             } else {
-                for g in 0..w.scale.len() {
-                    let wp = w.q.as_ptr().add(g * GROUP);
-                    let wv = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp as *const _));
-                    let sc = w.scale[g];
-                    let mn = if w.has_min { w.min[g] } else { 0.0 };
-                    let b = g * GROUP / ACT_BLOCK;
+                // A scale per 16: the block's two groups are dotted apart,
+                // then `hadd` packs them into one vector — `i32` lanes 0, 1,
+                // 4, 5 the first group, 2, 3, 6, 7 the second — so the pair
+                // takes one convert and one FMA against both scales.
+                for b in 0..w.scale.len() / 2 {
+                    let g = b * 2;
+                    let wp = w.q.as_ptr().add(b * ACT_BLOCK);
+                    let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp as *const _));
+                    let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp.add(GROUP) as *const _));
+                    let (s0, s1) = (w.scale[g], w.scale[g + 1]);
+                    let wsc = _mm256_setr_ps(s0, s0, s1, s1, s0, s0, s1, s1);
+                    let (m0, m1) = if w.has_min {
+                        (w.min[g], w.min[g + 1])
+                    } else {
+                        (0.0, 0.0)
+                    };
                     for k in 0..TOKEN_TILE {
                         let a = &acts[t0 + k];
-                        let xv = _mm256_cvtepi8_epi16(_mm_loadu_si128(
-                            a.q.as_ptr().add(g * GROUP) as *const _
-                        ));
-                        let sum = _mm256_madd_epi16(wv, xv);
+                        let xp = a.q.as_ptr().add(b * ACT_BLOCK);
+                        let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const _));
+                        let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(GROUP) as *const _));
+                        let sum =
+                            _mm256_hadd_epi32(_mm256_madd_epi16(w0, x0), _mm256_madd_epi16(w1, x1));
                         let d = a.d[b];
                         accf[k] = _mm256_fmadd_ps(
                             _mm256_cvtepi32_ps(sum),
-                            _mm256_set1_ps(d * sc),
+                            _mm256_mul_ps(wsc, _mm256_set1_ps(d)),
                             accf[k],
                         );
                         if w.has_min {
-                            mins[k] += d * mn * a.sums[g] as f32;
+                            mins[k] += d * (m0 * a.sums[g] as f32 + m1 * a.sums[g + 1] as f32);
                         }
                     }
                 }
@@ -6455,6 +6627,7 @@ fn dot_row_impl<const ISA: u8>(ggml_type: u32, row: &[u8], act: &ActQ8) -> f32 {
             GGML_TYPE_Q5_0 => return unsafe { dot_q5_x_avx2::<false>(row, act) },
             GGML_TYPE_Q5_1 => return unsafe { dot_q5_x_avx2::<true>(row, act) },
             GGML_TYPE_IQ4_NL => return unsafe { dot_iq4_nl_avx2(row, act) },
+            GGML_TYPE_NVFP4 => return unsafe { dot_nvfp4_avx2(row, act) },
             _ => {}
         }
     }
@@ -7164,6 +7337,54 @@ unsafe fn dot_iq4_nl_avx2(row: &[u8], act: &ActQ8) -> f32 {
                 _mm256_cvtepi32_ps(sum),
                 acc[b & 1],
             );
+        }
+        hsum_ps_avx2(_mm256_add_ps(acc[0], acc[1]))
+    }
+}
+
+/// `NVFP4`: a 64-element block is two 32-element activation blocks. The
+/// 32 packed bytes are split into nibbles and regrouped so each 256-bit
+/// register holds two whole sub-blocks in element order, looked up in the
+/// E2M1 codebook with one `vpshufb`, and dotted like [`dot_iq4_nl_avx2`].
+/// After the `madd`, `i32` lanes 0–3 are the first sub-block and 4–7 the
+/// second, so both sub-block scales ride in one scale vector and the row
+/// is reduced once at the end.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_nvfp4_avx2(row: &[u8], act: &ActQ8) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+            quant::KVALUES_MXFP4.as_ptr() as *const __m128i
+        ));
+        let ones = _mm256_set1_epi16(1);
+        let m4 = _mm256_set1_epi8(0x0F);
+        let mut acc = [_mm256_setzero_ps(); 2];
+        for (b, block) in row.as_chunks::<NVFP4_BLOCK_BYTES>().0.iter().enumerate() {
+            let q = _mm256_loadu_si256(block.as_ptr().add(4) as *const __m256i);
+            let lo = _mm256_and_si256(q, m4);
+            let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(q), m4);
+            // Per 128-bit lane: [low eight | high eight] of its first and of
+            // its second sub-block — sub-blocks (0, 2) and (1, 3).
+            let even = _mm256_unpacklo_epi64(lo, hi);
+            let odd = _mm256_unpackhi_epi64(lo, hi);
+            let w01 = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256::<0x20>(even, odd));
+            let w23 = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256::<0x31>(even, odd));
+
+            let xp = act.q.as_ptr().add(b * NVFP4_BLOCK);
+            let x01 = _mm256_loadu_si256(xp as *const __m256i);
+            let x23 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+            let p01 = _mm256_maddubs_epi16(_mm256_abs_epi8(x01), _mm256_sign_epi8(w01, x01));
+            let p23 = _mm256_maddubs_epi16(_mm256_abs_epi8(x23), _mm256_sign_epi8(w23, x23));
+            let s01 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p01, ones));
+            let s23 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p23, ones));
+
+            let (d0, d1) = (act.d[b * 2], act.d[b * 2 + 1]);
+            let scale = |s: u8, d: f32| _mm_set1_ps(quant::ue4m3_to_f32_half(s) * d);
+            let sc01 = _mm256_set_m128(scale(block[1], d0), scale(block[0], d0));
+            let sc23 = _mm256_set_m128(scale(block[3], d1), scale(block[2], d1));
+            acc[0] = _mm256_fmadd_ps(s01, sc01, acc[0]);
+            acc[1] = _mm256_fmadd_ps(s23, sc23, acc[1]);
         }
         hsum_ps_avx2(_mm256_add_ps(acc[0], acc[1]))
     }
@@ -10599,6 +10820,130 @@ mod tests {
             check(GGML_TYPE_Q2_0, 64, seed);
             check(GGML_TYPE_Q2_0, 640, seed);
             check(GGML_TYPE_Q2_0, 5120, seed);
+        }
+    }
+
+    /// `(m, e)` is the scale itself for every byte: `m * 2^(e - 11)`.
+    #[test]
+    fn ue4m3_parts_rebuild_the_scale_for_every_byte() {
+        for x in 0..=255u8 {
+            let (m, e) = ue4m3_parts(x);
+            let rebuilt = if m == 0 {
+                0.0
+            } else {
+                f32::from(m) * 2f32.powi(e - 11)
+            };
+            assert_eq!(
+                rebuilt.to_bits(),
+                quant::ue4m3_to_f32_half(x).to_bits(),
+                "byte {x:#04x}"
+            );
+        }
+    }
+
+    /// The `i16` form holds the same weights as the `i8` one, element by
+    /// element and exactly; a block whose scales are too far apart is
+    /// refused; and its GEMM agrees with [`dot_unpacked_multi`] on either
+    /// side of the token tile.
+    #[test]
+    fn nvfp4_wide_form_matches_the_byte_form() {
+        let in_dim = 2304;
+        for seed in [5u32, 17, 99] {
+            let mut row = fixture_row(GGML_TYPE_NVFP4, in_dim, seed);
+            // Scales within the shift limit: exponents 5..=9, every mantissa,
+            // a zero sub-block now and then.
+            for (b, block) in row
+                .as_chunks_mut::<NVFP4_BLOCK_BYTES>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                for (s, scale) in block[..4].iter_mut().enumerate() {
+                    let k = (b * 4 + s + seed as usize) % 23;
+                    *scale = if k == 0 {
+                        0
+                    } else {
+                        (((5 + k % 5) as u8) << 3) | (k % 8) as u8
+                    };
+                }
+            }
+            let mut wide = UnpackedRow16::new();
+            assert!(unpack_nvfp4_wide(&row, in_dim, &mut wide));
+            let mut bytes = UnpackedRow::new();
+            unpack_row(GGML_TYPE_NVFP4, &row, in_dim, &mut bytes);
+            for e in 0..in_dim {
+                let want = bytes.scale[e / GROUP] * f32::from(bytes.q[e]);
+                let got = wide.scale[e / ACT_BLOCK] * f32::from(wide.q[e]);
+                // `==`, not bits: a zero scale times a negative weight is `-0.0`.
+                assert!(got == want, "seed {seed} element {e}: {got} vs {want}");
+            }
+            for n_tokens in [1usize, 3, 4, 7, 9] {
+                let acts: Vec<ActQ8> = (0..n_tokens)
+                    .map(|t| {
+                        let x: Vec<f32> = (0..in_dim)
+                            .map(|i| (((i * 37 + t * 11) % 23) as f32 - 11.0) * 0.031)
+                            .collect();
+                        quantize_act(&x)
+                    })
+                    .collect();
+                let (mut want, mut got) = (vec![0f32; n_tokens], vec![0f32; n_tokens]);
+                dot_unpacked_multi(&bytes, &acts, &mut want);
+                dot_unpacked16_multi(&wide, &acts, &mut got);
+                for (t, (w, g)) in want.iter().zip(&got).enumerate() {
+                    assert!(
+                        (w - g).abs() <= 1e-4 * (1.0 + w.abs()),
+                        "seed {seed}, {n_tokens} tokens, token {t}: {w} vs {g}"
+                    );
+                }
+            }
+            // Exponents 1 and 9 in one block: eight powers of two apart.
+            row[0] = 1 << 3;
+            row[1] = 9 << 3;
+            assert!(!unpack_nvfp4_wide(&row, in_dim, &mut wide));
+        }
+    }
+
+    /// The `NVFP4` row kernel against the portable per-pair form: random
+    /// nibbles (every codebook entry), a scale that changes per sub-block,
+    /// and the zero/NaN scale bytes. Same integers under the same scales,
+    /// so they agree to a few ulps of the row's sum.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn nvfp4_avx2_kernel_matches_the_portable_one() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        for in_dim in [64usize, 1152, 2304] {
+            for seed in [3u32, 11, 2718] {
+                let n_block = in_dim / NVFP4_BLOCK;
+                let mut row = pseudo_bytes(n_block * NVFP4_BLOCK_BYTES, seed);
+                for (b, block) in row
+                    .as_chunks_mut::<NVFP4_BLOCK_BYTES>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    for (s, scale) in block[..4].iter_mut().enumerate() {
+                        *scale = match (b * 4 + s) % 11 {
+                            0 => 0x00,
+                            1 => 0x7F,
+                            k => 0x28 + k as u8,
+                        };
+                    }
+                }
+                let x: Vec<f32> = (0..in_dim)
+                    .map(|i| ((i as f32 + seed as f32) * 0.37).sin() * (1.0 + (i / 32) as f32))
+                    .collect();
+                let act = quantize_act(&x);
+                let portable = dot_nvfp4::<ISA_BASELINE>(&row, &act);
+                let simd = unsafe { dot_nvfp4_avx2(&row, &act) };
+                let magnitude: f32 = x.iter().map(|v| v.abs()).sum::<f32>() * 8.0;
+                let tolerance = 1e-5 * (1.0 + magnitude);
+                assert!(
+                    (portable - simd).abs() <= tolerance,
+                    "in_dim {in_dim} seed {seed}: {portable} vs {simd}"
+                );
+            }
         }
     }
 

@@ -584,18 +584,38 @@ fn dequantize_mxfp4(bytes: &[u8], element_count: usize, out: &mut Vec<f32>) {
 /// cancel the doubled E2M1 codebook ([`KVALUES_MXFP4`] holds `2x` the FP4
 /// values). `0x00` and `0x7F` (the E4M3 NaN pattern) read as zero, and the
 /// top bit is ignored — both as ggml's `ggml_ue4m3_to_fp32` does.
+///
+/// A table lookup: the expert kernels decode one scale per 16 weights.
+#[inline(always)]
 pub fn ue4m3_to_f32_half(x: u8) -> f32 {
+    UE4M3_HALF[x as usize]
+}
+
+/// Every [`ue4m3_to_f32_half`] value, by byte.
+static UE4M3_HALF: [f32; 256] = {
+    let mut table = [0f32; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        table[x] = ue4m3_to_f32_half_slow(x as u8);
+        x += 1;
+    }
+    table
+};
+
+/// The scale built from its bits: a normal value `(1 + man/8) * 2^(exp-7)`
+/// halved is the f32 with exponent `exp - 8` and the three mantissa bits on
+/// top; a subnormal is `man * 2^-9` halved.
+const fn ue4m3_to_f32_half_slow(x: u8) -> f32 {
     if x == 0 || x == 0x7F {
         return 0.0;
     }
-    let exp = i32::from((x >> 3) & 0xF);
-    let man = f32::from(x & 0x7);
-    let raw = if exp == 0 {
-        man * 2f32.powi(-9)
+    let exp = ((x >> 3) & 0xF) as u32;
+    let man = (x & 0x7) as u32;
+    if exp == 0 {
+        man as f32 / 1024.0
     } else {
-        (1.0 + man / 8.0) * 2f32.powi(exp - 7)
-    };
-    raw * 0.5
+        f32::from_bits(((exp + 119) << 23) | (man << 20))
+    }
 }
 
 /// Each 36-byte block: four UE4M3 scales, then 32 bytes of E2M1 pairs.
@@ -2603,6 +2623,31 @@ mod tests {
         assert_eq!(ue4m3_to_f32_half(0x08), 2f32.powi(-6) * 0.5);
         assert_eq!(ue4m3_to_f32_half(0x7E), 448.0 * 0.5);
         assert_eq!(ue4m3_to_f32_half(0x80 | 0x38), ue4m3_to_f32_half(0x38));
+    }
+
+    /// The table against ggml's formula for every byte, the top-bit
+    /// patterns included.
+    #[test]
+    fn ue4m3_table_matches_the_formula_for_every_byte() {
+        for x in 0..=255u8 {
+            let want = if x == 0 || x == 0x7F {
+                0.0
+            } else {
+                let exp = i32::from((x >> 3) & 0xF);
+                let man = f32::from(x & 0x7);
+                let raw = if exp == 0 {
+                    man * 2f32.powi(-9)
+                } else {
+                    (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+                };
+                raw * 0.5
+            };
+            assert_eq!(
+                ue4m3_to_f32_half(x).to_bits(),
+                want.to_bits(),
+                "byte {x:#04x}"
+            );
+        }
     }
 
     /// A `Q4_K` super-block with `d=1.0`, `dmin=0.0`, every scale byte set to

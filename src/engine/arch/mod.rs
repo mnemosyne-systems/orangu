@@ -3249,6 +3249,25 @@ pub fn project_expert(
             // routed to this expert — the same amortization the dequantizing
             // path had, minus the `f32` materialization.
             let acts: Vec<vecdot::ActQ8> = inputs.iter().map(|x| vecdot::quantize_act(x)).collect();
+            if ggml_type == crate::engine::quant::GGML_TYPE_NVFP4 {
+                // The `i16` form: one scale a 32-element block instead of
+                // two, a row at a time back to the `i8` form when its
+                // sub-block scales are too far apart for it.
+                by_row.par_chunks_mut(n_inputs).enumerate().for_each_init(
+                    || (vecdot::UnpackedRow16::new(), vecdot::UnpackedRow::new()),
+                    |(wide, unpacked), (index, out)| {
+                        if vecdot::unpack_nvfp4_wide(row(index), in_dim, wide) {
+                            vecdot::dot_unpacked16_multi(wide, &acts, out);
+                        } else {
+                            vecdot::unpack_row(ggml_type, row(index), in_dim, unpacked);
+                            vecdot::dot_unpacked_multi(unpacked, &acts, out);
+                        }
+                    },
+                );
+                return (0..n_inputs)
+                    .map(|i| (0..n_rows).map(|row| by_row[row * n_inputs + i]).collect())
+                    .collect();
+            }
             by_row.par_chunks_mut(n_inputs).enumerate().for_each_init(
                 vecdot::UnpackedRow::new,
                 |unpacked, (index, out)| {
@@ -6603,13 +6622,23 @@ pub mod batch_checks {
         (prompts, caches)
     }
 
-    fn compare(what: &str, b: &[f32], s: &[f32], tolerance: f64) {
+    /// `b`'s difference from `s`, relative to `s`. An entry both sides hold
+    /// at the same non-finite value — a padded vocabulary slot masked to
+    /// `-inf` — is the same, not a NaN.
+    fn relative_rms(b: &[f32], s: &[f32]) -> f64 {
         let (mut diff2, mut val2) = (0f64, 0f64);
-        for (x, y) in b.iter().zip(s) {
+        for (&x, &y) in b.iter().zip(s) {
+            if !y.is_finite() && x == y {
+                continue;
+            }
             diff2 += f64::from((x - y) * (x - y));
             val2 += f64::from(y * y);
         }
-        let rms = (diff2 / val2).sqrt();
+        (diff2 / val2).sqrt()
+    }
+
+    fn compare(what: &str, b: &[f32], s: &[f32], tolerance: f64) {
+        let rms = relative_rms(b, s);
         let (ab, as_) = (
             crate::engine::sampling::argmax(b),
             crate::engine::sampling::argmax(s),
@@ -6641,14 +6670,7 @@ pub mod batch_checks {
     /// prompt's (the last row) and a verify's (every row) — since an
     /// architecture may run them on different paths.
     fn bound(model: &dyn ModelForward, tolerance: f64) -> f64 {
-        let rms = |b: &[f32], s: &[f32]| {
-            let (mut diff2, mut val2) = (0f64, 0f64);
-            for (x, y) in b.iter().zip(s) {
-                diff2 += f64::from((x - y) * (x - y));
-                val2 += f64::from(y * y);
-            }
-            (diff2 / val2).sqrt()
-        };
+        let rms = relative_rms;
         let prompt: Vec<u32> = (0..40u32).map(|i| 100 + (i * 37) % 2000).collect();
         let next = [911u32, 57, 1302];
         let prefilled = || {
