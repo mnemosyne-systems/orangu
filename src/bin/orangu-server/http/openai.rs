@@ -79,6 +79,9 @@ pub(crate) fn usage_json(stats: &GenerateStats) -> serde_json::Value {
     if stats.dropped_tokens > 0 {
         usage["context_dropped_tokens"] = stats.dropped_tokens.into();
     }
+    if let Some(full) = stats.context_full() {
+        usage["context_full"] = full.into();
+    }
     usage
 }
 
@@ -470,6 +473,9 @@ fn total_usage(stats: &[GenerateStats]) -> serde_json::Value {
     let dropped = stats.iter().map(|s| s.dropped_tokens).max().unwrap_or(0);
     if dropped > 0 {
         usage["context_dropped_tokens"] = dropped.into();
+    }
+    if let Some(full) = stats.iter().find_map(GenerateStats::context_full) {
+        usage["context_full"] = full.into();
     }
     usage
 }
@@ -2734,7 +2740,23 @@ mod tests {
             generated_tokens: 30,
             generate_time: Duration::from_millis(1000),
             workers: Vec::new(),
+            context_limit: None,
         }
+    }
+
+    #[test]
+    fn usage_says_when_the_context_filled() {
+        let mut stats = stats();
+        assert!(usage_json(&stats).get("context_full").is_none());
+        assert!(
+            total_usage(std::slice::from_ref(&stats))
+                .get("context_full")
+                .is_none()
+        );
+        stats.context_limit = Some(230);
+        let full = stats.context_full().unwrap();
+        assert_eq!(usage_json(&stats)["context_full"], full);
+        assert_eq!(total_usage(&[stats])["context_full"], full);
     }
 
     /// Every sampler field a request can name must actually reach the
@@ -3264,6 +3286,7 @@ mod tests {
             generated_tokens: 0,
             generate_time: Duration::ZERO,
             workers: Vec::new(),
+            context_limit: None,
         };
         let timings = timings_json(&empty);
         assert_eq!(timings["prompt_per_token_ms"], 0.0);

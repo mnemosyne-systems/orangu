@@ -1811,6 +1811,11 @@ https://…` and `TLS Yes`, and a certificate that will not load is a
     attention slower. See `kv_cache_values` for what else the CPU backend takes
     and which models it applies to.
 
+    When memory leaves one request less than 16384 tokens, and the model could
+    hold more, startup warns, and suggests `q8_0` where it would raise the limit. On a GPU it
+    does not when host memory sets the limit, since host pages stay `f32`; the
+    warning then names `ORANGU_KV_POOL_BYTES`, the host memory the cache may take.
+
     On CUDA, OpenCL and ROCm the key has no effect. `ORANGU_KV_CACHE` overrides
     it for one run.
 - `kv_cache_values` — how the **values** of the CPU backend's KV cache are

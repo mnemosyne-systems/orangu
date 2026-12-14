@@ -1408,7 +1408,7 @@ async fn run() -> Result<()> {
             match pr_result {
                 Ok(WaitResult::Response {
                     answer,
-                    truncated,
+                    cut_off,
                     after_turn,
                 }) => {
                     let tool_delta = tools
@@ -1416,7 +1416,7 @@ async fn run() -> Result<()> {
                         .saturating_sub(pr_tool_time_before);
                     usage_stats.record_response(pr_llm_start.elapsed(), &answer, tool_delta);
                     last_assistant_response = Some(answer.clone());
-                    push_answer(&mut output_state, &answer, truncated);
+                    push_answer(&mut output_state, &answer, cut_off.as_deref());
                     if let Some(step) = after_turn {
                         push_after_turn(&mut output_state, step, tools.workspace(), &answer);
                     }
@@ -2971,13 +2971,13 @@ async fn run() -> Result<()> {
         {
             Ok(WaitResult::Response {
                 answer,
-                truncated,
+                cut_off,
                 after_turn,
             }) => {
                 let tool_delta = tools.total_tool_duration().saturating_sub(tool_time_before);
                 usage_stats.record_response(llm_start.elapsed(), &answer, tool_delta);
                 last_assistant_response = Some(answer.clone());
-                push_answer(&mut output_state, &answer, truncated);
+                push_answer(&mut output_state, &answer, cut_off.as_deref());
                 if let Some(step) = after_turn {
                     push_after_turn(&mut output_state, step, tools.workspace(), &answer);
                 }

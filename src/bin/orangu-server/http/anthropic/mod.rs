@@ -1973,6 +1973,9 @@ async fn drive_turns(
             if let Some(server) = server_tools::usage(&prepared.prompt.server) {
                 usage["server_tool_use"] = server;
             }
+            if let Some(full) = stats.as_ref().and_then(GenerateStats::context_full) {
+                usage["context_full"] = json!(full);
+            }
             Outcome {
                 stop_reason,
                 stop_sequence,

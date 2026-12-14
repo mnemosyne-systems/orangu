@@ -4699,6 +4699,13 @@ orangu-server: [kv] one request may hold up to 16384 tokens of context; a
 longer prompt is refused rather than risking the device
 ```
 
+Below 16384 tokens a warning follows, unless the model's own context is no
+longer than the limit. It suggests `kv_cache = q8_0` only where that raises
+the limit, and `ORANGU_KV_POOL_BYTES` where host memory sets it
+(`small_context_advice`). A reply that reaches the limit before its
+own cap has `GenerateStats::context_limit` set, and every endpoint reports
+`GenerateStats::context_full` from it.
+
 **A request is promised its prompt, not its answer cap.** The pool promises
 a request the pages of its prompt and its first answer token's row
 (`KvCache::try_into_paged_promising`), and each step the pages of the rows it

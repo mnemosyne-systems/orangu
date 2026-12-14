@@ -271,7 +271,7 @@ and points at `/v1/completions`.
 | :-- | :-- | :-- |
 | `messages` | `[]` | the conversation, in OpenAI's shape |
 | `stream` | `false` | SSE instead of one JSON body |
-| `max_tokens`, `max_completion_tokens` | `8192` | response-length cap, clamped to what is left of the context window; reaching it reports `finish_reason: "length"` |
+| `max_tokens`, `max_completion_tokens` | `8192` | response-length cap, clamped to what is left of the context window; reaching it reports `finish_reason: "length"`. When the context filled first, `usage.context_full` says so, with the prompt, output and limit |
 | `temperature`, `top_p`, `seed` | role's own | OpenAI's sampler fields |
 | `presence_penalty`, `frequency_penalty` | `0` | subtracted from the logits of recent tokens, from `-2` to `2` |
 | `logit_bias` | — | token id to a bias from `-100` to `100` |
@@ -734,7 +734,7 @@ It needs a chat template.
 | `previous_response_id` | — | continue a stored response: its conversation comes before `input` |
 | `store` | `true` | keep the response, for `GET` and a later `previous_response_id` |
 | `stream` | `false` | server-sent events instead of one JSON body |
-| `max_output_tokens` | `8192` | the reply's length cap; reaching it is `status: "incomplete"` |
+| `max_output_tokens` | `8192` | the reply's length cap; reaching it is `status: "incomplete"` with the reason `max_output_tokens`. When the context filled first, the reason is a sentence with the prompt, output and limit |
 | `temperature`, `top_p` | role's own | OpenAI's sampler fields |
 | `tools` | — | `function`, `namespace`, `custom`, `web_search` and `mcp` tools |
 | `tool_choice` | `auto` | `auto`, `none`, `required`, or one tool by name |

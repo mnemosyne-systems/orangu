@@ -971,8 +971,8 @@ fn report_timings(
     // measurement of the turn, it is a warning that the answer above is not
     // the whole answer — and if what was cut off was a tool call, the call
     // never closed, so nothing ran and nothing was written.
-    if metrics.is_some_and(|m| m.truncated) {
-        console.note(&format!("[{}]", orangu::llm::TRUNCATED_NOTICE));
+    if let Some(notice) = metrics.and_then(|m| m.cut_off_notice()) {
+        console.note(&format!("[{notice}]"));
     }
 }
 

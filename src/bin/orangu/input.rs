@@ -95,12 +95,12 @@ pub struct PendingResponse {
 pub enum WaitResult {
     Response {
         answer: String,
-        /// The server stopped this turn at its response-length cap rather
-        /// than because the model was done — `llm::StreamMetrics::truncated`,
+        /// What to say when the server cut this turn off rather than the
+        /// model being done — `llm::StreamMetrics::cut_off_notice`,
         /// carried out of the wait loop so the caller can say so *after* it
         /// has rendered the answer. Pushing it from inside the loop would put
         /// the notice above the text it is about.
-        truncated: bool,
+        cut_off: Option<String>,
         /// The step the starting command asked to have run after the turn.
         after_turn: Option<crate::commands::AfterTurn>,
     },

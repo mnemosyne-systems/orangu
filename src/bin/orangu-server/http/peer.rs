@@ -50,6 +50,9 @@ enum PeerEvent {
         /// that does not send it, which reads as no tree.
         #[serde(default)]
         workers: Vec<(String, u64)>,
+        /// [`GenerateStats::context_limit`].
+        #[serde(default)]
+        context_limit: Option<usize>,
     },
     Overloaded,
     NoRoom(String),
@@ -76,6 +79,7 @@ impl PeerEvent {
                     .iter()
                     .map(|(node, t)| (node.clone(), t.as_micros() as u64))
                     .collect(),
+                context_limit: stats.context_limit,
             },
             StreamEvent::Overloaded => Self::Overloaded,
             StreamEvent::NoRoom(text) => Self::NoRoom(text),
@@ -98,6 +102,7 @@ impl PeerEvent {
                 generate_ms,
                 length,
                 workers,
+                context_limit,
             } => StreamEvent::Done {
                 stats: GenerateStats {
                     prompt_tokens,
@@ -110,6 +115,7 @@ impl PeerEvent {
                         .into_iter()
                         .map(|(node, us)| (node, Duration::from_micros(us)))
                         .collect(),
+                    context_limit,
                 },
                 finish_reason: if length {
                     FinishReason::Length
@@ -289,6 +295,7 @@ mod tests {
             generate_time: Duration::from_millis(90),
             dropped_tokens: 0,
             workers: vec![("b:8400".into(), Duration::from_micros(31_250))],
+            context_limit: Some(19),
         };
         let sent = [
             StreamEvent::Reasoning("hm".into()),
@@ -313,6 +320,7 @@ mod tests {
                     assert_eq!(finish_reason, FinishReason::Length);
                     assert_eq!((stats.prompt_tokens, stats.cached_tokens), (12, 4));
                     assert_eq!(stats.generated_tokens, 7);
+                    assert_eq!(stats.context_limit, Some(19));
                     assert_eq!(stats.generate_time, Duration::from_millis(90));
                     assert_eq!(
                         stats.workers,
@@ -333,7 +341,10 @@ mod tests {
             .unwrap()
             .into_event()
         {
-            StreamEvent::Done { stats, .. } => assert!(stats.workers.is_empty()),
+            StreamEvent::Done { stats, .. } => {
+                assert!(stats.workers.is_empty());
+                assert_eq!(stats.context_limit, None);
+            }
             _ => panic!("a done event changed kind on the wire"),
         }
     }
