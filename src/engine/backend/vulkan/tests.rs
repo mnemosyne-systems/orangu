@@ -8640,6 +8640,7 @@ fn cross_check_fused_attention_owns_v(
         }
 
         let got = vulkan.fused_attention(FusedAttnInput {
+            sinks: None,
             gathered: None,
             projections_ready: false,
             yarn: RopeYarn::IDENTITY,
@@ -8811,6 +8812,7 @@ fn fused_attention_matches_cpu_reference_kv_dim_32() {
         }
 
         let got = vulkan.fused_attention(FusedAttnInput {
+            sinks: None,
             gathered: None,
             projections_ready: false,
             yarn: RopeYarn::IDENTITY,
@@ -8977,6 +8979,7 @@ fn fused_attention_matches_cpu_reference_shared_v_with_freq_factors() {
     }
 
     let got = vulkan.fused_attention(FusedAttnInput {
+        sinks: None,
         gathered: None,
         projections_ready: false,
         yarn: RopeYarn::IDENTITY,
@@ -9151,6 +9154,7 @@ fn fused_attention_two_layers_sharing_one_kv_cache_stay_independent() {
     let q_a = cpu_q(&wq_a, &q_norm_a, &normed_a, 0);
     let expected_a = expected_attn(&q_a, &reference_cache);
     let got_a = vulkan.fused_attention(FusedAttnInput {
+        sinks: None,
         gathered: None,
         projections_ready: false,
         yarn: RopeYarn::IDENTITY,
@@ -9206,6 +9210,7 @@ fn fused_attention_two_layers_sharing_one_kv_cache_stay_independent() {
     let q_b = cpu_q(&wq_b, &q_norm_b, &normed_b, 0);
     let expected_b = expected_attn(&q_b, &reference_cache);
     let got_b = vulkan.fused_attention(FusedAttnInput {
+        sinks: None,
         gathered: None,
         projections_ready: false,
         yarn: RopeYarn::IDENTITY,
@@ -13395,16 +13400,20 @@ fn fused_attention_layer_check(ggml_type: u32) {
         .unwrap();
 
     // `sparse`: the token attends a selection — every other cached position
-    // and itself — read through the split kernel's table.
-    for (case, (o_rot, sparse)) in [
-        (None, false),
-        (Some(&o_rot), false),
-        (None, true),
-        (Some(&o_rot), true),
+    // and itself — read through the split kernel's table. `sink`: no gate,
+    // no rotation, a 3-position window and a sink logit per head.
+    let sinks: Vec<f32> = (0..n_head).map(|h| h as f32 * 0.7 - 1.5).collect();
+    for (case, (o_rot, sparse, sink)) in [
+        (None, false, false),
+        (Some(&o_rot), false, false),
+        (None, true, false),
+        (Some(&o_rot), true, false),
+        (None, false, true),
     ]
     .into_iter()
     .enumerate()
     {
+        let rope_dim = if sink { 0 } else { rope_dim };
         let capacity = 16;
         let mut kv_cache = crate::engine::kv_cache::KvCache::new_with_dims(capacity, &[kv_dim]);
         let mut reference_cache =
@@ -13432,6 +13441,7 @@ fn fused_attention_layer_check(ggml_type: u32) {
             reference_cache.layers[0].push(&k, &v);
             let chosen: Vec<usize> = (0..=pos)
                 .filter(|&p| !sparse || p % 2 == 0 || p == pos)
+                .filter(|&p| !sink || p + 3 > pos)
                 .collect();
             let group = n_head / n_head_kv;
             let mut attn = vec![0f32; attn_width];
@@ -13445,7 +13455,17 @@ fn fused_attention_layer_check(ggml_type: u32) {
                             * scale
                     })
                     .collect();
-                tensor::softmax_inplace(&mut scores);
+                if sink {
+                    let max = scores.iter().copied().fold(sinks[h], f32::max);
+                    let mut denom = (sinks[h] - max).exp();
+                    for s in scores.iter_mut() {
+                        *s = (*s - max).exp();
+                        denom += *s;
+                    }
+                    scores.iter_mut().for_each(|s| *s /= denom);
+                } else {
+                    tensor::softmax_inplace(&mut scores);
+                }
                 let out = &mut attn[h * head_dim..(h + 1) * head_dim];
                 for (&p, &w) in chosen.iter().zip(&scores) {
                     let vh = reference_cache.layers[0].value_at(p, kv_head, head_dim);
@@ -13454,8 +13474,10 @@ fn fused_attention_layer_check(ggml_type: u32) {
                     }
                 }
             }
-            for (o, &g) in attn.iter_mut().zip(&gate) {
-                *o *= tensor::sigmoid(g);
+            if !sink {
+                for (o, &g) in attn.iter_mut().zip(&gate) {
+                    *o *= tensor::sigmoid(g);
+                }
             }
             if let Some(rot) = o_rot {
                 rot.apply(&mut attn, attn_width);
@@ -13475,7 +13497,7 @@ fn fused_attention_layer_check(ggml_type: u32) {
                 .fused_attention_layer(FusedAttentionLayerInput {
                     normed: &normed,
                     wq: &wq,
-                    wgate: &wgate,
+                    wgate: (!sink).then_some(&wgate),
                     wk: &wk,
                     wv: &wv,
                     q_norm: &q_norm,
@@ -13492,6 +13514,8 @@ fn fused_attention_layer_check(ggml_type: u32) {
                     cache: &mut kv_cache.layers[0],
                     batch_slot: 0,
                     selection: sparse.then_some(chosen.as_slice()),
+                    window: sink.then_some(3),
+                    sinks: sink.then_some(sinks.as_slice()),
                 })
                 .expect("the device takes this shape");
             assert_eq!(got.len(), n_embd);
@@ -14811,6 +14835,7 @@ fn fused_attention_decode_matches_cpu_on_the_llama_shape() {
     );
 
     let got = vulkan.fused_attention(FusedAttnInput {
+        sinks: None,
         gathered: None,
         projections_ready: false,
         yarn: RopeYarn::IDENTITY,
@@ -16035,6 +16060,7 @@ fn paged_fused_decode_matches_cpu_reference() {
         }
 
         let got = vulkan.fused_attention(FusedAttnInput {
+            sinks: None,
             gathered: None,
             projections_ready: false,
             yarn: RopeYarn::IDENTITY,

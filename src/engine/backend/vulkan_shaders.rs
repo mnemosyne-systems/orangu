@@ -16089,6 +16089,29 @@ pub fn shader_source_attention_split_reduce() -> String {
     ATTENTION_SPLIT_REDUCE_WIDE_SHADER.to_string()
 }
 
+/// The wide split-k merge with a per-head sink: one more logit in each
+/// head's softmax that takes mass from the denominator and adds no value —
+/// as if one more partial held `(m, l) = (sink, 1)` and a zero accumulator.
+/// The sinks ride in the meta, one per query head, up to 64.
+pub fn shader_source_attention_split_reduce_sink() -> String {
+    let src = ATTENTION_SPLIT_REDUCE_WIDE_SHADER;
+    let with_sinks = src.replacen(
+        "    _pad1: u32,\n}",
+        "    _pad1: u32,\n    sinks: array<vec4<f32>, 16>,\n}",
+        1,
+    );
+    let merged = with_sinks.replacen(
+        "    var l: f32 = 0.0;\n    s = 0u;",
+        "    let sink = rm.sinks[h / 4u][h % 4u];\n    m = max(m, sink);\n    var l: f32 = exp(sink - m);\n    s = 0u;",
+        1,
+    );
+    assert!(
+        merged != with_sinks && with_sinks != src,
+        "the reduce shader's anchors moved"
+    );
+    merged
+}
+
 /// Both split-reduce variants with their workgroup widths, for tests that
 /// must cover the one `ORANGU_ATTN_REDUCE_NARROW` does not select.
 #[cfg(test)]

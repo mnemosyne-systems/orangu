@@ -1756,9 +1756,135 @@ unsafe fn gelu_neon(x: &mut [f32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn have_f16c() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+    })
+}
+
+/// `w · x`, `w` as `f16` bits.
+#[inline]
+pub fn dot_f16(w: &[u16], x: &[f32]) -> f32 {
+    assert_eq!(w.len(), x.len());
+    #[cfg(target_arch = "x86_64")]
+    if have_f16c() {
+        // SAFETY: AVX2, FMA and F16C checked; equal lengths.
+        return unsafe { dot_f16_avx2(w, x) };
+    }
+    w.iter()
+        .zip(x)
+        .map(|(&b, &v)| half::f16::from_bits(b).to_f32() * v)
+        .sum()
+}
+
+/// `dst += a · v`, `v` as `f16` bits.
+#[inline]
+pub fn axpy_f16(dst: &mut [f32], v: &[u16], a: f32) {
+    assert_eq!(dst.len(), v.len());
+    #[cfg(target_arch = "x86_64")]
+    if have_f16c() {
+        // SAFETY: as in `dot_f16`.
+        return unsafe { axpy_f16_avx2(dst, v, a) };
+    }
+    for (d, &b) in dst.iter_mut().zip(v) {
+        *d += a * half::f16::from_bits(b).to_f32();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f16_avx2(w: &[u16], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let body = n - n % 16;
+    // SAFETY: every load is inside `w` and `x`, which are `n` long.
+    unsafe {
+        let (wp, xp) = (w.as_ptr(), x.as_ptr());
+        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let mut i = 0;
+        while i < body {
+            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i) as *const __m128i));
+            let w1 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i + 8) as *const __m128i));
+            a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), a0);
+            a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(i + 8)), a1);
+            i += 16;
+        }
+        let a = _mm256_add_ps(a0, a1);
+        let s = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let mut sum = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
+        for j in body..n {
+            sum += half::f16::from_bits(*wp.add(j)).to_f32() * *xp.add(j);
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f16_avx2(dst: &mut [f32], v: &[u16], a: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let body = n - n % 8;
+    // SAFETY: every access is inside `dst` and `v`, which are `n` long.
+    unsafe {
+        let (dp, vp) = (dst.as_mut_ptr(), v.as_ptr());
+        let av = _mm256_set1_ps(a);
+        let mut i = 0;
+        while i < body {
+            let vv = _mm256_cvtph_ps(_mm_loadu_si128(vp.add(i) as *const __m128i));
+            _mm256_storeu_ps(
+                dp.add(i),
+                _mm256_fmadd_ps(vv, av, _mm256_loadu_ps(dp.add(i))),
+            );
+            i += 8;
+        }
+        for j in body..n {
+            *dp.add(j) += a * half::f16::from_bits(*vp.add(j)).to_f32();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The F16C kernels against the portable widening, lengths either side
+    /// of a vector.
+    #[test]
+    fn f16_kernels_match_the_widened_floats() {
+        for n in [5usize, 16, 64, 128, 133] {
+            let w: Vec<u16> = (0..n)
+                .map(|i| half::f16::from_f32(((i * 29 % 31) as f32 - 15.0) * 0.07).to_bits())
+                .collect();
+            let x: Vec<f32> = (0..n)
+                .map(|i| ((i * 13 % 17) as f32 - 8.0) * 0.11)
+                .collect();
+            let wide: Vec<f32> = w
+                .iter()
+                .map(|&b| half::f16::from_bits(b).to_f32())
+                .collect();
+            let want = dot(&wide, &x);
+            let got = dot_f16(&w, &x);
+            assert!(
+                (got - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                "n {n}: {got} vs {want}"
+            );
+            let mut a = x.clone();
+            axpy_f16(&mut a, &w, 0.37);
+            for (i, (&g, &xi)) in a.iter().zip(&x).enumerate() {
+                let want = xi + 0.37 * wide[i];
+                assert!(
+                    (g - want).abs() <= 1e-6 * (1.0 + want.abs()),
+                    "n {n} axpy {i}"
+                );
+            }
+        }
+    }
 
     /// The vector softcap against the scalar form it replaces.
     ///

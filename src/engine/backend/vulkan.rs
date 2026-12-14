@@ -71,9 +71,9 @@ use pipeline_cache::{pipeline_cache_file_path, save_pipeline_cache};
 // `RopeYarn` and `rope_layout_code` keep their `vulkan::` path: four
 // architectures name them, and a move must not rewrite call sites.
 use meta::{
-    ArgmaxSampleResources, ArgmaxSplitMeta, AttnMeta, AttnReduceMeta, AttnSplitMeta, ElemMeta,
-    FusedNormRopeMeta, KvEpilogueMeta, Meta, PerHeadNormMeta, PleInMeta, RopeMeta, SampleMeta,
-    TopkResources,
+    ATTN_REDUCE_MAX_SINKS, ArgmaxSampleResources, ArgmaxSplitMeta, AttnMeta, AttnReduceMeta,
+    AttnReduceSinkMeta, AttnSplitMeta, ElemMeta, FusedNormRopeMeta, KvEpilogueMeta, Meta,
+    PerHeadNormMeta, PleInMeta, RopeMeta, SampleMeta, TopkResources,
 };
 pub use meta::{RopeYarn, rope_layout_code};
 
@@ -1304,6 +1304,9 @@ pub struct VulkanBackend {
     /// ATTENTION_SPLIT_REDUCE_SHADER`'s own doc comment. Reuses
     /// `elem4_bind_group_layout` (same binding shape).
     attn_split_reduce_pipeline: wgpu::ComputePipeline,
+    /// [`Self::attn_split_reduce_pipeline`] with a per-head sink in its
+    /// meta (`vulkan_shaders::shader_source_attention_split_reduce_sink`).
+    attn_split_reduce_sink_pipeline: wgpu::ComputePipeline,
     /// Total `queue.submit` calls across this backend's lifetime — a
     /// decode-step-scoped delta of this (see `Self::submission_count`)
     /// reflects how many GPU round trips a decode step makes.
@@ -5758,6 +5761,10 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             &elem4_pipeline_layout,
             vulkan_shaders::shader_source_attention_split_reduce(),
         );
+        let attn_split_reduce_sink_pipeline = build_elem_pipeline(
+            &elem4_pipeline_layout,
+            vulkan_shaders::shader_source_attention_split_reduce_sink(),
+        );
 
         // RoPE and per-head weighted RMSNorm both have the same binding
         // shape as `gelu`/`scale` (read-only storage, read-write storage,
@@ -6653,6 +6660,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             attn_pipeline_layout,
             subgroup_reduce,
             attn_split_reduce_pipeline,
+            attn_split_reduce_sink_pipeline,
             submission_count: std::sync::atomic::AtomicU64::new(0),
             intermediate_done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_group_submission: Mutex::new(None),
@@ -10997,9 +11005,10 @@ pub struct FusedAttentionLayerInput<'a> {
     /// The layer's normed input, `[n_embd]`, in the projections' basis
     /// (the QKV fold applied on the host — a few thousand floats).
     pub normed: &'a [f32],
-    /// `[n_embd → n_head · head_dim]` each: the query and its gate.
+    /// `[n_embd → n_head · head_dim]` each: the query and its gate, if the
+    /// layer gates its attention output.
     pub wq: &'a QuantMatrix,
-    pub wgate: &'a QuantMatrix,
+    pub wgate: Option<&'a QuantMatrix>,
     pub wk: &'a QuantMatrix,
     pub wv: &'a QuantMatrix,
     /// `[head_dim]` each.
@@ -11022,6 +11031,11 @@ pub struct FusedAttentionLayerInput<'a> {
     /// `pos` — a sparse key set picked on the host — or `None` for every
     /// position up to `pos`.
     pub selection: Option<&'a [usize]>,
+    /// A sliding window: the token attends its last `n` positions, its own
+    /// included. `None` attends the whole prefix.
+    pub window: Option<usize>,
+    /// One sink logit per query head (see [`FusedAttnInput::sinks`]).
+    pub sinks: Option<&'a [f32]>,
 }
 
 /// What `VulkanBackend::record_ffn_decode` builds once per FFN: the
@@ -12036,6 +12050,9 @@ pub struct FusedAttnInput<'a> {
     /// `n_pos`/`window_start` each token (`window_start` alone is ambiguous
     /// when `pos + 1 <= n_swa`). Does not affect the wgpu recording itself.
     pub window: Option<u32>,
+    /// One sink logit per query head: a softmax term that takes mass and
+    /// adds no value. Taken by the split-k merge; `None` for none.
+    pub sinks: Option<&'a [f32]>,
     pub scale: f32,
     pub cache: &'a mut crate::engine::kv_cache::LayerCache,
     /// See [`OpCacheKey`]'s own doc comment — `0` for every ordinary
@@ -14798,6 +14815,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             attn_outs.push(self.record_fused_attention(
                 &mut cursor,
                 FusedAttnInput {
+                    sinks: None,
                     gathered: None,
                     projections_ready: true,
                     normalize_v: input.normalize_v,
@@ -18194,8 +18212,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             cache,
             batch_slot,
             selection,
+            window,
+            sinks,
         } = input;
         if self.q4_k_mmvq {
+            return None;
+        }
+        // The sink is taken by the split-k merge; a window and a gathered
+        // key set are two different tables.
+        if sinks.is_some_and(|s| s.len() != n_head || n_head > ATTN_REDUCE_MAX_SINKS)
+            || (sinks.is_some() && !self.attn_split)
+            || (window.is_some() && selection.is_some())
+        {
             return None;
         }
         if let Some(chosen) = selection
@@ -18211,7 +18239,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         {
             return None;
         }
-        if wo.in_dim != attn_width || wq.out_dim != attn_width || wgate.out_dim != attn_width {
+        if wo.in_dim != attn_width
+            || wq.out_dim != attn_width
+            || wgate.is_some_and(|g| g.out_dim != attn_width)
+        {
             return None;
         }
         let n_embd = wo.out_dim;
@@ -18221,6 +18252,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let out_buf = self.record_fused_attention(
             &mut cursor,
             FusedAttnInput {
+                sinks,
                 normed: match normed_on_device {
                     Some((buf, off)) => GpuInput::Gpu(buf, (off / 4) as usize),
                     None => GpuInput::Cpu(normed),
@@ -18229,7 +18261,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 wq,
                 q_bias: None,
                 normalize_v: false,
-                attn_gate: Some(wgate),
+                attn_gate: wgate,
                 q_norm: Some(q_norm),
                 pairing: crate::engine::tensor::RopeLayout::Neox,
                 kv: Some(FusedAttnProjection {
@@ -18248,8 +18280,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 freq_factors: None,
                 eps,
                 pos,
-                window_start: 0,
-                window: None,
+                window_start: window.map_or(0, |n| (pos + 1).saturating_sub(n)),
+                window: window.map(|n| n as u32),
                 scale,
                 cache,
                 batch_slot,
@@ -25611,6 +25643,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             pos,
             window_start,
             window,
+            sinks,
             scale,
             cache,
             batch_slot: _,
@@ -25969,9 +26002,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     layout: self.attn_bind_layout_for(paged.is_some()),
                     entries: &entries,
                 });
+                // Sized for the sink form, which the plain merge's meta
+                // is a prefix of.
                 let reduce_meta_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("orangu-server attention reduce meta"),
-                    size: std::mem::size_of::<AttnReduceMeta>() as u64,
+                    size: std::mem::size_of::<AttnReduceSinkMeta>() as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -26116,16 +26151,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     _pad2: 0,
                 }),
             );
-            self.queue.write_buffer(
-                &split.reduce_meta_buf,
-                0,
-                bytemuck::bytes_of(&AttnReduceMeta {
-                    head_dim: head_dim as u32,
-                    k_num: split_k,
-                    _pad0: 0,
-                    _pad1: 0,
-                }),
-            );
+            match sinks {
+                Some(sinks) => {
+                    let mut meta = AttnReduceSinkMeta {
+                        head_dim: head_dim as u32,
+                        k_num: split_k,
+                        _pad0: 0,
+                        _pad1: 0,
+                        sinks: [0.0; ATTN_REDUCE_MAX_SINKS],
+                    };
+                    meta.sinks[..sinks.len()].copy_from_slice(sinks);
+                    self.queue
+                        .write_buffer(&split.reduce_meta_buf, 0, bytemuck::bytes_of(&meta));
+                }
+                None => self.queue.write_buffer(
+                    &split.reduce_meta_buf,
+                    0,
+                    bytemuck::bytes_of(&AttnReduceMeta {
+                        head_dim: head_dim as u32,
+                        k_num: split_k,
+                        _pad0: 0,
+                        _pad1: 0,
+                    }),
+                ),
+            }
         }
 
         // Quantize the shared activation to q8 before the QKV matmuls when the
@@ -26621,7 +26670,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let split_k = self.adaptive_split_k(split_n_pos);
             pass.dispatch_workgroups(phase1_x, split_k, 1);
             self.op_stamp(pass, "attn.split");
-            pass.set_pipeline(&self.attn_split_reduce_pipeline);
+            pass.set_pipeline(if sinks.is_some() {
+                &self.attn_split_reduce_sink_pipeline
+            } else {
+                &self.attn_split_reduce_pipeline
+            });
             pass.set_bind_group(0, &split.reduce_bind_group, &[]);
             pass.dispatch_workgroups(n_head as u32, 1, 1);
             self.op_stamp(pass, "attn.split_reduce");
@@ -26634,7 +26687,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let use_coop =
                 lanes > 0 && (head_dim as u32).is_multiple_of(lanes) && !use_flash && !use_gqa;
             let coop_lanes = if use_coop { lanes } else { 0 };
-            if !use_flash && !use_gqa && gather.is_none() {
+            if !use_flash && !use_gqa && gather.is_none() && sinks.is_none() {
                 let k_num = self.attn_split_k;
                 self.capture_push(|| {
                     attn_split_capture_step(
@@ -27232,6 +27285,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let attn_out_buf = self.record_fused_attention(
             cursor,
             FusedAttnInput {
+                sinks: None,
                 gathered: None,
                 projections_ready: false,
                 normalize_v,

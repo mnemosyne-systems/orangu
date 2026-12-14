@@ -2890,7 +2890,7 @@ impl LayerCache {
     /// floats over `per_row` consecutive positions, building only the ones
     /// not already kept. `build(r, dst)` writes row `r` from the keys at
     /// `[r * per_row, (r + 1) * per_row)`, which must all be on the host;
-    /// rows are built in parallel. A different `width` or `per_row` from the
+    /// more than a few new rows are built in parallel. A different `width` or `per_row` from the
     /// kept rows' starts over.
     pub fn derived_rows(
         &mut self,
@@ -2917,13 +2917,54 @@ impl LayerCache {
         if have < n_rows {
             derived.rows.resize(n_rows * width, 0.0);
             let this = &*self;
-            derived.rows[have * width..]
-                .par_chunks_mut(width)
-                .enumerate()
-                .for_each(|(i, dst)| build(this, have + i, dst));
+            let fresh = &mut derived.rows[have * width..];
+            // A decode step adds a row or two: building them here costs less
+            // than waking the pool.
+            if n_rows - have <= 4 {
+                fresh
+                    .chunks_mut(width)
+                    .enumerate()
+                    .for_each(|(i, dst)| build(this, have + i, dst));
+            } else {
+                fresh
+                    .par_chunks_mut(width)
+                    .enumerate()
+                    .for_each(|(i, dst)| build(this, have + i, dst));
+            }
         }
         self.derived = derived;
         &self.derived.rows[..n_rows * width]
+    }
+
+    /// The derived rows kept, as the last [`Self::derived_rows`] built
+    /// them and cut back with the keys since.
+    pub fn kept_derived_rows(&self) -> &[f32] {
+        &self.derived.rows
+    }
+
+    /// Every position's key and value as `f16` bits, `[key | value]` a
+    /// position (`2 * kv_dim` halves), kept as [`Self::derived_rows`]: a
+    /// call converts only the positions added since the last, and the rows
+    /// are cut back with the keys. The keys must all be on the host.
+    pub fn half_kv_rows(&mut self) -> &[u16] {
+        let (kv_dim, n) = (self.kv_dim, self.len);
+        let rows = self.derived_rows(1, kv_dim, n, |c, r, dst| {
+            let bits: &mut [u16] = bytemuck::cast_slice_mut(dst);
+            let (k16, v16) = bits.split_at_mut(kv_dim);
+            for (b, &x) in k16.iter_mut().zip(c.key_at(r, 0, kv_dim)) {
+                *b = half::f16::from_f32(x).to_bits();
+            }
+            for (b, &x) in v16.iter_mut().zip(c.value_at(r, 0, kv_dim)) {
+                *b = half::f16::from_f32(x).to_bits();
+            }
+        });
+        bytemuck::cast_slice(rows)
+    }
+
+    /// The rows the last [`Self::half_kv_rows`] built, cut back with the
+    /// keys since.
+    pub fn kept_half_kv_rows(&self) -> &[u16] {
+        bytemuck::cast_slice(self.kept_derived_rows())
     }
 
     /// Whether this layer's rows live in pool pages rather than its own

@@ -514,7 +514,7 @@ impl FullAttn {
                     crate::engine::backend::vulkan::FusedAttentionLayerInput {
                         normed,
                         wq: &self.wq,
-                        wgate: &self.wgate,
+                        wgate: Some(&self.wgate),
                         wk: &self.wk,
                         wv: &self.wv,
                         q_norm: &self.attn_q_norm,
@@ -531,6 +531,8 @@ impl FullAttn {
                         cache: &mut cache.layers[self.cache_index],
                         batch_slot: slot,
                         selection: gathered,
+                        window: None,
+                        sinks: None,
                     },
                 )
             });
@@ -3673,7 +3675,7 @@ impl<F: HybridFfn> Trunk<F> {
                             FusedAttentionLayerInput {
                                 normed: &[],
                                 wq: &a.wq,
-                                wgate: &a.wgate,
+                                wgate: Some(&a.wgate),
                                 wk: &a.wk,
                                 wv: &a.wv,
                                 q_norm: &a.attn_q_norm,
@@ -3690,6 +3692,8 @@ impl<F: HybridFfn> Trunk<F> {
                                 cache: &mut cache.layers[a.cache_index],
                                 batch_slot: slot_id,
                                 selection: None,
+                                window: None,
+                                sinks: None,
                             },
                             Some(&w.post_attention_norm),
                         );

@@ -44,7 +44,9 @@ use std::sync::Arc;
 
 use super::ffn::{FfnLimits, LayerFfn};
 use super::{ExpertRouting, FfnScratch, ModelForward, Seqs};
+use crate::engine::backend::vulkan::FusedAttentionLayerInput;
 use crate::engine::backend::{Backend, MatmulOp};
+use crate::engine::decode_stages::{self, Stage};
 use crate::engine::kv_cache::{KvCache, LayerCache};
 use crate::engine::loader::{LoadedModel, ModelConfig, QuantMatrix};
 use crate::engine::tensor;
@@ -241,7 +243,10 @@ impl FlintModel {
         let mut scratch = FfnScratch::default();
         for (il, layer) in self.layers.iter().enumerate() {
             tensor::rmsnorm_into(&mut normed, &x, &layer.attn_norm, n_tokens, n_embd, eps);
-            let attn = self.attention(layer, seqs, &runs, il, &normed, n_tokens);
+            #[allow(unused_mut)]
+            let mut attn = self.attention(layer, seqs, &runs, il, &normed, n_tokens);
+            #[cfg(test)]
+            nudge(il, &mut attn);
             tensor::add_inplace(&mut x, &attn);
 
             tensor::rmsnorm_into(&mut normed, &x, &layer.ffn_norm, n_tokens, n_embd, eps);
@@ -280,7 +285,56 @@ impl FlintModel {
         let q_dim = n_head * head_dim;
         let eps = cfg.rms_eps;
         let backend = self.backend.as_ref();
+        let device = backend.as_wgpu_on(layer.wo.device());
 
+        // A one-token step runs the whole block on the card — the
+        // projections, the norms and rotation, the cache write, attention
+        // with the sink, and `wo` — as one submission.
+        if n_tokens == 1
+            && let Some(vulkan) = device
+            && crate::engine::env::flag_on_unless_disabled("ORANGU_FUSED_ATTN_LAYER")
+        {
+            let pos = seqs.pos(0);
+            let _stage = decode_stages::enter(Stage::Attn);
+            let out = vulkan.fused_attention_layer(FusedAttentionLayerInput {
+                normed,
+                wq: &layer.wq,
+                wgate: None,
+                wk: &layer.wk,
+                wv: &layer.wv,
+                q_norm: &layer.q_norm,
+                k_norm: &layer.k_norm,
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_dim: if layer.rotates { self.rope.rope_dim } else { 0 },
+                rope_freq_base: self.rope.freq_base,
+                eps,
+                pos,
+                o_rotation: None,
+                wo: &layer.wo,
+                cache: &mut seqs.cache(0).layers[il],
+                batch_slot: 0,
+                selection: None,
+                window: layer.sliding.then_some(self.n_swa),
+                sinks: Some(&layer.sinks),
+            });
+            if let Some(out) = out {
+                return out;
+            }
+        }
+        // Rows a one-token step wrote to the card alone come home before
+        // this pass appends behind them and reads them here.
+        if let Some(vulkan) = device {
+            for t in 0..n_tokens {
+                let lc = &mut seqs.cache(t).layers[il];
+                if lc.has_device_only_rows() {
+                    vulkan.fetch_layer_kv_rows(lc);
+                }
+            }
+        }
+
+        let project = decode_stages::enter(Stage::AttnProject);
         let ops = [
             MatmulOp {
                 x: normed,
@@ -303,8 +357,17 @@ impl FlintModel {
         let mut k = proj.pop().unwrap();
         let mut q = proj.pop().unwrap();
 
-        tensor::rmsnorm_inplace(&mut q, &layer.q_norm, n_tokens * n_head, head_dim, eps);
-        tensor::rmsnorm_inplace(&mut k, &layer.k_norm, n_tokens * n_head_kv, head_dim, eps);
+        if n_tokens <= SERIAL_MAX_TOKENS {
+            for row in q.chunks_exact_mut(head_dim) {
+                tensor::rmsnorm_inplace(row, &layer.q_norm, 1, head_dim, eps);
+            }
+            for row in k.chunks_exact_mut(head_dim) {
+                tensor::rmsnorm_inplace(row, &layer.k_norm, 1, head_dim, eps);
+            }
+        } else {
+            tensor::rmsnorm_inplace(&mut q, &layer.q_norm, n_tokens * n_head, head_dim, eps);
+            tensor::rmsnorm_inplace(&mut k, &layer.k_norm, n_tokens * n_head_kv, head_dim, eps);
+        }
 
         // Rotate every token at its own position and append it to its own
         // sequence's cache, in order: a later token of the same run reads
@@ -335,7 +398,10 @@ impl FlintModel {
             );
         }
 
+        drop(project);
+
         // Each run attends its own cache, from its own first position.
+        let core = decode_stages::enter(Stage::Attn);
         let n_swa = if layer.sliding { self.n_swa } else { 0 };
         let params = SinkParams {
             sinks: &layer.sinks,
@@ -356,12 +422,15 @@ impl FlintModel {
                 |t| causal_window(start_pos + t, n_swa),
             );
         }
+        drop(core);
+        let _out = decode_stages::enter(Stage::AttnOut);
         backend.matmul(&attn_out, n_tokens, &layer.wo)
     }
 
     /// The output norm and projection over `[n_tokens, n_embd]` hidden
     /// states.
     fn project(&self, hidden: &mut [f32], n_tokens: usize) -> Vec<f32> {
+        let _stage = decode_stages::enter(Stage::Head);
         tensor::rmsnorm_inplace(
             hidden,
             &self.output_norm,
@@ -370,6 +439,20 @@ impl FlintModel {
             self.config.rms_eps,
         );
         self.backend.matmul(hidden, n_tokens, &self.output_weight)
+    }
+}
+
+/// A relative change a test puts on one layer's attention output: the
+/// layer index and the factor's offset from 1.
+#[cfg(test)]
+static NUDGE: std::sync::Mutex<Option<(usize, f32)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn nudge(il: usize, attn: &mut [f32]) {
+    if let Some((layer, by)) = *NUDGE.lock().unwrap()
+        && layer == il
+    {
+        attn.iter_mut().for_each(|a| *a *= 1.0 + by);
     }
 }
 
@@ -414,6 +497,10 @@ pub struct SinkParams<'a> {
     pub scale: f32,
 }
 
+/// The most tokens whose per-row steps (the q/k norms, the merge of the
+/// key slices) run on the calling thread rather than across the pool.
+const SERIAL_MAX_TOKENS: usize = 4;
+
 /// Grouped-query attention with a per-head sink: each head's softmax runs
 /// over its window's scores **and** its sink logit, and only the window's
 /// values are averaged — ggml's `soft_max_ext` with a sink, where the sink
@@ -421,7 +508,9 @@ pub struct SinkParams<'a> {
 ///
 /// `q` and `out` are `[n_tokens, n_head * head_dim]`; `window(t)` is the
 /// inclusive cached-position range query `t` attends, and `cache` must
-/// already hold every position the windows reach.
+/// already hold every position the windows reach. Keys and values are read
+/// as the cache's `f16` rows ([`LayerCache::half_kv_rows`]); a compact
+/// pool's rows are decoded and read as `f32`.
 pub fn sink_attention(
     out: &mut [f32],
     q: &[f32],
@@ -432,27 +521,70 @@ pub fn sink_attention(
     debug_assert_eq!(out.len(), q.len());
     debug_assert_eq!(p.sinks.len(), p.n_head);
     let n_tokens = q.len() / (p.n_head * p.head_dim);
+    let n_task = n_tokens * p.n_head_kv;
+    let max_keys = (0..n_tokens)
+        .map(|t| {
+            let (start, end) = window(t);
+            end + 1 - start
+        })
+        .max()
+        .unwrap_or(0);
+    let splits = super::key_splits(n_task, max_keys);
+    let (head_dim, kv_dim) = (p.head_dim, p.n_head_kv * p.head_dim);
+    if !cache.has_compact_rows() {
+        cache.half_kv_rows();
+        let halves = cache.kept_half_kv_rows();
+        sink_attention_split(
+            out,
+            q,
+            p,
+            &window,
+            splits,
+            |pos, g, x| {
+                let at = pos * 2 * kv_dim + g * head_dim;
+                tensor::dot_f16(&halves[at..at + head_dim], x)
+            },
+            |pos, g, dst, w| {
+                let at = pos * 2 * kv_dim + kv_dim + g * head_dim;
+                tensor::axpy_f16(dst, &halves[at..at + head_dim], w);
+            },
+        );
+        return;
+    }
     // A compact pool's sealed rows are read as `f32` only once decoded.
-    let compact = cache.has_compact_rows();
-    if compact && n_tokens > 0 {
+    if n_tokens > 0 {
         let from = (0..n_tokens).map(|t| window(t).0).min().unwrap_or(0);
         let to = (0..n_tokens).map(|t| window(t).1 + 1).max().unwrap_or(0);
         cache.decode_sealed_rows(from, to);
     }
-    sink_attention_rows(out, q, cache, p, &window);
-    if compact {
-        cache.release_decoded_rows();
-    }
+    let rows = &*cache;
+    sink_attention_split(
+        out,
+        q,
+        p,
+        &window,
+        splits,
+        |pos, g, x| tensor::dot(x, rows.key_at(pos, g, head_dim)),
+        |pos, g, dst, w| tensor::axpy_inplace(dst, rows.value_at(pos, g, head_dim), w),
+    );
+    cache.release_decoded_rows();
 }
 
-/// [`sink_attention`]'s arithmetic, over host rows already readable as
-/// `f32`: one task per (token, head).
-fn sink_attention_rows(
+/// [`sink_attention`]'s arithmetic over keys and values read through
+/// `key_dot(pos, kv_head, q)` and `value_axpy(pos, kv_head, dst, w)`. One
+/// task per (token, KV head, slice of its window, `splits` slices): the
+/// group's query heads walk the slice's keys and values together, keeping
+/// each head's running max, exponent sum and unweighted output; a merge per
+/// (token, KV head) rescales the slices to a common max and brings in the
+/// sink.
+fn sink_attention_split(
     out: &mut [f32],
     q: &[f32],
-    cache: &LayerCache,
     p: &SinkParams<'_>,
     window: &(impl Fn(usize) -> (usize, usize) + Sync),
+    splits: usize,
+    key_dot: impl Fn(usize, usize, &[f32]) -> f32 + Sync,
+    value_axpy: impl Fn(usize, usize, &mut [f32], f32) + Sync,
 ) {
     let SinkParams {
         sinks,
@@ -462,30 +594,82 @@ fn sink_attention_rows(
         scale,
     } = *p;
     let group = n_head / n_head_kv;
-    out.par_chunks_mut(head_dim)
-        .enumerate()
-        .for_each_init(Vec::<f32>::new, |scores, (i, o)| {
-            let (t, h) = (i / n_head, i % n_head);
-            let g = h / group;
+    let q_dim = n_head * head_dim;
+    let n_tokens = q.len() / q_dim;
+    let n_task = n_tokens * n_head_kv;
+    // Per slice: `[group][head_dim]` unweighted outputs, then `[group]`
+    // maxes, then `[group]` exponent sums.
+    let stride = group * (head_dim + 2);
+    let mut parts = vec![0f32; n_task * splits * stride];
+    parts.par_chunks_mut(stride).enumerate().for_each_init(
+        Vec::<f32>::new,
+        |scores, (index, part)| {
+            let (task, slice) = (index / splits, index % splits);
+            let (t, kv_head) = (task / n_head_kv, task % n_head_kv);
             let (start, end) = window(t);
-            let qh = &q[i * head_dim..(i + 1) * head_dim];
+            let n_keys = end + 1 - start;
+            let lo = start + slice * n_keys / splits;
+            let hi = start + (slice + 1) * n_keys / splits;
+            let len = hi - lo;
+            let (acc, stats) = part.split_at_mut(group * head_dim);
+            let (maxes, sums) = stats.split_at_mut(group);
             scores.clear();
-            scores.extend(
-                (start..=end).map(|j| tensor::dot(qh, cache.key_at(j, g, head_dim)) * scale),
-            );
-            let sink = sinks[h];
-            let max = scores.iter().copied().fold(sink, f32::max);
-            let mut sum = (sink - max).exp();
-            for s in scores.iter_mut() {
-                *s = (*s - max).exp();
-                sum += *s;
+            scores.resize(group * len, 0.0);
+            for pos in lo..hi {
+                for g in 0..group {
+                    let h = kv_head * group + g;
+                    let qh = &q[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
+                    scores[g * len + pos - lo] = key_dot(pos, kv_head, qh) * scale;
+                }
             }
-            let inv = 1.0 / sum;
-            o.fill(0.0);
-            for (&w, j) in scores.iter().zip(start..=end) {
-                tensor::axpy_inplace(o, cache.value_at(j, g, head_dim), w * inv);
+            for g in 0..group {
+                let row = &mut scores[g * len..(g + 1) * len];
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0;
+                for s in row.iter_mut() {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                maxes[g] = max;
+                sums[g] = sum;
             }
-        });
+            for pos in lo..hi {
+                for (g, dst) in acc.chunks_exact_mut(head_dim).enumerate() {
+                    value_axpy(pos, kv_head, dst, scores[g * len + pos - lo]);
+                }
+            }
+        },
+    );
+    let merge = |(task, o): (usize, &mut [f32])| {
+        let kv_head = task % n_head_kv;
+        let task_parts = &parts[task * splits * stride..(task + 1) * splits * stride];
+        for (g, dst) in o.chunks_exact_mut(head_dim).enumerate() {
+            let sink = sinks[kv_head * group + g];
+            let stat = |slice: usize, at: usize| {
+                task_parts[slice * stride + group * head_dim + at * group + g]
+            };
+            let max = (0..splits).map(|sl| stat(sl, 0)).fold(sink, f32::max);
+            let mut denom = (sink - max).exp();
+            dst.fill(0.0);
+            for sl in 0..splits {
+                // An empty slice's max is -inf: its weight is 0.
+                let w = (stat(sl, 0) - max).exp();
+                denom += w * stat(sl, 1);
+                let part =
+                    &task_parts[sl * stride + g * head_dim..sl * stride + (g + 1) * head_dim];
+                tensor::axpy_inplace(dst, part, w);
+            }
+            let inv = 1.0 / denom;
+            dst.iter_mut().for_each(|x| *x *= inv);
+        }
+    };
+    if n_tokens <= SERIAL_MAX_TOKENS {
+        out.chunks_mut(group * head_dim).enumerate().for_each(merge);
+    } else {
+        out.par_chunks_mut(group * head_dim)
+            .enumerate()
+            .for_each(merge);
+    }
 }
 
 impl ModelForward for FlintModel {
@@ -678,8 +862,70 @@ mod tests {
                 want[d] += s.exp() / (z + sink.exp()) * rows[j].1[d];
             }
         }
+        // The cache's rows are read as `f16`.
         for d in 0..2 {
-            assert!((got[d] - want[d]).abs() < 1e-6, "{got:?} against {want:?}");
+            assert!(
+                (got[d] - want[d]).abs() < 2e-3 * (1.0 + want[d].abs()),
+                "{got:?} against {want:?}"
+            );
+        }
+    }
+
+    /// Splitting each (token, KV head)'s window into slices sums the same
+    /// softmax in a different order; and the `f16` rows read the same
+    /// attention to within their rounding.
+    #[test]
+    fn split_windows_and_half_rows_match_one_slice_of_floats() {
+        let (n_head, n_head_kv, head_dim) = (4usize, 2usize, 16usize);
+        let kv_dim = n_head_kv * head_dim;
+        let n_pos = 300;
+        let wave = |i: usize, k: usize| ((i * 31 + k * 17) % 23) as f32 * 0.09 - 1.0;
+        let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..n_pos)
+            .map(|i| {
+                (
+                    (0..kv_dim).map(|d| wave(i, d)).collect(),
+                    (0..kv_dim).map(|d| wave(i, d + 5) * 0.5).collect(),
+                )
+            })
+            .collect();
+        let mut cache = cache_with(&rows, kv_dim);
+        let n_tokens = 3;
+        let q: Vec<f32> = (0..n_tokens * n_head * head_dim)
+            .map(|i| wave(i, 3) * 0.3)
+            .collect();
+        let sinks = [0.4f32, -0.2, 1.1, 0.0];
+        let p = SinkParams {
+            sinks: &sinks,
+            n_head,
+            n_head_kv,
+            head_dim,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+        };
+        // One full window, one sliding, one short.
+        let window = |t: usize| [(0, 299), (180, 299), (0, 40)][t];
+        let floats = |splits: usize| {
+            let mut out = vec![0f32; q.len()];
+            sink_attention_split(
+                &mut out,
+                &q,
+                &p,
+                &window,
+                splits,
+                |pos, g, x| tensor::dot(x, cache.key_at(pos, g, head_dim)),
+                |pos, g, dst, w| tensor::axpy_inplace(dst, cache.value_at(pos, g, head_dim), w),
+            );
+            out
+        };
+        let one = floats(1);
+        for splits in [2, 5, 64] {
+            for (a, b) in floats(splits).iter().zip(&one) {
+                assert!((a - b).abs() < 1e-5, "{splits} slices: {a} vs {b}");
+            }
+        }
+        let mut half = vec![0f32; q.len()];
+        sink_attention(&mut half, &q, &mut cache, &p, window);
+        for (a, b) in half.iter().zip(&one) {
+            assert!((a - b).abs() < 5e-3, "f16 rows: {a} vs {b}");
         }
     }
 
@@ -1068,5 +1314,214 @@ mod real_model_tests {
             .unwrap();
         let text = tokenizer.decode(&[top_id as u32]);
         assert!(text.starts_with("Paris"), "top prediction was {text:?}");
+    }
+
+    /// How far orangu's distributions sit from a llama.cpp reference
+    /// (`ORANGU_TEST_FLINT_REF`, the `orangu-bench --kl` JSON), and how a
+    /// relative nudge of one layer's attention output grows through the
+    /// layers, on the host backend over the reference's first tokens.
+    #[test]
+    #[ignore]
+    fn sensitivity_probe() {
+        let path = std::env::var("ORANGU_TEST_FLINT_MODEL").expect("set ORANGU_TEST_FLINT_MODEL");
+        let reference: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::env::var("ORANGU_TEST_FLINT_REF").expect("set ORANGU_TEST_FLINT_REF"),
+            )
+            .expect("read reference"),
+        )
+        .expect("parse reference");
+        let n: usize = std::env::var("ORANGU_TEST_FLINT_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        let tokens: Vec<u32> = reference["tokens"].as_array().unwrap()[..n]
+            .iter()
+            .map(|t| t.as_u64().unwrap() as u32)
+            .collect();
+        let loaded = LoadedModel::open(std::path::Path::new(&path)).expect("load model");
+        let model =
+            FlintModel::load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+                .expect("build model");
+        let n_embd = model.config.n_embd;
+        let n_vocab = model.config.n_vocab;
+        let run = |by: Option<(usize, f32)>| {
+            *NUDGE.lock().unwrap() = by;
+            let mut cache = model.new_kv_cache(n + 1);
+            let mut layers: Vec<Vec<f32>> = Vec::new();
+            let mut h = model
+                .run_layers_observed(
+                    &mut Seqs::One {
+                        cache: &mut cache,
+                        start_pos: 0,
+                    },
+                    &tokens,
+                    &mut |_, x| layers.push(x.to_vec()),
+                )
+                .expect("forward");
+            *NUDGE.lock().unwrap() = None;
+            let logits = model.project(&mut h, n);
+            let lsm: Vec<Vec<f32>> = logits
+                .chunks(n_vocab)
+                .map(|row| {
+                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let lse = max + row.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
+                    row.iter().map(|v| v - lse).collect()
+                })
+                .collect();
+            (layers, lsm)
+        };
+        let kl_ref = |lsm: &[Vec<f32>], t: usize| -> f64 {
+            reference["positions"][t]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let (id, lp) = (e[0].as_u64().unwrap() as usize, e[1].as_f64().unwrap());
+                    lp.exp() * (lp - f64::from(lsm[t][id]))
+                })
+                .sum()
+        };
+        let kl_pair = |a: &[f32], b: &[f32]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| f64::from(x).exp() * f64::from(x - y))
+                .sum()
+        };
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let d: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| f64::from(x - y).powi(2))
+                .sum();
+            let s: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum();
+            (d / s).sqrt()
+        };
+        let (base_layers, base) = run(None);
+        let kls: Vec<f64> = (0..n).map(|t| kl_ref(&base, t)).collect();
+        eprintln!(
+            "KL vs reference, first 8: {:?}",
+            kls[..8]
+                .iter()
+                .map(|k| format!("{k:.4}"))
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "KL vs reference, mean over {n}: {:.4}",
+            kls.iter().sum::<f64>() / n as f64
+        );
+        let by = std::env::var("ORANGU_TEST_FLINT_NUDGE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1e-6f32);
+        let (nudged_layers, nudged) = run(Some((0, by)));
+        for (il, (a, b)) in base_layers.iter().zip(&nudged_layers).enumerate() {
+            // Per-token worst, then the whole layer.
+            let worst = (0..n)
+                .map(|t| {
+                    rel(
+                        &a[t * n_embd..(t + 1) * n_embd],
+                        &b[t * n_embd..(t + 1) * n_embd],
+                    )
+                })
+                .fold(0.0, f64::max);
+            eprintln!(
+                "layer {il:2}: rel {:.3e}  worst token {:.3e}",
+                rel(a, b),
+                worst
+            );
+        }
+        let pair: Vec<f64> = (0..n).map(|t| kl_pair(&base[t], &nudged[t])).collect();
+        eprintln!(
+            "KL nudged vs base: mean {:.4e}, max {:.4e}",
+            pair.iter().sum::<f64>() / n as f64,
+            pair.iter().copied().fold(0.0, f64::max)
+        );
+    }
+
+    /// The one-token steps on the card against the host: a decode batch
+    /// (host attention) against each row's solo step (the card's), and a
+    /// host pass after three steps the card alone wrote, against the same
+    /// tokens run on the host from the start. Run with
+    /// `ORANGU_TEST_FLINT_MODEL` and `ORANGU_TEST_DEVICE` naming the card.
+    #[test]
+    #[ignore]
+    fn the_cards_steps_match_the_host() {
+        let Some(vulkan) = crate::engine::backend::vulkan::VulkanBackend::try_init() else {
+            println!("no Vulkan device; nothing to check");
+            return;
+        };
+        let path = std::env::var("ORANGU_TEST_FLINT_MODEL").expect("set ORANGU_TEST_FLINT_MODEL");
+        let loaded = LoadedModel::open(std::path::Path::new(&path)).expect("load model");
+        let model = FlintModel::load_with_backend(&loaded, Arc::new(vulkan)).expect("build model");
+        super::super::batch_checks::decode_batch_matches_each_rows_solo_step(&model, 4e-2);
+
+        let prompt: Vec<u32> = vec![2356, 422, 260, 9554, 8459, 311, 1571, 4986];
+        let steps = [2881u32, 220, 26];
+        let draft = [17760u32, 6993];
+        let tail = [311u32, 1571, 4986, 2881, 220];
+        let n = prompt.len();
+        let mut stepped = model.new_kv_cache(64);
+        model.forward(&mut stepped, &prompt, 0, 0).expect("prefill");
+        for (i, &tok) in steps.iter().enumerate() {
+            model.forward(&mut stepped, &[tok], n + i, 0).expect("step");
+        }
+        assert!(
+            stepped.layers.iter().any(|l| l.has_device_only_rows()),
+            "the steps ran on the card"
+        );
+        // A draft verified behind the card's rows, its last token rejected
+        // and run again on the card, then a longer pass behind them all.
+        let at = n + steps.len();
+        let mut got = model
+            .forward_all_logits(&mut stepped, &draft, at, 0)
+            .expect("draft behind the card's rows");
+        stepped
+            .truncate(at + 1)
+            .expect("roll back the draft's tail");
+        let again = model
+            .forward_all_logits(&mut stepped, &draft[1..], at + 1, 0)
+            .expect("the rejected token again");
+        got.extend(
+            model
+                .forward_all_logits(&mut stepped, &tail, at + draft.len(), 0)
+                .expect("host pass after the card's rows"),
+        );
+        let mut host = model.new_kv_cache(64);
+        let all: Vec<u32> = prompt
+            .iter()
+            .chain(&steps)
+            .chain(&draft)
+            .chain(&tail)
+            .copied()
+            .collect();
+        let want = model
+            .forward_all_logits(&mut host, &all, 0, 0)
+            .expect("host pass");
+        let rel_rms = |row: &[f32], w: &[f32]| {
+            let d: f64 = row
+                .iter()
+                .zip(w)
+                .map(|(&a, &b)| f64::from(a - b).powi(2))
+                .sum();
+            let s: f64 = w.iter().map(|&b| f64::from(b).powi(2)).sum();
+            (d / s).sqrt()
+        };
+        let replay = rel_rms(&again[0], &got[1]);
+        eprintln!("rejected token run again: relative rms {replay:.3e}");
+        assert!(
+            replay < 4e-2,
+            "rejected token run again: relative rms {replay}"
+        );
+        // The card's rows differ from the host's by its rounding, which the
+        // late layers amplify further down the sequence; a row fetched from
+        // the wrong place is off by its own size.
+        for (j, row) in got.iter().enumerate() {
+            let w = &want[at + j];
+            let rel = rel_rms(row, w);
+            eprintln!("token {j} after the steps: relative rms {rel:.3e}");
+            let bound = if j < draft.len() { 4e-2 } else { 0.2 };
+            assert!(rel < bound, "token {j} after the steps: relative rms {rel}");
+        }
     }
 }

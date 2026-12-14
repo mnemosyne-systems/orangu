@@ -133,6 +133,22 @@ pub(super) struct AttnReduceMeta {
     pub(super) _pad1: u32,
 }
 
+/// `AttnReduceMeta` in `vulkan_shaders::shader_source_attention_split_reduce_sink`:
+/// [`AttnReduceMeta`] followed by one sink logit per query head, up to
+/// [`ATTN_REDUCE_MAX_SINKS`] (WGSL's `array<vec4<f32>, 16>`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct AttnReduceSinkMeta {
+    pub(super) head_dim: u32,
+    pub(super) k_num: u32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+    pub(super) sinks: [f32; ATTN_REDUCE_MAX_SINKS],
+}
+
+/// The most query heads [`AttnReduceSinkMeta`] carries a sink for.
+pub(super) const ATTN_REDUCE_MAX_SINKS: usize = 64;
+
 /// The YaRN tail both [`RopeMeta`] and [`FusedNormRopeMeta`] carry — five
 /// `f32`s plus padding to a 16-byte multiple, matching the fields
 /// `vulkan_shaders::ROPE_YARN_WGSL` documents in each WGSL struct.

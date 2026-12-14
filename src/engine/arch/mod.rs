@@ -95,6 +95,23 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+/// The fewest keys a slice of one (token, KV head)'s attention takes.
+const ATTN_SLICE_MIN_KEYS: usize = 128;
+
+/// How many slices each (token, KV head)'s keys are split into: 1 when the
+/// tasks already fill the pool, otherwise enough for about two tasks a
+/// thread, none shorter than [`ATTN_SLICE_MIN_KEYS`].
+pub fn key_splits(n_task: usize, max_keys: usize) -> usize {
+    let threads = rayon::current_num_threads();
+    if n_task == 0 || n_task >= threads {
+        return 1;
+    }
+    (2 * threads)
+        .div_ceil(n_task)
+        .min(max_keys / ATTN_SLICE_MIN_KEYS)
+        .max(1)
+}
+
 /// The `k` highest-scoring indices, highest first. Ties keep their input
 /// order.
 ///
