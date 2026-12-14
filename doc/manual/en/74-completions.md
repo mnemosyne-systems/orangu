@@ -20,8 +20,9 @@ script. Git Bash on Windows sets `$SHELL` and gets the bash script. To
 override the detection, set `$SHELL` for the one command:
 `SHELL=zsh orangu -s`.
 
-Run `orangu -s` to print the completion script for the shell detected from
-`$SHELL`, then source it:
+When you start one shell from another, `$SHELL` can still name your login
+shell. The Bash, Zsh and fish examples below explicitly select the script
+for the shell that will load it.
 
 | Short | Long                  | Completion              |
 | ----- | --------------------- | ----------------------- |
@@ -54,28 +55,22 @@ to.
 Add to `~/.bashrc`:
 
 ```sh
-eval "$(orangu -s)"
+eval "$(SHELL=bash orangu -s)"
 ```
 
 Or write once to the `bash-completion` drop-in directory:
 
 ```sh
-orangu -s > ~/.local/share/bash-completion/completions/orangu
+SHELL=bash orangu -s > ~/.local/share/bash-completion/completions/orangu
 ```
 
 ### zsh
 
-Add to `~/.zshrc`:
-
-```sh
-eval "$(orangu -s)"
-```
-
-Or write once to a directory on your `$fpath`:
+Write the completion function to a directory on your `fpath`:
 
 ```sh
 mkdir -p ~/.zsh/completions
-orangu -s > ~/.zsh/completions/_orangu
+SHELL=zsh orangu -s > ~/.zsh/completions/_orangu
 ```
 
 ```sh
@@ -89,13 +84,13 @@ autoload -Uz compinit && compinit
 Add to `~/.config/fish/config.fish`:
 
 ```sh
-orangu -s | source
+env SHELL=fish orangu -s | source
 ```
 
 Or write once to the fish completions directory:
 
 ```sh
-orangu -s > ~/.config/fish/completions/orangu.fish
+env SHELL=fish orangu -s > ~/.config/fish/completions/orangu.fish
 ```
 
 ### PowerShell
@@ -126,8 +121,8 @@ own, and PowerShell's usual file completion takes over.
 ### The other binaries
 
 The same four setups work for every other binary, with its own name in
-place of `orangu` — `orangu-server -s > ~/.zsh/completions/_orangu-server`,
-`orangu-bench -s | source`, `orangu-gguf -s | Out-String | Invoke-Expression`,
+place of `orangu` — `SHELL=zsh orangu-server -s > ~/.zsh/completions/_orangu-server`,
+`env SHELL=fish orangu-bench -s | source`, `orangu-gguf -s | Out-String | Invoke-Expression`,
 and so on. What each script completes:
 
 | Binary | Completes |

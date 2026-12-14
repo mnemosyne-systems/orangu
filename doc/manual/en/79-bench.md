@@ -1681,11 +1681,15 @@ path-taking ones (`--history`, `--chart`, `--storage-file`, `--flamegraph`,
 
 ```sh
 # bash — add to ~/.bashrc:
-eval "$(orangu-bench -s)"
-# zsh — write once to your fpath directory:
-orangu-bench -s > ~/.zsh/completions/_orangu-bench
+eval "$(SHELL=bash orangu-bench -s)"
+# zsh — write once to a directory on fpath:
+mkdir -p ~/.zsh/completions
+SHELL=zsh orangu-bench -s > ~/.zsh/completions/_orangu-bench
+# In ~/.zshrc, add the directory before initializing completion:
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
 # fish — add to ~/.config/fish/config.fish:
-orangu-bench -s | source
+env SHELL=fish orangu-bench -s | source
 # PowerShell — add to $PROFILE:
 orangu-bench -s | Out-String | Invoke-Expression
 ```

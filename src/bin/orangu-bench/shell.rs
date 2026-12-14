@@ -31,10 +31,10 @@
 pub const BASH: &str = r#"# bash completion for orangu-bench
 #
 # Quick setup — add to ~/.bashrc:
-#   eval "$(orangu-bench -s)"
+#   eval "$(SHELL=bash orangu-bench -s)"
 #
 # Or write once to the bash-completion drop-in directory:
-#   orangu-bench -s > ~/.local/share/bash-completion/completions/orangu-bench
+#   SHELL=bash orangu-bench -s > ~/.local/share/bash-completion/completions/orangu-bench
 
 _orangu_bench() {
     local cur prev
@@ -82,12 +82,13 @@ complete -F _orangu_bench orangu-bench
 pub const ZSH: &str = r#"#compdef orangu-bench
 # zsh completion for orangu-bench
 #
-# Quick setup — add to ~/.zshrc:
-#   eval "$(orangu-bench -s)"
+# Write once to a directory on fpath:
+#   mkdir -p ~/.zsh/completions
+#   SHELL=zsh orangu-bench -s > ~/.zsh/completions/_orangu-bench
 #
-# Or write once to your fpath directory:
-#   orangu-bench -s > ~/.zsh/completions/_orangu-bench
-#   # ~/.zshrc: fpath=(~/.zsh/completions $fpath) && autoload -Uz compinit && compinit
+# In ~/.zshrc, add the directory before initializing completion:
+#   fpath=(~/.zsh/completions $fpath)
+#   autoload -Uz compinit && compinit
 
 _orangu_bench() {
     _arguments \
@@ -211,10 +212,10 @@ _orangu_bench "$@"
 pub const FISH: &str = r#"# fish completion for orangu-bench
 #
 # Quick setup — add to ~/.config/fish/config.fish:
-#   orangu-bench -s | source
+#   env SHELL=fish orangu-bench -s | source
 #
 # Or write once to the fish completions directory:
-#   orangu-bench -s > ~/.config/fish/completions/orangu-bench.fish
+#   env SHELL=fish orangu-bench -s > ~/.config/fish/completions/orangu-bench.fish
 
 complete -c orangu-bench -f
 complete -c orangu-bench -l url                    -x -d 'Base URL of the server'

@@ -38,10 +38,10 @@
 pub const BASH: &str = r#"# bash completion for orangu-server
 #
 # Quick setup — add to ~/.bashrc:
-#   eval "$(orangu-server -s)"
+#   eval "$(SHELL=bash orangu-server -s)"
 #
 # Or write once to the bash-completion drop-in directory:
-#   orangu-server -s > ~/.local/share/bash-completion/completions/orangu-server
+#   SHELL=bash orangu-server -s > ~/.local/share/bash-completion/completions/orangu-server
 
 # Completes the positional MODEL argument (and `show`'s/`delete`'s/
 # `refresh`'s/`bundle`'s own arguments) with every NR and MODEL from
@@ -138,12 +138,13 @@ complete -F _orangu_server orangu-server
 pub const ZSH: &str = r#"#compdef orangu-server
 # zsh completion for orangu-server
 #
-# Quick setup — add to ~/.zshrc:
-#   eval "$(orangu-server -s)"
+# Write once to a directory on fpath:
+#   mkdir -p ~/.zsh/completions
+#   SHELL=zsh orangu-server -s > ~/.zsh/completions/_orangu-server
 #
-# Or write once to your fpath directory:
-#   orangu-server -s > ~/.zsh/completions/_orangu-server
-#   # ~/.zshrc: fpath=(~/.zsh/completions $fpath) && autoload -Uz compinit && compinit
+# In ~/.zshrc, add the directory before initializing completion:
+#   fpath=(~/.zsh/completions $fpath)
+#   autoload -Uz compinit && compinit
 
 # Completes the positional MODEL argument (and `show`'s/`delete`'s/
 # `refresh`'s/`bundle`'s own arguments) with every NR and MODEL from
@@ -237,10 +238,10 @@ _orangu_server "$@"
 pub const FISH: &str = r#"# fish completion for orangu-server
 #
 # Quick setup — add to ~/.config/fish/config.fish:
-#   orangu-server -s | source
+#   env SHELL=fish orangu-server -s | source
 #
 # Or write once to the fish completions directory:
-#   orangu-server -s > ~/.config/fish/completions/orangu-server.fish
+#   env SHELL=fish orangu-server -s > ~/.config/fish/completions/orangu-server.fish
 
 # Completes the positional MODEL argument (and `show`'s/`delete`'s/
 # `refresh`'s/`bundle`'s own arguments) with every NR and MODEL from

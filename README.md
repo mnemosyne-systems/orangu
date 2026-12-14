@@ -57,19 +57,22 @@ Run `orangu -s` to print completion scripts for bash, zsh, fish, or PowerShell (
 
 ```sh
 # bash
-orangu -s >> ~/.bashrc && source ~/.bashrc
+SHELL=bash orangu -s >> ~/.bashrc && source ~/.bashrc
 
 # zsh
-orangu -s >> ~/.zshrc && source ~/.zshrc
+mkdir -p ~/.zsh/completions
+SHELL=zsh orangu -s > ~/.zsh/completions/_orangu
 
 # fish
-orangu -s | source
+env SHELL=fish orangu -s | source
 
 # PowerShell (Windows)
 orangu -s | Out-String | Invoke-Expression
 ```
 
-for each of the binaries.
+For Zsh, add the directory to `fpath` before running `compinit`. See the
+[shell completions guide](doc/manual/en/74-completions.md) for the startup setup.
+Use the same steps for each binary.
 
 ---
 

@@ -16,10 +16,10 @@
 pub const BASH: &str = r#"# bash completion for orangu
 #
 # Quick setup — add to ~/.bashrc:
-#   eval "$(orangu -s)"
+#   eval "$(SHELL=bash orangu -s)"
 #
 # Or write once to the bash-completion drop-in directory:
-#   orangu -s > ~/.local/share/bash-completion/completions/orangu
+#   SHELL=bash orangu -s > ~/.local/share/bash-completion/completions/orangu
 
 _orangu() {
     local cur prev
@@ -88,12 +88,13 @@ complete -F _orangu orangu
 pub const ZSH: &str = r#"#compdef orangu
 # zsh completion for orangu
 #
-# Quick setup — add to ~/.zshrc:
-#   eval "$(orangu -s)"
+# Write once to a directory on fpath:
+#   mkdir -p ~/.zsh/completions
+#   SHELL=zsh orangu -s > ~/.zsh/completions/_orangu
 #
-# Or write once to your fpath directory:
-#   orangu -s > ~/.zsh/completions/_orangu
-#   # ~/.zshrc: fpath=(~/.zsh/completions $fpath) && autoload -Uz compinit && compinit
+# In ~/.zshrc, add the directory before initializing completion:
+#   fpath=(~/.zsh/completions $fpath)
+#   autoload -Uz compinit && compinit
 
 # Completes session UUIDs from ~/.orangu/sessions, newest first.
 _orangu_sessions() {
@@ -151,10 +152,10 @@ _orangu "$@"
 pub const FISH: &str = r#"# fish completion for orangu
 #
 # Quick setup — add to ~/.config/fish/config.fish:
-#   orangu -s | source
+#   env SHELL=fish orangu -s | source
 #
 # Or write once to the fish completions directory:
-#   orangu -s > ~/.config/fish/completions/orangu.fish
+#   env SHELL=fish orangu -s > ~/.config/fish/completions/orangu.fish
 
 # Completes session UUIDs from ~/.orangu/sessions, newest first.
 function __orangu_sessions
