@@ -84,9 +84,23 @@ pub struct GenerateStats {
     /// trip, prefill and decode together, in pipeline order. Empty when the
     /// model runs here alone, and until the request ends.
     pub workers: Vec<(String, Duration)>,
+    /// The tokens one request may hold, when the reply ended by reaching that
+    /// before its own cap.
+    pub context_limit: Option<usize>,
 }
 
 impl GenerateStats {
+    /// What a reply that ran out of context is told, on every endpoint.
+    pub fn context_full(&self) -> Option<String> {
+        self.context_limit.map(|limit| {
+            format!(
+                "context full: prompt ({} tokens) plus output ({} tokens) reached the {limit} \
+                 tokens one request may hold",
+                self.prompt_tokens, self.generated_tokens
+            )
+        })
+    }
+
     pub fn prompt_tokens_per_second(&self) -> f64 {
         self.prompt_tokens as f64 / self.prompt_time.as_secs_f64().max(1e-9)
     }
@@ -2064,6 +2078,7 @@ fn run_leg(
     let finish_reason;
     // The prompt the next leg reads, when the window filled during this one.
     let mut shifted_prompt: Option<Vec<u32>> = None;
+    let mut context_limit = None;
     let mut last_report = Instant::now();
     let mut reported = false;
     let mut spec_buf: VecDeque<u32> = VecDeque::new();
@@ -2271,6 +2286,7 @@ fn run_leg(
                 generate_time: generate_start.elapsed(),
                 dropped_tokens: req.dropped_tokens,
                 workers: Vec::new(),
+                context_limit: None,
             }));
         }
         if live_stats && last_report.elapsed() >= Duration::from_secs(1) {
@@ -2282,6 +2298,7 @@ fn run_leg(
                 generate_time: generate_start.elapsed(),
                 dropped_tokens: req.dropped_tokens,
                 workers: Vec::new(),
+                context_limit: None,
             };
             // \x1b[K ("erase to end of line") clears any leftover tail from
             // a longer previous update before the cursor returns to the
@@ -2311,6 +2328,8 @@ fn run_leg(
                 shifted_prompt = Some(prompt);
                 tally.dropped += step;
             }
+            // The reply's own cap ends here too, when the capacity was cut to it.
+            context_limit = (generated < req.max_tokens).then_some(capacity);
             finish_reason = FinishReason::Length;
             break;
         }
@@ -2919,6 +2938,7 @@ fn run_leg(
         generate_time,
         dropped_tokens,
         workers: tally.workers,
+        context_limit,
     };
     // A prefix another request left in the cache, reused here: worth
     // prefilling again after a restart (`engine::warm_prefixes`).
@@ -2945,6 +2965,9 @@ fn run_leg(
         guard.id(),
         stats.log_line()
     );
+    if let Some(full) = stats.context_full() {
+        log::warn!("orangu-server: [slot {}] {full}", guard.id());
+    }
     outcome.finish(
         match finish_reason {
             FinishReason::Stop => super::metrics::Outcome::Stop,
@@ -8128,6 +8151,24 @@ mod tests {
         });
         assert_eq!(off.stats.generated_tokens, 16 - prompt.len());
         assert_eq!(off.stats.dropped_tokens, 0);
+        assert_eq!(off.stats.context_limit, Some(16));
+        assert_eq!(
+            off.stats.context_full().unwrap(),
+            "context full: prompt (5 tokens) plus output (11 tokens) reached the 16 tokens \
+             one request may hold"
+        );
+
+        // Within the window, the cap is what ends it.
+        for max_tokens in [3, 11] {
+            let capped = run_shifting(&model, None, None, |req| {
+                req.prompt_tokens = prompt.clone();
+                req.max_tokens = max_tokens;
+                req.context_shift = None;
+            });
+            assert_eq!(capped.stats.generated_tokens, max_tokens);
+            assert!(matches!(capped.finish, FinishReason::Length));
+            assert_eq!(capped.stats.context_limit, None);
+        }
 
         let on = run_shifting(&model, None, None, |req| {
             req.prompt_tokens = prompt.clone();
@@ -8138,6 +8179,8 @@ mod tests {
         assert!(matches!(on.finish, FinishReason::Length));
         assert!(on.stats.dropped_tokens > 0);
         assert!(on.text.starts_with(&off.text));
+        // Its own cap ended it, not the window.
+        assert_eq!(on.stats.context_limit, None);
         // The stats describe the prompt the client sent.
         assert_eq!(on.stats.prompt_tokens, prompt.len());
     }

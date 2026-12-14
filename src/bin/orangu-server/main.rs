@@ -2874,6 +2874,12 @@ fn prepare(args: Args) -> Result<Prepared> {
              cache of its own"
         );
     }
+    let host_kv_budget = engine::backend::env_tuning_value(
+        "ORANGU_KV_POOL_BYTES",
+        default_host_kv_pool_bytes(orangu::hardware::detect_cpu().total_memory_bytes),
+        "a positive byte count",
+        |v: u64| v > 0,
+    );
     let paged_kv = (engine::kv_pool::paged_kv_enabled() && paged_supported && !encoder_only)
         .then(|| {
             let page_tokens = engine::kv_pool::page_tokens();
@@ -2898,12 +2904,7 @@ fn prepare(args: Args) -> Result<Prepared> {
             // Sizing one from the other's budget gave a plausible number for
             // the wrong reason, and would have been wrong in either direction
             // on a machine whose card and RAM are differently proportioned.
-            let budget = engine::backend::env_tuning_value(
-                "ORANGU_KV_POOL_BYTES",
-                default_host_kv_pool_bytes(orangu::hardware::detect_cpu().total_memory_bytes),
-                "a positive byte count",
-                |v: u64| v > 0,
-            );
+            let budget = host_kv_budget;
             // Bounded by *both* budgets. The pool holds `f32` on the host and
             // the backend's KV width on the device, and it allocates the device
             // side up front where the per-request mirror grew on demand — so a
@@ -3103,6 +3104,22 @@ fn prepare(args: Args) -> Result<Prepared> {
             "orangu-server: [kv] one request may hold up to {tokens} tokens of context; \
              an answer stops there, and a longer prompt is refused rather than risking the device"
         );
+        let q8_shrinks = match backend.as_wgpu() {
+            Some(wgpu) => wgpu.kv_storage() != engine::backend::vulkan_shaders::KvStorage::Q8_0,
+            None => {
+                backend.is_cpu()
+                    && host_formats.is_none()
+                    && model.reads_rows_only_through_attention()
+            }
+        };
+        let host_limits = paged_kv.as_ref().is_some_and(|(pool, _)| {
+            engine::kv_pool::KvPool::pages_in(host_kv_budget, pool.layers(), pool.page_tokens())
+                <= pool.num_pages()
+        });
+        let advice = small_context_advice(backend.is_cpu(), host_limits, q8_shrinks);
+        if let Some(warning) = small_context_warning(tokens, model.config().n_ctx_train, advice) {
+            log::warn!("{warning}");
+        }
     }
     engine::generate::set_kv_device_token_ceiling(kv_ceiling);
     http::compaction::set_default(conf.context_compaction);
@@ -6301,6 +6318,33 @@ fn kv_cache_fits_backend(conf: &config::ServerConfiguration, on_a_device: bool) 
     Ok(())
 }
 
+/// Below this many tokens, one coding-agent request can fill its context.
+const SMALL_CONTEXT: usize = 16 * 1024;
+
+/// What raises a small request limit here. A device's host pages are always
+/// `f32`, so `q8_0` does nothing for a limit that host memory sets there.
+fn small_context_advice(on_cpu: bool, host_limits: bool, q8_shrinks: bool) -> &'static str {
+    if q8_shrinks && (on_cpu || !host_limits) {
+        "; kv_cache = q8_0 makes the cache smaller and so raises this, at a small cost in quality"
+    } else if host_limits {
+        "; host memory sets this limit, and a larger ORANGU_KV_POOL_BYTES raises it"
+    } else {
+        ""
+    }
+}
+
+/// The startup warning for a request limit that is small because of memory,
+/// not because of the model.
+fn small_context_warning(limit: usize, n_ctx_train: usize, advice: &str) -> Option<String> {
+    if limit >= SMALL_CONTEXT.min(n_ctx_train) {
+        return None;
+    }
+    Some(format!(
+        "orangu-server: [kv] {limit} tokens per request is small: long prompts are refused and \
+         long replies cut off{advice}"
+    ))
+}
+
 /// What sealed host pages should hold, or `None` for `f32`.
 fn host_kv_formats(
     conf: &config::ServerConfiguration,
@@ -8818,6 +8862,26 @@ mod timed_arms_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_small_request_limit_is_warned_about_with_advice_that_applies() {
+        use super::{small_context_advice as advice, small_context_warning as warning};
+        let text = warning(12288, 131072, "; advice").unwrap();
+        assert!(text.contains("12288") && text.ends_with("; advice"));
+        assert_eq!(warning(16384, 131072, ""), None);
+        // The model's own context, not memory.
+        assert_eq!(warning(8192, 8192, ""), None);
+        assert!(warning(4096, 8192, "").is_some());
+
+        // A device: q8_0 helps only where the card sets the limit.
+        assert!(advice(false, false, true).contains("q8_0"));
+        let host = advice(false, true, true);
+        assert!(host.contains("ORANGU_KV_POOL_BYTES") && !host.contains("q8_0"));
+        assert_eq!(advice(false, false, false), "");
+        // The CPU backend, where q8_0 shrinks the host pages themselves.
+        assert!(advice(true, true, true).contains("q8_0"));
+        assert!(advice(true, true, false).contains("ORANGU_KV_POOL_BYTES"));
+    }
+
     use super::{
         ListSort, SuggestSort, dominant_tensor_types, kv_pages_from_budget, list_order,
         slots_that_fit,

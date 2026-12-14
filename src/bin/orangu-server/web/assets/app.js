@@ -1540,7 +1540,9 @@
               if (payload.truncated) {
                 const notice = document.createElement("p");
                 notice.className = "truncated-notice";
-                notice.textContent = "⚠️ Response was cut off at the token limit.";
+                notice.textContent = payload.context_full
+                  ? `⚠️ Response was cut off: ${payload.context_full}.`
+                  : "⚠️ Response was cut off at the token limit.";
                 assistantEl.appendChild(notice);
               }
               addTimingFooter(assistantEl, payload.generation_ms, payload.content, tpsText(), payload.stats);

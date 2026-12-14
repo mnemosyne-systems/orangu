@@ -1391,7 +1391,7 @@ async fn send_message(
                     }
                     let truncated = finish_reason == FinishReason::Length;
                     yield Ok(axum::response::sse::Event::default()
-                        .data(json!({"type": "done", "html": html, "reasoning_html": reasoning_html, "content": full, "reasoning": reasoning, "truncated": truncated, "generation_ms": generation_ms, "stats": answer_stats, "route": turn_route(&stats, routed_to.as_deref()), "versions": session.turn_versions.len(), "active_version": session.active_version}).to_string()));
+                        .data(json!({"type": "done", "html": html, "reasoning_html": reasoning_html, "content": full, "reasoning": reasoning, "truncated": truncated, "context_full": stats.context_full(), "generation_ms": generation_ms, "stats": answer_stats, "route": turn_route(&stats, routed_to.as_deref()), "versions": session.turn_versions.len(), "active_version": session.active_version}).to_string()));
                     break;
                 }
                 event @ (StreamEvent::Overloaded
@@ -2100,6 +2100,7 @@ mod tests {
             generate_time: Duration::from_millis(7),
             dropped_tokens: 0,
             workers: Vec::new(),
+            context_limit: None,
         };
         let alone = super::turn_route(&stats, None);
         assert!(alone["routed_to"].is_null());

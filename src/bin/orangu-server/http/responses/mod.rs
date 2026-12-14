@@ -281,7 +281,12 @@ fn translate(
 /// The response as the reply left it.
 fn finished(mut response: Value, items: &Items, outcome: &Outcome) -> Value {
     let (status, incomplete) = match outcome.stop_reason {
-        "max_tokens" => ("incomplete", json!({"reason": "max_output_tokens"})),
+        // The reason is all some clients show, Codex among them.
+        "max_tokens" => {
+            let full = outcome.stats.as_ref().and_then(|s| s.context_full());
+            let reason = full.unwrap_or_else(|| "max_output_tokens".to_string());
+            ("incomplete", json!({"reason": reason}))
+        }
         "pause_turn" => ("incomplete", json!({"reason": "max_tool_calls"})),
         _ => ("completed", Value::Null),
     };
@@ -586,7 +591,7 @@ mod tests {
 
     #[test]
     fn the_finished_response_reports_usage_and_status() {
-        let outcome = Outcome {
+        let mut outcome = Outcome {
             stop_reason: "max_tokens",
             stop_sequence: None,
             usage: json!({"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90}),
@@ -602,6 +607,22 @@ mod tests {
         assert_eq!(done["usage"]["input_tokens_details"]["cached_tokens"], 90);
         assert_eq!(done["usage"]["total_tokens"], 105);
         assert_eq!(done["output_text"], "cut");
+
+        let stats = crate::engine::generate::GenerateStats {
+            prompt_tokens: 100,
+            cached_tokens: 90,
+            prompt_time: std::time::Duration::ZERO,
+            generated_tokens: 5,
+            generate_time: std::time::Duration::ZERO,
+            dropped_tokens: 0,
+            workers: Vec::new(),
+            context_limit: Some(105),
+        };
+        let full = stats.context_full().unwrap();
+        outcome.stats = Some(stats);
+        let done = finished(json!({"id": "resp_1"}), &items, &outcome);
+        assert_eq!(done["status"], "incomplete");
+        assert_eq!(done["incomplete_details"]["reason"], full);
     }
 
     #[test]

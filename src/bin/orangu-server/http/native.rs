@@ -1118,13 +1118,16 @@ pub(super) async fn serve_generation(
             .engine
             .tokenizer
             .clean_up_tokenization_spaces(&content);
-        let response = Json(serde_json::json!({
+        let mut body = serde_json::json!({
             "content": content,
             "stop": true,
             "finish_reason": finish,
             "timings": timings,
-        }))
-        .into_response();
+        });
+        if let Some(full) = done.as_ref().and_then(|stats| stats.context_full()) {
+            body["context_full"] = full.into();
+        }
+        let response = Json(body).into_response();
         return super::openai::with_server_timing(response, done.as_ref());
     }
 
@@ -1142,16 +1145,17 @@ pub(super) async fn serve_generation(
                     );
                 }
                 StreamEvent::Done { finish_reason, stats } => {
-                    yield Ok(axum::response::sse::Event::default().data(
-                        serde_json::json!({
-                            "content": "",
-                            "stop": true,
-                            "finish_reason": finish_reason_str(finish_reason),
-                            "timings": super::openai::timings_json(&stats),
-                            "prompt_progress": super::openai::prompt_progress_json(&stats),
-                        })
-                        .to_string(),
-                    ));
+                    let mut last = serde_json::json!({
+                        "content": "",
+                        "stop": true,
+                        "finish_reason": finish_reason_str(finish_reason),
+                        "timings": super::openai::timings_json(&stats),
+                        "prompt_progress": super::openai::prompt_progress_json(&stats),
+                    });
+                    if let Some(full) = stats.context_full() {
+                        last["context_full"] = full.into();
+                    }
+                    yield Ok(axum::response::sse::Event::default().data(last.to_string()));
                 }
                 StreamEvent::Overloaded => {
                     yield Ok(axum::response::sse::Event::default()

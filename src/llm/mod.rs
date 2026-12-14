@@ -97,6 +97,9 @@ pub struct StreamMetrics {
     /// What one finished response cost, from its final chunk: OpenAI's
     /// `usage`, or llama.cpp's `timings` counts when there is no `usage`.
     pub usage: Option<TokenUsage>,
+    /// `orangu-server`'s account of a reply that ended because its context
+    /// filled.
+    pub context_full: Option<String>,
 }
 
 /// Tokens one response read and wrote.
@@ -110,9 +113,23 @@ impl StreamMetrics {
     pub fn is_empty(&self) -> bool {
         self.prompt_progress.is_none()
             && self.usage.is_none()
+            && self.context_full.is_none()
             && self.prompt_per_second.is_none()
             && self.predicted_per_second.is_none()
             && !self.truncated
+    }
+
+    /// What to say under an answer the server cut off; `None` for a whole one.
+    pub fn cut_off_notice(&self) -> Option<String> {
+        if !self.truncated {
+            return None;
+        }
+        Some(match &self.context_full {
+            Some(full) => {
+                format!("answer cut off, {full} — an unfinished tool call was not run")
+            }
+            None => TRUNCATED_NOTICE.to_string(),
+        })
     }
 
     pub fn merge(&mut self, update: Self) {
@@ -127,6 +144,9 @@ impl StreamMetrics {
         }
         if let Some(usage) = update.usage {
             self.usage = Some(usage);
+        }
+        if let Some(context_full) = update.context_full {
+            self.context_full = Some(context_full);
         }
         // Sticky: one truncated response stays truncated however many further
         // updates arrive after it.

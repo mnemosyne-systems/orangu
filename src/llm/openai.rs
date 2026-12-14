@@ -132,6 +132,9 @@ struct OpenAiUsage {
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
+    /// `orangu-server`'s, when the reply ended because its context filled.
+    #[serde(default)]
+    context_full: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -393,6 +396,7 @@ fn stream_metrics_from_response(response: &OpenAiStreamResponse) -> StreamMetric
     // Counted once a response: from the chunk that finishes it, or from
     // OpenAI's separate usage chunk (no choices) after it.
     let finishing = response.choices.iter().any(|c| c.finish_reason.is_some());
+    metrics.context_full = response.usage.as_ref().and_then(|u| u.context_full.clone());
     if finishing || (response.choices.is_empty() && response.usage.is_some()) {
         metrics.usage = match (&response.usage, &response.timings) {
             (Some(usage), _) => Some(TokenUsage {
@@ -678,6 +682,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_reply_that_filled_its_context_says_so_instead() {
+        let mut merged = StreamMetrics::default();
+        process_stream_event(
+            &[
+                r#"{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":9,"completion_tokens":3,"context_full":"context full: 12"}}"#
+                    .to_string(),
+            ],
+            &mut String::new(),
+            &mut Vec::new(),
+            &mut |_| {},
+            &mut |update| merged.merge(update),
+        )
+        .expect("event");
+        let notice = merged.cut_off_notice().expect("a notice");
+        assert!(notice.contains("context full: 12"), "{notice}");
+        assert!(!notice.contains("code_max_tokens"), "{notice}");
+
+        merged.context_full = None;
+        assert_eq!(
+            merged.cut_off_notice().as_deref(),
+            Some(crate::llm::TRUNCATED_NOTICE)
+        );
+        merged.truncated = false;
+        assert_eq!(merged.cut_off_notice(), None);
+    }
+
     /// An ordinary finish says nothing, so the notice only ever appears when
     /// the answer really was cut short.
     #[test]
@@ -775,6 +806,7 @@ mod tests {
                 predicted_per_second: Some(52.9),
                 truncated: false,
                 usage: None,
+                context_full: None,
             }]
         );
     }
