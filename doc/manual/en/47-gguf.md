@@ -574,11 +574,15 @@ with files, and offers `-ts`/`-cs` alongside their long forms:
 
 ```sh
 # bash — add to ~/.bashrc:
-eval "$(orangu-gguf -s)"
-# zsh — write once to your fpath directory:
-orangu-gguf -s > ~/.zsh/completions/_orangu-gguf
+eval "$(SHELL=bash orangu-gguf -s)"
+# zsh — write once to a directory on fpath:
+mkdir -p ~/.zsh/completions
+SHELL=zsh orangu-gguf -s > ~/.zsh/completions/_orangu-gguf
+# In ~/.zshrc, add the directory before initializing completion:
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
 # fish — add to ~/.config/fish/config.fish:
-orangu-gguf -s | source
+env SHELL=fish orangu-gguf -s | source
 # PowerShell — add to $PROFILE:
 orangu-gguf -s | Out-String | Invoke-Expression
 ```

@@ -337,11 +337,15 @@ files:
 
 ```sh
 # bash — add to ~/.bashrc:
-eval "$(orangu-coordinator -s)"
-# zsh — write once to your fpath directory:
-orangu-coordinator -s > ~/.zsh/completions/_orangu-coordinator
+eval "$(SHELL=bash orangu-coordinator -s)"
+# zsh — write once to a directory on fpath:
+mkdir -p ~/.zsh/completions
+SHELL=zsh orangu-coordinator -s > ~/.zsh/completions/_orangu-coordinator
+# In ~/.zshrc, add the directory before initializing completion:
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
 # fish — add to ~/.config/fish/config.fish:
-orangu-coordinator -s | source
+env SHELL=fish orangu-coordinator -s | source
 # PowerShell — add to $PROFILE:
 orangu-coordinator -s | Out-String | Invoke-Expression
 ```

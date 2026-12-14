@@ -32,10 +32,10 @@
 pub const BASH: &str = r#"# bash completion for orangu-gguf
 #
 # Quick setup — add to ~/.bashrc:
-#   eval "$(orangu-gguf -s)"
+#   eval "$(SHELL=bash orangu-gguf -s)"
 #
 # Or write once to the bash-completion drop-in directory:
-#   orangu-gguf -s > ~/.local/share/bash-completion/completions/orangu-gguf
+#   SHELL=bash orangu-gguf -s > ~/.local/share/bash-completion/completions/orangu-gguf
 
 # Completes -q/--quantization with every weight format from
 # `orangu-gguf --list-quantizations`'s output.
@@ -94,12 +94,13 @@ complete -F _orangu_gguf orangu-gguf
 pub const ZSH: &str = r#"#compdef orangu-gguf
 # zsh completion for orangu-gguf
 #
-# Quick setup — add to ~/.zshrc:
-#   eval "$(orangu-gguf -s)"
+# Write once to a directory on fpath:
+#   mkdir -p ~/.zsh/completions
+#   SHELL=zsh orangu-gguf -s > ~/.zsh/completions/_orangu-gguf
 #
-# Or write once to your fpath directory:
-#   orangu-gguf -s > ~/.zsh/completions/_orangu-gguf
-#   # ~/.zshrc: fpath=(~/.zsh/completions $fpath) && autoload -Uz compinit && compinit
+# In ~/.zshrc, add the directory before initializing completion:
+#   fpath=(~/.zsh/completions $fpath)
+#   autoload -Uz compinit && compinit
 
 # Completes -q/--quantization with every weight format from
 # `orangu-gguf --list-quantizations`'s output.
@@ -159,10 +160,10 @@ _orangu_gguf "$@"
 pub const FISH: &str = r#"# fish completion for orangu-gguf
 #
 # Quick setup — add to ~/.config/fish/config.fish:
-#   orangu-gguf -s | source
+#   env SHELL=fish orangu-gguf -s | source
 #
 # Or write once to the fish completions directory:
-#   orangu-gguf -s > ~/.config/fish/completions/orangu-gguf.fish
+#   env SHELL=fish orangu-gguf -s > ~/.config/fish/completions/orangu-gguf.fish
 
 # Completes -q/--quantization with every weight format from
 # `orangu-gguf --list-quantizations`'s output.

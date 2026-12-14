@@ -28,10 +28,10 @@
 pub const BASH: &str = r#"# bash completion for orangu-coordinator
 #
 # Quick setup — add to ~/.bashrc:
-#   eval "$(orangu-coordinator -s)"
+#   eval "$(SHELL=bash orangu-coordinator -s)"
 #
 # Or write once to the bash-completion drop-in directory:
-#   orangu-coordinator -s > ~/.local/share/bash-completion/completions/orangu-coordinator
+#   SHELL=bash orangu-coordinator -s > ~/.local/share/bash-completion/completions/orangu-coordinator
 
 _orangu_coordinator() {
     local cur prev
@@ -60,12 +60,13 @@ complete -F _orangu_coordinator orangu-coordinator
 pub const ZSH: &str = r#"#compdef orangu-coordinator
 # zsh completion for orangu-coordinator
 #
-# Quick setup — add to ~/.zshrc:
-#   eval "$(orangu-coordinator -s)"
+# Write once to a directory on fpath:
+#   mkdir -p ~/.zsh/completions
+#   SHELL=zsh orangu-coordinator -s > ~/.zsh/completions/_orangu-coordinator
 #
-# Or write once to your fpath directory:
-#   orangu-coordinator -s > ~/.zsh/completions/_orangu-coordinator
-#   # ~/.zshrc: fpath=(~/.zsh/completions $fpath) && autoload -Uz compinit && compinit
+# In ~/.zshrc, add the directory before initializing completion:
+#   fpath=(~/.zsh/completions $fpath)
+#   autoload -Uz compinit && compinit
 
 _orangu_coordinator() {
     _arguments \
@@ -84,10 +85,10 @@ _orangu_coordinator "$@"
 pub const FISH: &str = r#"# fish completion for orangu-coordinator
 #
 # Quick setup — add to ~/.config/fish/config.fish:
-#   orangu-coordinator -s | source
+#   env SHELL=fish orangu-coordinator -s | source
 #
 # Or write once to the fish completions directory:
-#   orangu-coordinator -s > ~/.config/fish/completions/orangu-coordinator.fish
+#   env SHELL=fish orangu-coordinator -s > ~/.config/fish/completions/orangu-coordinator.fish
 
 complete -c orangu-coordinator -f
 complete -c orangu-coordinator -s c -l config            -r -d 'Path to orangu-coordinator.conf (default: ./orangu-coordinator.conf, then ~/.orangu/orangu-coordinator.conf)'
