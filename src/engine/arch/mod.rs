@@ -6945,6 +6945,31 @@ pub mod batch_checks {
     }
 }
 
+/// Runs `layers` over a prompt chunk of `prompt` tokens and a decode step,
+/// for what that loads and builds; what it computes means nothing.
+pub fn warm_layers(
+    model: &dyn ModelForward,
+    layers: std::ops::Range<usize>,
+    prompt: usize,
+) -> Result<()> {
+    let mut cache = model.new_kv_cache_for_layers(layers.clone(), prompt + 1);
+    let vocab = model.config().n_vocab.clamp(2, 1000) as u32;
+    let tokens: Vec<u32> = (0..prompt as u32)
+        .map(|i| 1 + i * 7 % (vocab - 1))
+        .collect();
+    // The stream may be wider at `layers.start` than `embed` makes it.
+    let width = model.stream_width(layers.start);
+    for (chunk, pos) in [(&tokens[..], 0), (&tokens[..1], prompt)] {
+        let hidden = model
+            .embed(chunk)?
+            .chunks_exact(model.stream_width(0))
+            .flat_map(|row| row.iter().copied().cycle().take(width))
+            .collect();
+        model.forward_layers(&mut cache, hidden, chunk, layers.clone(), pos)?;
+    }
+    Ok(())
+}
+
 /// Checks any architecture's layer split against its own whole pass: cut at
 /// every layer [`ModelForward::split_allowed`] permits, `embed`, the two
 /// halves over caches of their own and `head` must give the logits
@@ -6999,6 +7024,7 @@ pub mod split_checks {
                 })
                 .collect();
             assert_eq!(pieces, whole, "split at layer {at}");
+            super::warm_layers(model, at..n, prompt).unwrap();
         }
         cuts
     }

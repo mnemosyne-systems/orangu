@@ -148,15 +148,7 @@ fn cuts(model: &dyn ModelForward, layer_bytes: &[u64]) -> (usize, Option<usize>)
 /// when a plan gives it layers. Returns how long it took.
 pub fn warm(model: &dyn ModelForward, layers: Range<usize>) -> Result<Duration> {
     let started = Instant::now();
-    let mut cache = model.new_kv_cache_for_layers(layers.clone(), PROMPT_TOKENS + 1);
-    let vocab = model.config().n_vocab.clamp(2, 1000) as u32;
-    let tokens: Vec<u32> = (0..PROMPT_TOKENS as u32)
-        .map(|i| 1 + i * 7 % (vocab - 1))
-        .collect();
-    let hidden = model.embed(&tokens)?;
-    model.forward_layers(&mut cache, hidden, &tokens, layers.clone(), 0)?;
-    let hidden = model.embed(&tokens[..1])?;
-    model.forward_layers(&mut cache, hidden, &tokens[..1], layers, PROMPT_TOKENS)?;
+    crate::engine::arch::warm_layers(model, layers, PROMPT_TOKENS)?;
     Ok(started.elapsed())
 }
 
