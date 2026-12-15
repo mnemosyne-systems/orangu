@@ -57,6 +57,7 @@ pub(crate) struct TabServerConfig<'a> {
     pub(crate) ssh: orangu::config::SshMode,
     /// `[orangu].knowledge`: knowledge bundles besides the usual places.
     pub(crate) knowledge: &'a [PathBuf],
+    pub(crate) reply_language: Option<&'a str>,
 }
 
 /// Everything that belongs to one workspace tab. The run loop reads and mutates
@@ -166,6 +167,7 @@ impl WorkspaceTab {
             subagent_background,
             ssh,
             knowledge,
+            reply_language,
         } = server_config;
         let workspace_created = if !workspace.exists() {
             std::fs::create_dir_all(&workspace)
@@ -293,6 +295,7 @@ impl WorkspaceTab {
             ep
         };
         let mut session = ChatSession::new(&enhanced_prompt).with_slots(slots);
+        session.set_reply_language(reply_language);
         // A fresh session's opening — the system prompt and the tools, the
         // ~1900 tokens every turn starts with — sent now, in the background,
         // so the server has prefilled it by the time the first prompt is

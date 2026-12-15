@@ -844,7 +844,8 @@ impl Pipeline {
     /// The codec id for `language`, `None` for `auto`.
     fn language_id(&self, language: &str) -> Result<Option<u32>> {
         let language = language.trim().to_ascii_lowercase();
-        if language.is_empty() || language == "auto" {
+        // The 0.6B model lists no languages and tells from the text.
+        if language.is_empty() || language == "auto" || self.languages.is_empty() {
             return Ok(None);
         }
         // ISO 639-1 codes for the names the model uses.

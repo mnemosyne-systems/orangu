@@ -44,6 +44,7 @@ mod session_store;
 mod shell;
 mod shell_command;
 mod slash_command;
+mod speech;
 mod ssh_prompt;
 mod stats;
 mod terminal;
@@ -696,6 +697,7 @@ async fn run() -> Result<()> {
             subagent_background: config.subagent_background,
             ssh: config.ssh,
             knowledge: &config.knowledge,
+            reply_language: config.reply_language.as_deref(),
             slots: slot_registry.clone(),
         },
     )
@@ -757,6 +759,7 @@ async fn run() -> Result<()> {
                         subagent_background: config.subagent_background,
                         ssh: config.ssh,
                         knowledge: &config.knowledge,
+                        reply_language: config.reply_language.as_deref(),
                         slots: slot_registry.clone(),
                     },
                 )
@@ -780,6 +783,7 @@ async fn run() -> Result<()> {
     let mut viewport = ViewportState::new(config.width, vw, vh);
     let mut interrupt_state = InterruptState::default();
     let mut input_state = InputState::default();
+    let mut speech = speech::Speech::new(&config);
     let mut restart_requested = false;
     // When set, the post-loop exec resumes this session instead of the current
     // one — used by `/session <UUID>` to switch sessions in place.
@@ -1112,6 +1116,7 @@ async fn run() -> Result<()> {
                             subagent_background: config.subagent_background,
                             ssh: config.ssh,
                             knowledge: &config.knowledge,
+                            reply_language: config.reply_language.as_deref(),
                             slots: slot_registry.clone(),
                         },
                     )
@@ -1336,6 +1341,11 @@ async fn run() -> Result<()> {
             header_status.model_ok = orangu::tui::ConnStatus::Ok;
         }
         let endpoint = current_endpoint.as_deref().unwrap_or("(disconnected)");
+        speech.set_server(
+            &active_model,
+            config.llms.get(&active_model),
+            current_endpoint.as_deref(),
+        );
         let render = RenderContext {
             current_model: &active_model_id,
             endpoint,
@@ -1401,6 +1411,7 @@ async fn run() -> Result<()> {
                     skills: &skills,
                     deferred_tab: &mut deferred_tab_during_wait,
                     parked_tabs: ring.parked(),
+                    speech: &mut speech,
                 },
                 &mut |r, s| _terminal_ui_guard.print_screen(r, s),
             )
@@ -1417,6 +1428,7 @@ async fn run() -> Result<()> {
                     usage_stats.record_response(pr_llm_start.elapsed(), &answer, tool_delta);
                     last_assistant_response = Some(answer.clone());
                     push_answer(&mut output_state, &answer, cut_off.as_deref());
+                    speech.speak(&answer, &mut output_state);
                     if let Some(step) = after_turn {
                         push_after_turn(&mut output_state, step, tools.workspace(), &answer);
                     }
@@ -1632,7 +1644,7 @@ async fn run() -> Result<()> {
                 transcript: output_state.lines(),
                 transcript_epoch: output_state.render_epoch(),
                 scroll_offset: output_state.scroll_offset(),
-                left_status,
+                left_status: speech.status().or(left_status),
                 pending_count: pending_commands.len(),
                 pending_lines: &[],
                 input: input_state.as_str(),
@@ -1717,10 +1729,14 @@ async fn run() -> Result<()> {
                     render,
                     skills: &skills,
                 },
+                &mut speech,
                 &mut print_screen,
                 max_idle,
-            )? {
+            )
+            .await?
+            {
                 InputResult::Submitted(line) => {
+                    speech.stop_recording();
                     let Some(trimmed) = prepare_submitted_input(
                         &line,
                         &mut history,
@@ -1759,6 +1775,7 @@ async fn run() -> Result<()> {
             }
         };
 
+        speech.message_sent(&next_input);
         startup_notice_until = None;
         print_screen(
             render,
@@ -1941,6 +1958,7 @@ async fn run() -> Result<()> {
                         subagent_background: config.subagent_background,
                         ssh: config.ssh,
                         knowledge: &config.knowledge,
+                        reply_language: config.reply_language.as_deref(),
                         slots: slot_registry.clone(),
                     },
                 )
@@ -2011,6 +2029,7 @@ async fn run() -> Result<()> {
                             subagent_background: config.subagent_background,
                             ssh: config.ssh,
                             knowledge: &config.knowledge,
+                            reply_language: config.reply_language.as_deref(),
                             slots: slot_registry.clone(),
                         },
                     )
@@ -2202,6 +2221,7 @@ async fn run() -> Result<()> {
                         skills: &skills,
                         deferred_tab: &mut deferred_tab_during_wait,
                         parked_tabs: ring.parked(),
+                        speech: &mut speech,
                     },
                     handle,
                     &mut |r, s| _terminal_ui_guard.print_screen(r, s),
@@ -2269,6 +2289,7 @@ async fn run() -> Result<()> {
                         skills: &skills,
                         deferred_tab: &mut deferred_tab_during_wait,
                         parked_tabs: ring.parked(),
+                        speech: &mut speech,
                     },
                     handle,
                     &mut |r, s| _terminal_ui_guard.print_screen(r, s),
@@ -2337,6 +2358,7 @@ async fn run() -> Result<()> {
                         skills: &skills,
                         deferred_tab: &mut deferred_tab_during_wait,
                         parked_tabs: ring.parked(),
+                        speech: &mut speech,
                     },
                     handle,
                     &mut rx,
@@ -2914,6 +2936,7 @@ async fn run() -> Result<()> {
             config.compile_workers,
             config.semantic_budget_tokens,
         )?;
+        session.set_reply_language(config.reply_language.as_deref());
         let llm_start = std::time::Instant::now();
         let tool_time_before = tools.total_tool_duration();
         let seed = std::time::SystemTime::now()
@@ -2964,6 +2987,7 @@ async fn run() -> Result<()> {
                 skills: &skills,
                 deferred_tab: &mut deferred_tab_during_wait,
                 parked_tabs: ring.parked(),
+                speech: &mut speech,
             },
             &mut |r, s| _terminal_ui_guard.print_screen(r, s),
         )
@@ -2978,6 +3002,7 @@ async fn run() -> Result<()> {
                 usage_stats.record_response(llm_start.elapsed(), &answer, tool_delta);
                 last_assistant_response = Some(answer.clone());
                 push_answer(&mut output_state, &answer, cut_off.as_deref());
+                speech.speak(&answer, &mut output_state);
                 if let Some(step) = after_turn {
                     push_after_turn(&mut output_state, step, tools.workspace(), &answer);
                 }
@@ -3021,6 +3046,8 @@ async fn run() -> Result<()> {
         output_state.reset_scroll();
     }
 
+    // Before a restart replaces this process and orphans a recorder.
+    drop(speech);
     drop(_terminal_ui_guard);
 
     if restart_requested {

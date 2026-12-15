@@ -201,6 +201,7 @@ async fn drive_handle(
         skills,
         deferred_tab,
         parked_tabs,
+        speech,
     } = wait_context;
 
     let mut handle = handle;
@@ -412,6 +413,10 @@ async fn drive_handle(
                         redraw = true;
                         continue;
                     }
+                    if speech.key(&event, output_state) {
+                        redraw = true;
+                        continue;
+                    }
                     // Ctrl+B: the subagents this turn waits for go on in the
                     // background, and the turn with them.
                     if is_move_to_background(&event) {
@@ -540,6 +545,15 @@ async fn drive_handle(
                     }
                     redraw |= result.redraw;
                 }
+                redraw |= tick_speech(
+                    speech,
+                    input_state,
+                    output_state,
+                    history,
+                    history_path,
+                    pending_commands,
+                )
+                .await?;
 
                 if redraw {
                     last_rendered_output = current_streamed_output;
@@ -553,13 +567,13 @@ async fn drive_handle(
                         .and_then(|state| state.pending_mcp_approval.clone());
                     last_approval_view =
                         approval.as_ref().map(crate::approval::McpApprovalRequest::view);
-                    let left_status = render_left_status(
+                    let left_status = speech.status().or(render_left_status(
                         &last_rendered_output,
                         &last_rendered_metrics,
                         current_tool_running_since,
                         elapsed,
                         thinking_frame,
-                    );
+                    ));
                     let mut parsed_state = crate::input::OutputState::default();
                     if last_rendered_output.is_empty() {
                         if let Some(q) = quote_line.clone() {
@@ -605,7 +619,7 @@ pub(crate) async fn wait_for_local_command<T: Send + 'static>(
     let WaitContext {
         mut render,
         history,
-        history_path: _,
+        history_path,
         server_names,
         available_models,
         interrupt_state,
@@ -617,6 +631,7 @@ pub(crate) async fn wait_for_local_command<T: Send + 'static>(
         skills,
         deferred_tab,
         parked_tabs,
+        speech,
     } = wait_context;
     let started = std::time::Instant::now();
     let mut interval = tokio::time::interval(WAIT_LOOP_POLL_INTERVAL);
@@ -635,8 +650,12 @@ pub(crate) async fn wait_for_local_command<T: Send + 'static>(
                     frame = next_frame;
                 }
                 while event::poll(std::time::Duration::ZERO)? {
+                    let event = event::read()?;
+                    if speech.key(&event, output_state) {
+                        continue;
+                    }
                     let result = handle_input_event_with_status(
-                        event::read()?,
+                        event,
                         input_state,
                         interrupt_state,
                         output_state,
@@ -669,7 +688,18 @@ pub(crate) async fn wait_for_local_command<T: Send + 'static>(
                     render.actual_height = viewport.actual_height;
                     render.x_offset = viewport.x_offset;
                 }
-                let left_status = Some(render_tool_running_status(frame, elapsed));
+                tick_speech(
+                    speech,
+                    input_state,
+                    output_state,
+                    history,
+                    history_path,
+                    pending_commands,
+                )
+                .await?;
+                let left_status = speech
+                    .status()
+                    .or_else(|| Some(render_tool_running_status(frame, elapsed)));
                 let live = live_tab_statuses(parked_tabs, render.tab_bar);
                 print_screen_fn(
                     RenderContext { tab_statuses: &live, ..render },
@@ -708,7 +738,7 @@ pub(crate) async fn wait_for_streaming_command(
     let WaitContext {
         mut render,
         history,
-        history_path: _,
+        history_path,
         server_names,
         available_models,
         interrupt_state,
@@ -720,6 +750,7 @@ pub(crate) async fn wait_for_streaming_command(
         skills,
         deferred_tab,
         parked_tabs,
+        speech,
     } = wait_context;
     let started = std::time::Instant::now();
     let mut interval = tokio::time::interval(WAIT_LOOP_POLL_INTERVAL);
@@ -751,6 +782,9 @@ pub(crate) async fn wait_for_streaming_command(
                 }
                 while event::poll(std::time::Duration::ZERO)? {
                     let event = event::read()?;
+                    if speech.key(&event, output_state) {
+                        continue;
+                    }
                     // When the command is cancellable, a double-Esc within the
                     // window flips its cancel flag; the task then winds down.
                     if let Some(cancel) = &cancel
@@ -796,6 +830,15 @@ pub(crate) async fn wait_for_streaming_command(
                     render.actual_height = viewport.actual_height;
                     render.x_offset = viewport.x_offset;
                 }
+                tick_speech(
+                    speech,
+                    input_state,
+                    output_state,
+                    history,
+                    history_path,
+                    pending_commands,
+                )
+                .await?;
                 // When the command reports progress, show a percentage and a
                 // counting-down time estimate; otherwise the plain rolling
                 // "Working …" timer.
@@ -803,7 +846,7 @@ pub(crate) async fn wait_for_streaming_command(
                     progress.as_ref().map(|p| p.load(std::sync::atomic::Ordering::Relaxed));
                 let eta_total_ms =
                     eta.as_ref().map(|e| e.load(std::sync::atomic::Ordering::Relaxed));
-                let left_status = Some(match permille {
+                let left_status = speech.status().or_else(|| Some(match permille {
                     Some(permille) if permille > 0 => orangu::tui::render_tool_progress_status(
                         frame,
                         elapsed,
@@ -811,7 +854,7 @@ pub(crate) async fn wait_for_streaming_command(
                         eta_total_ms.unwrap_or(0),
                     ),
                     _ => render_tool_running_status(frame, elapsed),
-                });
+                }));
                 let live = live_tab_statuses(parked_tabs, render.tab_bar);
                 print_screen_fn(
                     RenderContext { tab_statuses: &live, ..render },
@@ -833,6 +876,29 @@ pub(crate) async fn wait_for_streaming_command(
             }
         }
     }
+}
+
+/// Moves the microphone on during a wait; a transcript it sends is queued as
+/// a typed line is. Returns whether the screen changed.
+async fn tick_speech(
+    speech: &mut crate::speech::Speech,
+    input_state: &mut InputState,
+    output_state: &mut OutputState,
+    history: &mut Vec<String>,
+    history_path: &Path,
+    pending_commands: &mut VecDeque<PendingCommand>,
+) -> Result<bool> {
+    let tick = speech.tick(input_state, output_state).await;
+    if let Some(line) = tick.submitted {
+        prepare_submitted_input(
+            &line,
+            history,
+            history_path,
+            output_state,
+            Some(pending_commands),
+        )?;
+    }
+    Ok(tick.redraw)
 }
 
 fn live_tab_statuses(

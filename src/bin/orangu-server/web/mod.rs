@@ -32,6 +32,7 @@ pub mod monitor;
 pub mod plantuml;
 pub mod render;
 pub mod sessions;
+pub mod speech;
 
 use axum::{
     Json, Router,
@@ -59,6 +60,7 @@ use sessions::{Attachment, Session, SessionMessage};
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
+const RECORDER_JS: &str = include_str!("assets/recorder.js");
 /// What lets a phone or desktop install the console as an app.
 const MANIFEST: &str = include_str!("assets/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("assets/icon.svg");
@@ -287,6 +289,7 @@ pub fn build_router(state: Arc<WebState>) -> Router {
         .route("/", get(index))
         .route("/static/app.css", get(app_css))
         .route("/static/app.js", get(app_js))
+        .route("/static/recorder.js", get(recorder_js))
         .route("/manifest.webmanifest", get(manifest))
         .route("/static/icon.svg", get(icon_svg))
         .route("/static/icon-192.png", get(|| icon_png(ICON_192)))
@@ -334,6 +337,7 @@ pub fn build_router(state: Arc<WebState>) -> Router {
         // The model manager: list, metadata, download, delete — on the same
         // port as the chat UI.
         .merge(models::router())
+        .merge(speech::router(&state.engine))
         // Attachments ride along as base64 in the message JSON, so the
         // default 2 MB body cap is far too small — allow room for a handful
         // of documents (base64 inflates bytes by ~4/3), or on an image
@@ -399,6 +403,7 @@ fn asset_version() -> &'static str {
         INDEX_HTML.hash(&mut hasher);
         APP_CSS.hash(&mut hasher);
         APP_JS.hash(&mut hasher);
+        RECORDER_JS.hash(&mut hasher);
         format!("{:016x}", hasher.finish())
     })
 }
@@ -519,6 +524,8 @@ fn props_view(state: &WebState) -> serde_json::Value {
             .as_deref()
             .map(crate::http::transcriptions::props_json),
         "tts": state.engine.audio.is_some(),
+        "speech_only": state.engine.role == crate::config::Role::Audio,
+        "languages": speech::languages_json(),
         // What a chat's own settings fall back to.
         "chat": chat_defaults(),
         // The context one request gets, for the console's context gauge.
@@ -635,6 +642,17 @@ async fn app_js() -> impl IntoResponse {
             ("Cache-Control", "no-cache"),
         ],
         APP_JS,
+    )
+}
+
+async fn recorder_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            ("Content-Type", "application/javascript; charset=utf-8"),
+            ("Cache-Control", "no-cache"),
+        ],
+        RECORDER_JS,
     )
 }
 
@@ -1054,6 +1072,9 @@ struct SendMessageRequest {
     attachments: Vec<attachments::IncomingAttachment>,
     #[serde(default)]
     mode: SendMode,
+    /// The language to answer in, an ISO 639-1 code.
+    #[serde(default)]
+    reply_language: Option<String>,
 }
 
 /// What a message does to the conversation.
@@ -1075,6 +1096,15 @@ async fn send_message(
     Path(id): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> axum::response::Response {
+    if let Some(code) = &req.reply_language
+        && orangu::speech::language_name(code).is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("reply_language must be an ISO 639-1 code, not '{code}'"),
+        )
+            .into_response();
+    }
     let mut session = match sessions::load_session(&id) {
         Ok(session) => session,
         Err(err) => return (StatusCode::NOT_FOUND, err.to_string()).into_response(),
@@ -1100,6 +1130,7 @@ async fn send_message(
         content,
         attachments: req.attachments,
         mode: req.mode,
+        reply_language: req.reply_language,
     };
 
     // Decode + extract text from every attachment up front, so the prompt
@@ -1185,15 +1216,21 @@ async fn send_message(
             .into_response();
     };
 
-    let (prompt, head, pictures) =
-        match render_prompt(&state, &template, &session, &req.content, &extracted) {
-            Ok(rendered) => rendered,
-            // {err:#} (anyhow's "alternate" chain format) rather than {err} —
-            // the latter only prints the outermost context, losing exactly the
-            // detail (which template line, which variable) that makes a
-            // template-rendering error diagnosable at all.
-            Err(err) => return (StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
-        };
+    let (prompt, head, pictures) = match render_prompt(
+        &state,
+        &template,
+        &session,
+        &req.content,
+        &extracted,
+        req.reply_language.as_deref(),
+    ) {
+        Ok(rendered) => rendered,
+        // {err:#} (anyhow's "alternate" chain format) rather than {err} —
+        // the latter only prints the outermost context, losing exactly the
+        // detail (which template line, which variable) that makes a
+        // template-rendering error diagnosable at all.
+        Err(err) => return (StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
+    };
     // The head first, so the prompt that extends it reuses its tokens.
     let head = match head {
         Some(head) => {
@@ -1855,6 +1892,7 @@ fn render_prompt(
     session: &Session,
     new_message: &str,
     new_attachments: &[Attachment],
+    reply_language: Option<&str>,
 ) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
     let mut pictures = Vec::new();
     let seen = state.engine.vision.is_some();
@@ -1878,9 +1916,14 @@ fn render_prompt(
         })
         .collect();
     // The chat's own system prompt comes first.
-    let system_prompt = session.settings.system_prompt.trim();
+    let system_prompt = match reply_language {
+        Some(code) => {
+            orangu::speech::with_reply_line(session.settings.system_prompt.trim(), Some(code))
+        }
+        None => session.settings.system_prompt.trim().to_string(),
+    };
     if !system_prompt.is_empty() {
-        messages.insert(0, ChatMessage::text("system", system_prompt));
+        messages.insert(0, ChatMessage::text("system", &system_prompt));
     }
     messages.push(ChatMessage::text(
         "user",

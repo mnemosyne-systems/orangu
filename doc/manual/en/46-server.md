@@ -4262,7 +4262,7 @@ reload or revisit it from **History**.
 | `Ctrl+.` | This chat's settings (the **Chat** tab of **Settings**) |
 | `/` | Put the cursor in the message box |
 | `↑` | In an empty message box: edit the last question |
-| `Esc` | Stop the answer being written; with a window or dropdown open, close it instead |
+| `Esc` | Stop the answer being written, or cancel a recording; with a window or dropdown open, close it instead |
 | `?` | The list of shortcuts |
 
 The buttons with a shortcut name it in their tooltip.
@@ -5187,7 +5187,7 @@ language, the format (WAV or FLAC) and the longest reply in seconds; its
 the repetition penalty. **Save** makes
 them the server's defaults until it restarts, and **Reset** puts the form
 back to the configuration file's values, as on the Video pane. On a
-model that is not a speech model the pane is greyed with a note saying
+server with no speech model the pane is greyed with a note saying
 so. The same settings are `GET`/`POST /props` in the _HTTP endpoints_
 chapter.
 
@@ -5211,8 +5211,10 @@ documented field by field in the _HTTP endpoints_ chapter.
 `tts = cstr/qwen3-tts-1.7b-base-GGUF:Q8_0` loads the speech model next
 to a chat model, and `speech` a speech-to-text model (see _Speech
 recognition_). `/v1/audio/speech`, `/v1/audio/voices` and
-`/v1/audio/transcriptions` then work on the chat server; chat turns stay
-text.
+`/v1/audio/transcriptions` then work on the chat server, and the console
+gets a microphone beside **+** and a **Play** button on each answer. With
+the output mode in **Settings › Audio** set to **Speech**, answers play by
+themselves.
 
 ### What it does not do
 

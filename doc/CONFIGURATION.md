@@ -90,6 +90,10 @@ theme = classic
 | `quotes` | No | Quote set shown while the model is thinking. Defaults to `none`. Options: `none`, `star_trek`, `star_wars`, `marco_pierre_white`, `gordon_ramsay`, `calvin_and_hobbes`, `sun_tzu_mandarin`, `sun_tzu_english`, `attila_the_hun`, `all` |
 | `feedback` | No | Show a green or red dot in the output window after each command to indicate success or failure, blink an `orangu ●` progress title and ring the terminal bell when a `/auto_review` finishes. Defaults to `off`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `prime` | No | When a TUI tab opens a fresh session, send its opening — the system prompt and tool definitions every turn starts with, ~1900 tokens on `gemma-4-E2B` — to the server as a one-token request in the background, so the server has it prefilled by the time the first prompt is typed. Measured on the CIX P1: the first turn of a fresh server goes from a full prefill to the cached one. Defaults to `on`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
+| `speech_language` | No | Language you speak after `Ctrl+S`, as an ISO 639-1 code such as `en`. Defaults to `auto`, which detects it |
+| `reply_language` | No | Language the model answers in, as an ISO 639-1 code. Defaults to `same`, which leaves it to the model |
+| `output` | No | `speech` also reads each final answer aloud, on a server with a `tts` model. Defaults to `text` |
+| `auto_send` | No | Send a spoken message as soon as it is transcribed. Defaults to `on`; `off` leaves it in the input to edit. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `terminal` | No | Launch command used to open `$EDITOR` for terminal editors in a new window for `/open_file` (for example `xterm -e` or `kitty`). When unset, a terminal emulator is auto-detected |
 
 #### Git and code hosting
@@ -119,6 +123,7 @@ model = ggml-org/gemma-4-E4B-it-GGUF
 | `role` | No | A specific role this server fulfills. Valid roles are: `all` (default), `code`, `review`, `explorer`, and `embeddings`. If a specific subsystem needs a server and one is tagged with its role, it will use that server instead of the default. `embeddings` designates the server that embeds code for semantic `/search`; an `all` server also serves it, and search auto-enables when that endpoint responds at startup. Ignored behind a confirmed [orangu-coordinator](COORDINATOR.md) — it alone decides which model backs each role, so a single server section is enough there. |
 | `api_key` | No | API key sent as `Authorization: Bearer <key>` on every request to the server (chat completions and model listing). Required when `orangu-server` is started with `--api-key` |
 | `model_verbosity` | No | How chatty this server's model should be. Defaults to `normal`. Options: `terse`, `normal`, `verbose`. It is a per-server key: writing it in `[orangu]` has no effect |
+| `speech` | No | The speech-to-text model's name, sent as `model` on `/v1/audio/transcriptions`. Set it when the server loads one; it turns on `Ctrl+S` |
 
 At least one of `[orangu].model` or a server's own `model` must be set, so every
 server resolves to a non-empty model.

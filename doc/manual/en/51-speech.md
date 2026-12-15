@@ -10,10 +10,9 @@ model is one GGUF file, and orangu tells its family from
 to use, how to convert one, how to transcribe with it, and how to serve
 it.
 
-Speech recognition is new. Today a model converts, a WAV file
-transcribes from the command line, and `orangu-server` answers
-`/v1/audio/transcriptions`; push-to-talk in the terminal (Ctrl-S) and a
-microphone button in the web console are being built on top of it.
+A WAV file transcribes from the command line, `orangu-server` answers
+`/v1/audio/transcriptions`, and you can speak to the web console and the
+terminal client (see **Speaking to orangu**).
 
 ## Quick start
 
@@ -210,6 +209,66 @@ The encoder also stays on the CPU on a CPU server, when the chat model
 is spread over several devices, and on the CUDA, ROCm and OpenCL
 backends, which have no memory plan to count it in.
 `orangu-server plan --json` counts it as `speech_device_bytes`.
+## Speaking to orangu
+
+**In the web console**, the microphone beside **+** records: click it,
+speak, and click it again. `Esc` cancels. Browsers give the microphone to
+pages on `https` or `localhost` only, so on a plain `http` address the
+button is off and its tooltip says why. `tls_cert` covers the API port,
+not the console: put an HTTPS reverse proxy in front of it, or tunnel it
+with `ssh -L 8200:localhost:8200 <host>`.
+
+**In the terminal client**, `Ctrl+S` records. It stops at a second
+`Ctrl+S` or after 1.5 seconds of silence, and `Esc` cancels. It needs
+`speech` in the server's section of `orangu.conf`:
+
+```ini
+[orangu]
+server = main-server
+speech_language = auto
+reply_language = same
+output = text
+auto_send = on
+
+[main-server]
+endpoint = http://localhost:8100/v1
+model = unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
+speech = whisper-large-v3-turbo-q6_k.gguf
+```
+
+| Key | Default | |
+|---|---|---|
+| `speech_language` | `auto` | The language you speak, as a code such as `en`; `auto` detects it |
+| `reply_language` | `same` | The language of the answers; `same` leaves it to the model |
+| `output` | `text` | `speech` also reads each final answer aloud |
+| `auto_send` | `on` | `off` leaves the transcript in the input to edit |
+
+The console has the same four under **Settings > Audio**, saved in the
+browser.
+
+The terminal client uses the system's own sound tools, the first one
+found:
+
+| System | Records | Plays |
+|---|---|---|
+| Linux | `pw-record`, `parecord`, `arecord` | `pw-play`, `paplay`, `aplay` |
+| WSL | `parecord` | `paplay` |
+| macOS | Not yet | `afplay` |
+
+On Debian and Ubuntu, WSL included, `parecord` and `paplay` are in
+`pulseaudio-utils`.
+
+Answers are read aloud when the server has a `tts` model: the final
+answer only, without its code blocks. A new message or recording stops
+it. Qwen3-TTS speaks Chinese, English, French, German, Italian, Japanese,
+Korean, Portuguese, Russian and Spanish; an answer in any other language
+stays text, and orangu says why. A clip ends at the server's
+`audio_max_seconds`, and orangu says so when an answer was longer.
+
+Speech is made on the CPU and plays once the whole clip is ready. On a
+laptop the 0.6B model took 20 to 30 times the length of the clip, over a
+minute for one sentence, so `output = text` with **Play** suits long
+answers better.
 
 ## Languages
 
