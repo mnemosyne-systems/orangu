@@ -447,6 +447,9 @@ pub fn give_back_pooled() {
 /// Whether freed buffers of the mapped pool's size are kept for reuse;
 /// stopping gives back what the pool holds.
 pub fn keep_freed(keep: bool) {
+    #[cfg(not(unix))]
+    let _ = keep;
+
     #[cfg(unix)]
     if map::KEEP.swap(keep, Relaxed) && !keep {
         map::empty();
