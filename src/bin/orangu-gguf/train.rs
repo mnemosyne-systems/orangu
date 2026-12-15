@@ -36,6 +36,7 @@ use rayon::prelude::*;
 use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -85,8 +86,8 @@ pub struct Optimizer {
 impl Optimizer {
     pub fn new(parameters: usize) -> Self {
         Optimizer {
-            first: Aligned::zeros(parameters),
-            second: Aligned::zeros(parameters),
+            first: Aligned::resident(parameters),
+            second: Aligned::resident(parameters),
             step: 0,
             beta1: 0.9,
             // 0.95 rather than 0.999: a pretraining run's gradient
@@ -293,6 +294,14 @@ impl Drop for Reporter {
 /// again for each one's activations. Half of what is free is spent, and
 /// all of the batch where the free memory cannot be read.
 fn sequences_at_once(batch: usize, parameters: usize) -> usize {
+    // `ORANGU_GGUF_SEQUENCES` names the count; 0 or unset sizes it here.
+    if let Some(n) = std::env::var("ORANGU_GGUF_SEQUENCES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n.min(batch.max(1));
+    }
     let per = parameters as u64 * 4 * 5 / 4;
     match available_memory() {
         Some(free) => (1 + (free / 2 / per.max(1)) as usize).clamp(1, batch.max(1)),
@@ -306,6 +315,10 @@ fn sequences_at_once(batch: usize, parameters: usize) -> usize {
 /// `at_once` of them run side by side, the first of a step straight into
 /// `grads` and the others into `spare`. `counted` is called after each.
 /// Returns each window's loss, in order.
+///
+/// A model that reports its blocks ([`Network::block_ranges`]) is summed a
+/// block at a time instead ([`block_gradient`]), and every window then has
+/// a spare of its own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn batch_gradient<N: Network>(
     model: &N,
@@ -316,6 +329,12 @@ pub(crate) fn batch_gradient<N: Network>(
     at_once: usize,
     counted: &(dyn Fn() + Sync),
 ) -> Vec<f32> {
+    let blocks = model.block_ranges();
+    if !blocks.is_empty() && !spare.is_empty() {
+        return block_gradient(
+            model, windows, sequence, grads, spare, at_once, counted, &blocks,
+        );
+    }
     let mut losses = Vec::with_capacity(windows.len());
     let mut next = 0;
     while next < windows.len() {
@@ -375,8 +394,310 @@ pub(crate) fn batch_gradient<N: Network>(
     losses
 }
 
+/// [`batch_gradient`] a block at a time. Every window passes into a spare
+/// of its own; each block's range is added into `grads` in window order as
+/// soon as that window's backward is past the block and the window before
+/// it has been added, and is then released, so a spare holds only the
+/// blocks not yet added. A step's first window is copied rather than added,
+/// as if it had been written into `grads`: the sum is the whole-sequence
+/// fold's, bit for bit. The tensors of no block are folded after the
+/// passes, in window order.
+#[allow(clippy::too_many_arguments)]
+fn block_gradient<N: Network>(
+    model: &N,
+    windows: &[Vec<u32>],
+    sequence: usize,
+    grads: &mut [f32],
+    spare: &mut [Aligned],
+    at_once: usize,
+    counted: &(dyn Fn() + Sync),
+    blocks: &[Range<usize>],
+) -> Vec<f32> {
+    let mut rest = Vec::new();
+    let mut at = 0;
+    for block in blocks {
+        if at < block.start {
+            rest.push(at..block.start);
+        }
+        at = block.end;
+    }
+    if at < grads.len() {
+        rest.push(at..grads.len());
+    }
+    // A window's blocks were given back when they were added, and come
+    // back as page faults at its next pass's first writes. A thread of its
+    // own faults them in `ahead` blocks before the backward reaches them
+    // (which runs from the last block down), off the passes' threads.
+    let ahead = prefault_blocks();
+    let (ask, asked) = std::sync::mpsc::channel::<(usize, usize)>();
+    let mut losses = Vec::with_capacity(windows.len());
+    let mut first = true;
+    let mut next = 0;
+    thread::scope(|scope| {
+        // Moved in, so the faulting thread ends when the passes do.
+        let ask = ask;
+        let prefault = |buffer: &[f32], b: usize| {
+            let range = &blocks[b];
+            let at = buffer[range.clone()].as_ptr() as usize;
+            let _ = ask.send((at, range.len()));
+        };
+        if ahead > 0 {
+            scope.spawn(move || {
+                for (at, len) in asked {
+                    // SAFETY: the spares outlive the scope, and populating
+                    // changes no value (see `aligned::populate`).
+                    crate::aligned::populate(unsafe {
+                        std::slice::from_raw_parts(at as *const f32, len)
+                    });
+                }
+            });
+        } else {
+            drop(asked);
+        }
+        while next < windows.len() {
+            let room = spare.len().min(at_once).max(1);
+            let group = &windows[next..(next + room).min(windows.len())];
+            let n = group.len();
+            let fold = BlockFold::new(grads, blocks, n, first);
+            losses.extend(
+                spare[..n]
+                    .par_iter_mut()
+                    .zip(group.par_iter())
+                    .enumerate()
+                    .map(|(k, (buffer, window))| {
+                        if ahead > 0 {
+                            for b in blocks.len().saturating_sub(ahead)..blocks.len() {
+                                prefault(buffer, b);
+                            }
+                        }
+                        let loss = model.pass_blocks(
+                            &window[..sequence],
+                            &window[1..],
+                            buffer,
+                            &|b, own| {
+                                if ahead > 0 && b >= ahead {
+                                    prefault(own, b - ahead);
+                                }
+                                fold.block_done(k, b, own)
+                            },
+                        );
+                        fold.finish(k, buffer.as_mut_ptr());
+                        counted();
+                        loss
+                    })
+                    .collect::<Vec<f32>>(),
+            );
+            fold.check_done();
+            drop(fold);
+            time(Stage::GradientFold, || {
+                const PIECE: usize = 1 << 14;
+                for range in &rest {
+                    let mut pieces: Vec<Vec<&mut [f32]>> = grads[range.clone()]
+                        .chunks_mut(PIECE)
+                        .map(|sum| vec![sum])
+                        .collect();
+                    for buffer in spare[..n].iter_mut() {
+                        for (piece, part) in pieces
+                            .iter_mut()
+                            .zip(buffer[range.clone()].chunks_mut(PIECE))
+                        {
+                            piece.push(part);
+                        }
+                    }
+                    pieces.into_par_iter().for_each(|mut piece| {
+                        let (sum, parts) = piece.split_first_mut().expect("the sum is first");
+                        for (k, part) in parts.iter_mut().enumerate() {
+                            if first && k == 0 {
+                                sum.copy_from_slice(part);
+                            } else {
+                                for (s, p) in sum.iter_mut().zip(part.iter()) {
+                                    *s += *p;
+                                }
+                            }
+                            part.fill(0.0);
+                        }
+                    });
+                }
+            });
+            first = false;
+            next += n;
+        }
+    });
+    losses
+}
+
+/// Blocks ahead of a window's backward whose pages are faulted in before it
+/// writes them; 0 leaves the faults to the backward.
+fn prefault_blocks() -> usize {
+    std::env::var("ORANGU_GGUF_PREFAULT_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+}
+
+/// Where a group of windows' blocks stand in [`block_gradient`]: block `b`
+/// of window `k` is added once window `k` is past it and `next[b] == k`, by
+/// window `k`'s own thread while its pass runs, or by whichever thread
+/// finds it ready once that pass has ended. Nothing waits: a block not yet
+/// ready is left to the thread that makes it so.
+struct BlockFold<'a> {
+    grads: *mut f32,
+    blocks: &'a [Range<usize>],
+    windows: usize,
+    copy_first: bool,
+    state: Mutex<FoldState>,
+}
+
+struct FoldState {
+    /// Per block, the next window to add, and whether a thread is adding.
+    next: Vec<usize>,
+    busy: Vec<bool>,
+    /// Per window and block, whether its backward is past the block.
+    done: Vec<Vec<bool>>,
+    /// Per window, its buffer once its pass has ended.
+    ended: Vec<Option<usize>>,
+}
+
+// SAFETY: `grads` is written only a block's range at a time, by the one
+// thread holding that block's `busy`; a window's buffer is read by another
+// thread only after its pass has ended (`ended`).
+unsafe impl Sync for BlockFold<'_> {}
+
+impl<'a> BlockFold<'a> {
+    fn new(
+        grads: &'a mut [f32],
+        blocks: &'a [Range<usize>],
+        windows: usize,
+        copy_first: bool,
+    ) -> Self {
+        BlockFold {
+            grads: grads.as_mut_ptr(),
+            blocks,
+            windows,
+            copy_first,
+            state: Mutex::new(FoldState {
+                next: vec![0; blocks.len()],
+                busy: vec![false; blocks.len()],
+                done: vec![vec![false; blocks.len()]; windows],
+                ended: vec![None; windows],
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FoldState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Window `k` is past block `b`; `own` is its buffer.
+    fn block_done(&self, k: usize, b: usize, own: &mut [f32]) {
+        self.lock().done[k][b] = true;
+        self.advance(Some((k, own)));
+    }
+
+    /// Window `k`'s pass has ended; `buffer` is its start.
+    fn finish(&self, k: usize, buffer: *mut f32) {
+        self.lock().ended[k] = Some(buffer as usize);
+        self.advance(None);
+    }
+
+    /// Adds every block that is ready, in window order.
+    fn advance(&self, mut own: Option<(usize, &mut [f32])>) {
+        for (b, range) in self.blocks.iter().enumerate() {
+            loop {
+                let (k, ended) = {
+                    let mut state = self.lock();
+                    let k = state.next[b];
+                    if state.busy[b] || k == self.windows || !state.done[k][b] {
+                        break;
+                    }
+                    let mine = matches!(own, Some((m, _)) if m == k);
+                    if !mine && state.ended[k].is_none() {
+                        break;
+                    }
+                    state.busy[b] = true;
+                    (k, if mine { None } else { state.ended[k] })
+                };
+                // SAFETY: this thread holds block `b`'s `busy`, and no
+                // pass writes `grads`.
+                let sum = unsafe {
+                    std::slice::from_raw_parts_mut(self.grads.add(range.start), range.len())
+                };
+                let part: &mut [f32] = match (ended, own.as_mut()) {
+                    // SAFETY: window `k`'s pass has ended, so nothing else
+                    // holds its buffer, and only the holder of `busy`
+                    // reads block `b` of it.
+                    (Some(start), _) => unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (start as *mut f32).add(range.start),
+                            range.len(),
+                        )
+                    },
+                    (None, Some((_, buffer))) => &mut buffer[range.clone()],
+                    (None, None) => unreachable!("a window's own block comes with its buffer"),
+                };
+                const PIECE: usize = 1 << 14;
+                let copy = self.copy_first && k == 0;
+                sum.par_chunks_mut(PIECE)
+                    .zip(part.par_chunks(PIECE))
+                    .for_each(|(s, p)| {
+                        if copy {
+                            s.copy_from_slice(p);
+                        } else {
+                            for (s, p) in s.iter_mut().zip(p) {
+                                *s += *p;
+                            }
+                        }
+                    });
+                crate::aligned::release(part);
+                let mut state = self.lock();
+                state.busy[b] = false;
+                state.next[b] += 1;
+            }
+        }
+    }
+
+    /// Every block of every window has been added.
+    fn check_done(&self) {
+        let state = self.lock();
+        assert!(
+            state.next.iter().all(|&k| k == self.windows),
+            "a block was left unfolded: {:?}",
+            state.next
+        );
+    }
+}
+
+/// Called as a block's gradient becomes final: the block, and the buffer
+/// the pass writes.
+pub(crate) type BlockDone<'a> = dyn Fn(usize, &mut [f32]) + Sync + 'a;
+
+/// Each block's range of a flat layout whose tensors of block `l` are named
+/// `blk.{l}.…`: empty unless every block's tensors lie together, in block
+/// order, and no other tensor lies among them.
+pub(crate) fn ranges_by_block(specs: &[TensorSpec]) -> Vec<Range<usize>> {
+    let block_of = |name: &str| -> Option<usize> {
+        name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+    };
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for spec in specs {
+        let span = spec.offset..spec.offset + spec.len();
+        let Some(b) = block_of(&spec.name) else {
+            continue;
+        };
+        if b == ranges.len() {
+            ranges.push(span);
+        } else if b + 1 == ranges.len() && ranges[b].end == span.start {
+            ranges[b].end = span.end;
+        } else {
+            return Vec::new();
+        }
+    }
+    // Any other tensor inside a block's run would have left a gap in it.
+    ranges
+}
+
 /// `MemAvailable` from `/proc/meminfo`, in bytes.
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -405,15 +726,23 @@ pub fn run<N: Network>(
     let train_limit = validation_start - need;
 
     let len: usize = model.specs().iter().map(TensorSpec::len).sum();
-    let mut grads = Aligned::zeros(len);
+    let mut grads = Aligned::resident(len);
     let at_once = sequences_at_once(options.batch, len);
-    // One buffer for each sequence that runs beside the first; always one
-    // when there is more than one sequence, so a step can make progress.
-    let mut spare: Vec<Aligned> = (0..at_once
-        .saturating_sub(1)
-        .max(usize::from(options.batch > 1)))
-        .map(|_| Aligned::zeros(len))
-        .collect();
+    // A model folded a block at a time gives every sequence a buffer that
+    // holds only its blocks not yet added, so it is not made resident.
+    // Otherwise one for each sequence that runs beside the first; always
+    // one when there is more than one sequence, so a step can make
+    // progress.
+    let by_block = !model.block_ranges().is_empty();
+    let mut spare: Vec<Aligned> = if by_block {
+        (0..at_once.max(1)).map(|_| Aligned::zeros(len)).collect()
+    } else {
+        (0..at_once
+            .saturating_sub(1)
+            .max(usize::from(options.batch > 1)))
+            .map(|_| Aligned::resident(len))
+            .collect()
+    };
     if at_once > 1 {
         println!(
             "{at_once} of the batch's {} sequences run at once",
@@ -566,6 +895,14 @@ pub fn run<N: Network>(
         crate::accel::weights_changed();
         let done = step + 1;
         stages::phase(&format!("step {done} done, loss {loss:.4}"));
+        let short = crate::model::step_ended();
+        if short || crate::model::refused_since() > 0 {
+            eprintln!(
+                "orangu-gguf: step {done}: activations kept up to {} MiB to leave {} MiB of memory free",
+                crate::model::cache_limit() >> 20,
+                crate::model::memory_reserve() >> 20
+            );
+        }
         {
             let mut status = status.lock().unwrap_or_else(|e| e.into_inner());
             status.done = done;
@@ -647,6 +984,27 @@ pub trait Network: Sized + Sync {
     /// The cross-entropy of predicting `targets`, with the gradient of the
     /// training objective added into `grads` when one is supplied.
     fn pass(&self, inputs: &[u32], targets: &[u32], grads: Option<&mut [f32]>) -> f32;
+    /// The ranges of the flat gradient that are each one block's own: only
+    /// that block's backward writes there. Empty when the model reports
+    /// none, and a step then folds whole sequences.
+    fn block_ranges(&self) -> Vec<Range<usize>> {
+        Vec::new()
+    }
+    /// [`Network::pass`] into `grads`, calling `block_done(b, grads)` as
+    /// soon as block `b`'s range of `grads` is final.
+    fn pass_blocks(
+        &self,
+        inputs: &[u32],
+        targets: &[u32],
+        grads: &mut [f32],
+        block_done: &BlockDone<'_>,
+    ) -> f32 {
+        let loss = self.pass(inputs, targets, Some(&mut *grads));
+        for b in 0..self.block_ranges().len() {
+            block_done(b, grads);
+        }
+        loss
+    }
     /// The parameters `cfg` takes.
     fn parameters(cfg: &Self::Config) -> usize;
     /// A model of `cfg` holding `params`.
@@ -933,9 +1291,7 @@ mod tests {
         let len: usize = model.specs().iter().map(TensorSpec::len).sum();
         let step = |at_once: usize| {
             let mut grads = Aligned::zeros(len);
-            let mut spare: Vec<Aligned> = (0..at_once.saturating_sub(1).max(1))
-                .map(|_| Aligned::zeros(len))
-                .collect();
+            let mut spare: Vec<Aligned> = (0..at_once).map(|_| Aligned::zeros(len)).collect();
             let losses = batch_gradient(
                 &model,
                 &windows,
@@ -961,6 +1317,84 @@ mod tests {
                 losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>()
             );
         }
+    }
+
+    /// Folded a block at a time, a step is each window passed alone from
+    /// zero and the results summed in window order, bit for bit — also when
+    /// the windows outnumber those run at once.
+    #[test]
+    fn a_step_folded_by_block_is_the_windows_summed_in_order() {
+        let model = crate::model4::Model::new(crate::model4::tests::tiny(), 5);
+        assert_eq!(model.block_ranges().len(), model.cfg.layers);
+        let vocab = model.cfg.vocab;
+        let sequence = 20;
+        let windows: Vec<Vec<u32>> = (0..5)
+            .map(|w| {
+                (0..=sequence)
+                    .map(|i| ((w * 11 + i * 5 + i * i) % vocab) as u32)
+                    .collect()
+            })
+            .collect();
+        let len: usize = model.specs().iter().map(TensorSpec::len).sum();
+        let mut expected = vec![0.0f32; len];
+        for (w, window) in windows.iter().enumerate() {
+            let mut alone = Aligned::zeros(len);
+            model.pass(&window[..sequence], &window[1..], Some(&mut alone));
+            for (e, a) in expected.iter_mut().zip(alone.iter()) {
+                *e = if w == 0 { *a } else { *e + *a };
+            }
+        }
+        for at_once in [2, 3] {
+            let mut grads = Aligned::zeros(len);
+            let mut spare: Vec<Aligned> = (0..at_once).map(|_| Aligned::zeros(len)).collect();
+            batch_gradient(
+                &model,
+                &windows,
+                sequence,
+                &mut grads,
+                &mut spare,
+                at_once,
+                &|| {},
+            );
+            assert_eq!(
+                grads.iter().map(|g| g.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|g| g.to_bits()).collect::<Vec<_>>(),
+                "{at_once} at once"
+            );
+            for buffer in &spare {
+                assert!(buffer.iter().all(|&v| v == 0.0), "a spare was left dirty");
+            }
+        }
+    }
+
+    /// Blocks are found only when each lies together and in order.
+    #[test]
+    fn block_ranges_need_whole_blocks_in_order() {
+        let spec = |name: &str, offset: usize, len: u64| TensorSpec {
+            name: name.into(),
+            offset,
+            dims: vec![len],
+        };
+        let whole = [
+            spec("token_embd.weight", 0, 4),
+            spec("blk.0.a", 4, 2),
+            spec("blk.0.b", 6, 3),
+            spec("blk.1.a", 9, 5),
+            spec("output.weight", 14, 4),
+        ];
+        assert_eq!(ranges_by_block(&whole), vec![4..9, 9..14]);
+        let split = [
+            spec("blk.0.a", 0, 2),
+            spec("shared", 2, 1),
+            spec("blk.0.b", 3, 2),
+        ];
+        assert!(ranges_by_block(&split).is_empty());
+        let interleaved = [
+            spec("blk.0.a", 0, 2),
+            spec("blk.1.a", 2, 2),
+            spec("blk.0.b", 4, 2),
+        ];
+        assert!(ranges_by_block(&interleaved).is_empty());
     }
 
     fn options(steps: u64) -> Options {

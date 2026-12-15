@@ -51,7 +51,7 @@
 
 use crate::accel;
 use crate::aligned::Aligned;
-use crate::gemm::View;
+use crate::gemm::{View, library};
 use crate::model::{
     self, Rng, attention, attention_backward, grad_slice, matmul, matmul_add_dw, matmul_add_dx,
     silu,
@@ -98,8 +98,8 @@ pub struct Config {
     pub ssm_dim: usize,
     /// The short convolution's kernel (`ssm.conv_kernel`).
     pub conv: usize,
-    /// Tokens between the delta rule's state checkpoints in the backward.
-    /// A training knob, not part of the model.
+    /// Tokens in one chunk of the delta rule's chunked form; its state is
+    /// kept before each. A training knob, not part of the model.
     pub chunk: usize,
     /// The sparse-attention indexer: its heads, their width, how many
     /// positions a query attends past the incomplete block, and how many
@@ -352,6 +352,19 @@ impl crate::train::Network for Model {
     }
     fn pass(&self, inputs: &[u32], targets: &[u32], grads: Option<&mut [f32]>) -> f32 {
         self.forward_backward(inputs, targets, grads).ce
+    }
+    fn block_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        crate::train::ranges_by_block(&self.layout.specs)
+    }
+    fn pass_blocks(
+        &self,
+        inputs: &[u32],
+        targets: &[u32],
+        grads: &mut [f32],
+        block_done: &crate::train::BlockDone<'_>,
+    ) -> f32 {
+        self.forward_backward_with(inputs, targets, Some(grads), Some(block_done))
+            .ce
     }
     fn parameters(cfg: &Config) -> usize {
         cfg.parameters()
@@ -885,7 +898,8 @@ struct AttnCache {
 }
 
 /// The delta rule's intermediates. The recurrent state itself is kept only
-/// every `chunk` tokens; the backward rebuilds it in between.
+/// before every `chunk` tokens; the backward recomputes a chunk's products
+/// from it.
 #[derive(Default)]
 struct DeltaCache {
     /// `[t, channels]` — the projection the convolution reads.
@@ -902,9 +916,8 @@ struct DeltaCache {
     v: Aligned,
     /// `[t, v_heads]`.
     beta: Aligned,
-    /// `[t, v_heads]` — `alpha + dt` and the decay it gives.
+    /// `[t, v_heads]` — `alpha + dt`, which gives the decay.
     g: Aligned,
-    decay: Aligned,
     /// `[t, value_dim]` — the recurrence's output, its norm's scales, the
     /// normed output, and the output gate before its sigmoid.
     o: Aligned,
@@ -913,7 +926,7 @@ struct DeltaCache {
     z: Aligned,
     /// `[t, value_dim]` — `o_normed ⊙ sigmoid(z)`, what `ssm_out` reads.
     y: Aligned,
-    /// The state before every `chunk`-th token, `[v_heads, dim, dim]` each.
+    /// Per value head, its state before each chunk, `[chunks, dim, dim]`.
     checkpoints: Vec<Aligned>,
 }
 
@@ -1031,7 +1044,6 @@ impl Held for DeltaCache {
             &self.v,
             &self.beta,
             &self.g,
-            &self.decay,
             &self.o,
             &self.o_rms,
             &self.o_normed,
@@ -1142,16 +1154,22 @@ struct Kept {
 }
 
 impl Kept {
-    /// `cache` kept when the budget has room for it.
+    /// `cache` kept when the limit has room for it ([`model::cache_limit`])
+    /// and the machine keeps its reserve ([`model::room_for`]).
     fn new(cache: LayerCache) -> Option<Kept> {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = cache.held();
-        let limit = model::activation_budget();
-        KEPT_BYTES
+        let limit = model::cache_limit();
+        let before = KEPT_BYTES
             .try_update(Relaxed, Relaxed, |k| {
                 (k + bytes <= limit).then_some(k + bytes)
             })
             .ok()?;
+        if !model::room_for(bytes) {
+            KEPT_BYTES.fetch_sub(bytes, Relaxed);
+            return None;
+        }
+        model::cache_held(before + bytes);
         Some(Kept { cache, bytes })
     }
 }
@@ -1292,8 +1310,8 @@ impl Model {
         let cfg = &self.cfg;
         let (h, hc, w, r) = (cfg.hidden, cfg.hc, cfg.wide(), cfg.hc_rank);
         let gamma = self.tensor(m.norm, w);
-        let mut normed = Aligned::zeros(t * w);
-        let mut scales = Aligned::zeros(t * hc);
+        let mut normed = Aligned::to_overwrite(t * w);
+        let mut scales = Aligned::to_overwrite(t * hc);
         normed
             .par_chunks_mut(h)
             .zip(scales.par_iter_mut())
@@ -1307,18 +1325,18 @@ impl Model {
                 let (g, s) = (&gamma[c * h..(c + 1) * h], V8::splat(s));
                 vector::map(out, [xs, g], |[v, g]| v * s * g);
             });
-        let mut pre = Aligned::zeros(t * r);
+        let mut pre = Aligned::to_overwrite(t * r);
         matmul(&mut pre, &normed, self.tensor(m.down, r * w), t, w, r);
         let inv = 1.0 / hc as f32;
         let iv = V8::splat(inv);
-        let mut low = Aligned::zeros(t * r);
+        let mut low = Aligned::to_overwrite(t * r);
         pre.par_chunks_mut(r)
             .zip(low.par_chunks_mut(r))
             .for_each(|(pre, low)| {
                 vector::update(pre, [], |p, []| p * iv);
                 vector::map(low, [pre], |[p]| p * p.sigmoid());
             });
-        let mut gate = Aligned::zeros(t * w);
+        let mut gate = Aligned::to_overwrite(t * w);
         matmul(&mut gate, &low, self.tensor(m.up, w * r), t, r, w);
         gate.par_chunks_mut(w)
             .for_each(|row| vector::update(row, [], |v, []| v.sigmoid()));
@@ -1336,7 +1354,7 @@ impl Model {
         });
         let mut inject = Aligned::zeros(0);
         if let Some(inj) = m.inject {
-            inject = Aligned::zeros(t * hc);
+            inject = Aligned::to_overwrite(t * hc);
             matmul(&mut inject, &normed, self.tensor(inj, hc * w), t, w, hc);
         }
         (
@@ -1372,8 +1390,8 @@ impl Model {
         let iv = V8::splat(1.0 / hc as f32);
         let one = V8::splat(1.0);
         // out = mean over streams of gate ⊙ normed.
-        let mut d_normed = Aligned::zeros(t * w);
-        let mut d_gate_pre = Aligned::zeros(t * w);
+        let mut d_normed = Aligned::to_overwrite(t * w);
+        let mut d_gate_pre = Aligned::to_overwrite(t * w);
         let (gates, norms): (&[f32], &[f32]) = (&c.gate, &c.normed);
         d_normed
             .par_chunks_mut(w)
@@ -1397,7 +1415,7 @@ impl Model {
         let mut d_low = Aligned::zeros(t * r);
         matmul_add_dx(&mut d_low, &d_gate_pre, self.tensor(m.up, w * r), t, r, w);
         // low = silu(pre), pre = (normed · down) / hc.
-        let mut d_pre = Aligned::zeros(t * r);
+        let mut d_pre = Aligned::to_overwrite(t * r);
         d_pre
             .par_chunks_mut(r)
             .zip(d_low.par_chunks(r).zip(c.pre.par_chunks(r)))
@@ -1462,22 +1480,27 @@ impl Model {
             });
     }
 
-    /// The out-mix: `sub` (`[t, hidden]`) added into every stream of `x`
-    /// with weight `2·sigmoid(inject / hc)`.
-    fn combine(&self, x: &mut [f32], sub: &[f32], inject: &[f32], t: usize) {
-        let (h, hc) = (self.cfg.hidden, self.cfg.hc);
-        x.par_chunks_mut(self.cfg.wide())
+    /// The out-mix: `x` (`[t, wide]`) with `sub` (`[t, hidden]`) added into
+    /// every stream with weight `2·sigmoid(inject / hc)`, written into a new
+    /// buffer in one pass.
+    fn combined(&self, x: &[f32], sub: &[f32], inject: &[f32]) -> Aligned {
+        let (h, hc, w) = (self.cfg.hidden, self.cfg.hc, self.cfg.wide());
+        let mut out = Aligned::to_overwrite(x.len());
+        out.par_chunks_mut(w)
+            .zip(x.par_chunks(w))
             .enumerate()
-            .for_each(|(i, row)| {
+            .for_each(|(i, (row, x_row))| {
                 let sub = &sub[i * h..(i + 1) * h];
                 for s in 0..hc {
                     let wgt = V8::splat(2.0 * sigmoid(inject[i * hc + s] / hc as f32));
-                    vector::update(&mut row[s * h..(s + 1) * h], [sub], |o, [v]| {
-                        wgt.mul_add(v, o)
-                    });
+                    vector::map(
+                        &mut row[s * h..(s + 1) * h],
+                        [&x_row[s * h..(s + 1) * h], sub],
+                        |[o, v]| wgt.mul_add(v, o),
+                    );
                 }
             });
-        let _ = t;
+        out
     }
 
     /// The out-mix's backward: the gradients of the sub-layer's output and
@@ -1492,7 +1515,7 @@ impl Model {
     ) -> (Aligned, Aligned) {
         let (h, hc, w) = (self.cfg.hidden, self.cfg.hc, self.cfg.wide());
         let mut d_sub = Aligned::zeros(t * h);
-        let mut d_inject = Aligned::zeros(t * hc);
+        let mut d_inject = Aligned::to_overwrite(t * hc);
         d_sub
             .par_chunks_mut(h)
             .zip(d_inject.par_chunks_mut(hc))
@@ -1518,14 +1541,14 @@ impl Model {
         let shape = cfg.attention();
         // `attn_q` gives each head its query and, beside it, its output
         // gate: `[Q(head_dim), gate(head_dim)]` per head.
-        let mut joint = Aligned::zeros(t * 2 * qd);
-        let mut k = Aligned::zeros(t * kvd);
-        let mut v = Aligned::zeros(t * kvd);
+        let mut joint = Aligned::to_overwrite(t * 2 * qd);
+        let mut k = Aligned::to_overwrite(t * kvd);
+        let mut v = Aligned::to_overwrite(t * kvd);
         matmul(&mut joint, x, self.tensor(o.wq, 2 * qd * h), t, h, 2 * qd);
         matmul(&mut k, x, self.tensor(o.wk, kvd * h), t, h, kvd);
         matmul(&mut v, x, self.tensor(o.wv, kvd * h), t, h, kvd);
-        let mut q = Aligned::zeros(t * qd);
-        let mut q_gate = Aligned::zeros(t * qd);
+        let mut q = Aligned::to_overwrite(t * qd);
+        let mut q_gate = Aligned::to_overwrite(t * qd);
         for (pair, (qh, gh)) in joint
             .chunks(2 * hd)
             .zip(q.chunks_mut(hd).zip(q_gate.chunks_mut(hd)))
@@ -1566,7 +1589,7 @@ impl Model {
         for ((g, &c), &z) in gated.iter_mut().zip(ctx.iter()).zip(q_gate.iter()) {
             *g = c * sigmoid(z);
         }
-        let mut out = Aligned::zeros(t * h);
+        let mut out = Aligned::to_overwrite(t * h);
         matmul(&mut out, &gated, self.tensor(o.wo, h * qd), t, qd, h);
         (
             out,
@@ -1661,7 +1684,7 @@ impl Model {
             t * cfg.kv_heads,
             hd,
         );
-        let mut d_joint = Aligned::zeros(t * 2 * qd);
+        let mut d_joint = Aligned::to_overwrite(t * 2 * qd);
         for (pair, (dq, dg)) in d_joint
             .chunks_mut(2 * hd)
             .zip(d_q_pre.chunks(hd).zip(d_q_gate.chunks(hd)))
@@ -1703,7 +1726,7 @@ impl Model {
     ) -> (Option<Vec<Vec<usize>>>, f32, IndexerCache) {
         let cfg = &self.cfg;
         let (h, d, nh, r) = (cfg.hidden, cfg.idx_dim, cfg.idx_heads, cfg.ratio);
-        let mut keys = Aligned::zeros(t * d);
+        let mut keys = Aligned::to_overwrite(t * d);
         matmul(&mut keys, x, self.tensor(o.idx_k, d * h), t, h, d);
         let n_blocks = t / r;
         let mut pooled = Aligned::zeros(n_blocks * d);
@@ -1988,8 +2011,8 @@ impl Model {
                     .copy_from_slice(&table[r * hd..(r + 1) * hd]);
             }
         }
-        let mut key = Aligned::zeros(t * w);
-        let mut value = Aligned::zeros(t * h);
+        let mut key = Aligned::to_overwrite(t * w);
+        let mut value = Aligned::to_overwrite(t * h);
         matmul(&mut key, &embd, self.tensor(o.key, w * h), t, h, w);
         matmul(&mut value, &embd, self.tensor(o.value, h * h), t, h, h);
         let (key_n, key_s) = grouped_norm(&key, self.tensor(o.norm_key, w), hc, h, cfg.eps);
@@ -2188,10 +2211,10 @@ impl Model {
         let cfg = &self.cfg;
         let (h, ch, kd, vd) = (cfg.hidden, cfg.channels(), cfg.key_dim(), cfg.value_dim());
         let (nk, nv, dim, kw) = (cfg.ssm_k_heads, cfg.ssm_v_heads, cfg.ssm_dim, cfg.conv);
-        let mut mixed = Aligned::zeros(t * ch);
-        let mut z = Aligned::zeros(t * vd);
-        let mut braw = Aligned::zeros(t * nv);
-        let mut alpha = Aligned::zeros(t * nv);
+        let mut mixed = Aligned::to_overwrite(t * ch);
+        let mut z = Aligned::to_overwrite(t * vd);
+        let mut braw = Aligned::to_overwrite(t * nv);
+        let mut alpha = Aligned::to_overwrite(t * nv);
         matmul(&mut mixed, x, self.tensor(o.qkv, ch * h), t, h, ch);
         matmul(&mut z, x, self.tensor(o.gate, vd * h), t, h, vd);
         matmul(&mut braw, x, self.tensor(o.beta, nv * h), t, h, nv);
@@ -2200,7 +2223,7 @@ impl Model {
         // The causal convolution: the kernel's last tap weighs the current
         // token, and positions before the sequence read as zero.
         let kernel = self.tensor(o.conv, ch * kw);
-        let mut conv = Aligned::zeros(t * ch);
+        let mut conv = Aligned::to_overwrite(t * ch);
         conv.par_chunks_mut(ch).enumerate().for_each(|(i, row)| {
             for (c, out) in row.iter_mut().enumerate() {
                 let mut sum = 0.0f32;
@@ -2213,9 +2236,9 @@ impl Model {
             }
         });
         let scale = 1.0 / (dim as f32).sqrt();
-        let mut q = Aligned::zeros(t * kd);
-        let mut k = Aligned::zeros(t * kd);
-        let mut v = Aligned::zeros(t * vd);
+        let mut q = Aligned::to_overwrite(t * kd);
+        let mut k = Aligned::to_overwrite(t * kd);
+        let mut v = Aligned::to_overwrite(t * vd);
         let mut q_len = Aligned::zeros(t * nk);
         let mut k_len = Aligned::zeros(t * nk);
         q.par_chunks_mut(kd)
@@ -2246,77 +2269,53 @@ impl Model {
         let dt = self.tensor(o.dt, nv);
         let mut beta = Aligned::zeros(t * nv);
         let mut g = Aligned::zeros(t * nv);
-        let mut decay = Aligned::zeros(t * nv);
         beta.par_chunks_mut(nv)
-            .zip(g.par_chunks_mut(nv).zip(decay.par_chunks_mut(nv)))
+            .zip(g.par_chunks_mut(nv))
             .zip(braw.par_chunks(nv).zip(alpha.par_chunks(nv)))
-            .for_each(|((beta, (g, decay)), (braw, alpha))| {
+            .for_each(|((beta, g), (braw, alpha))| {
                 for hv in 0..nv {
                     beta[hv] = sigmoid(braw[hv]);
                     g[hv] = alpha[hv] + dt[hv];
-                    decay[hv] = (softplus(g[hv]) * -a_log[hv].exp()).exp();
                 }
             });
 
-        // The recurrence. A value column of a head's state never reads
-        // another, so each head runs as blocks of `cols` columns side by
-        // side; the state is kept at every chunk boundary for the backward.
+        // The recurrence, a value head at a time in its chunked form; the
+        // state before every chunk is kept for the backward.
         let chunk = cfg.chunk.max(1);
-        let cols = column_block(dim);
-        let blocks = dim / cols;
-        let mut o_all = Aligned::zeros(t * vd);
-        let mut checkpoints: Vec<Aligned> = (0..t.div_ceil(chunk))
-            .map(|_| Aligned::zeros(nv * dim * dim))
-            .collect();
-        let block_outputs: Vec<(Vec<f32>, Vec<Vec<f32>>)> = (0..nv * blocks)
+        let heads: Vec<(Vec<f32>, Aligned)> = (0..nv)
             .into_par_iter()
-            .map(|task| {
-                let (hv, a0) = (task / blocks, task % blocks * cols);
+            .map(|hv| {
                 let hk = hv % nk;
-                let mut state = vec![0.0f32; dim * cols];
-                let mut out = vec![0.0f32; t * cols];
-                let mut kept = Vec::new();
-                for i in 0..t {
-                    if i % chunk == 0 {
-                        kept.push(state.clone());
-                    }
-                    let at_v = i * vd + hv * dim + a0;
-                    delta_step(
-                        &mut state,
-                        &q[i * kd + hk * dim..i * kd + (hk + 1) * dim],
-                        &k[i * kd + hk * dim..i * kd + (hk + 1) * dim],
-                        &v[at_v..at_v + cols],
-                        beta[i * nv + hv],
-                        decay[i * nv + hv],
-                        &mut out[i * cols..(i + 1) * cols],
-                    );
-                }
-                (out, kept)
+                let (beta, log_decay) = head_gates(&beta, &g, a_log[hv], hv, nv);
+                let x = HeadIn {
+                    q: &q[hk * dim..],
+                    k: &k[hk * dim..],
+                    qk_row: kd,
+                    v: &v[hv * dim..],
+                    v_row: vd,
+                    beta: &beta,
+                    log_decay: &log_decay,
+                    dim,
+                    chunk,
+                };
+                let mut out = vec![0.0f32; t * dim];
+                let mut states = Aligned::to_overwrite(x.chunks() * dim * dim);
+                delta_head_forward(&x, &mut out, &mut states);
+                (out, states)
             })
             .collect();
+        let mut o_all = Aligned::to_overwrite(t * vd);
         o_all.par_chunks_mut(vd).enumerate().for_each(|(i, row)| {
-            for (task, (out, _)) in block_outputs.iter().enumerate() {
-                let at = task / blocks * dim + task % blocks * cols;
-                row[at..at + cols].copy_from_slice(&out[i * cols..(i + 1) * cols]);
+            for (hv, (out, _)) in heads.iter().enumerate() {
+                row[hv * dim..(hv + 1) * dim].copy_from_slice(&out[i * dim..(i + 1) * dim]);
             }
         });
-        checkpoints
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(c, checkpoint)| {
-                for (task, (_, kept)) in block_outputs.iter().enumerate() {
-                    let (hv, a0) = (task / blocks, task % blocks * cols);
-                    let head = &mut checkpoint[hv * dim * dim..(hv + 1) * dim * dim];
-                    for (row, src) in head.chunks_exact_mut(dim).zip(kept[c].chunks_exact(cols)) {
-                        row[a0..a0 + cols].copy_from_slice(src);
-                    }
-                }
-            });
+        let checkpoints: Vec<Aligned> = heads.into_iter().map(|(_, states)| states).collect();
 
         // The gated norm, per head, and the output projection.
         let (o_normed, o_rms) =
             model::rmsnorm_forward(&o_all, self.tensor(o.norm, dim), t * nv, dim, cfg.eps);
-        let mut y = Aligned::zeros(t * vd);
+        let mut y = Aligned::to_overwrite(t * vd);
         y.par_chunks_mut(vd)
             .zip(o_normed.par_chunks(vd).zip(z.par_chunks(vd)))
             .for_each(|(y, (o_normed, z))| {
@@ -2324,7 +2323,7 @@ impl Model {
                     *yv = n * sigmoid(zv);
                 }
             });
-        let mut out = Aligned::zeros(t * h);
+        let mut out = Aligned::to_overwrite(t * h);
         matmul(&mut out, &y, self.tensor(o.out, h * vd), t, vd, h);
         (
             out,
@@ -2338,7 +2337,6 @@ impl Model {
                 v,
                 beta,
                 g,
-                decay,
                 o: o_all,
                 o_rms,
                 o_normed,
@@ -2350,8 +2348,8 @@ impl Model {
     }
 
     /// [`Self::delta_forward`]'s backward: adds the gradient of its input
-    /// into `dx`. The recurrence is run back a chunk at a time, its states
-    /// rebuilt forward from the chunk's checkpoint first.
+    /// into `dx`. The recurrence is run back a chunk at a time from the
+    /// state kept before the chunk.
     #[allow(clippy::too_many_arguments)]
     fn delta_backward(
         &self,
@@ -2371,8 +2369,8 @@ impl Model {
         matmul_add_dw(grad_slice(grads, o.out, h * vd), d_out, &c.y, t, vd, h);
         let mut d_y = Aligned::zeros(t * vd);
         matmul_add_dx(&mut d_y, d_out, self.tensor(o.out, h * vd), t, vd, h);
-        let mut d_normed = Aligned::zeros(t * vd);
-        let mut d_z = Aligned::zeros(t * vd);
+        let mut d_normed = Aligned::to_overwrite(t * vd);
+        let mut d_z = Aligned::to_overwrite(t * vd);
         d_normed
             .par_chunks_mut(vd)
             .zip(d_z.par_chunks_mut(vd))
@@ -2397,140 +2395,27 @@ impl Model {
             dim,
         );
 
-        // Back through time, a value head at a time, its column blocks side
-        // by side a chunk at a time; a block's share of each token's query,
-        // key, beta and decay gradient is added in block order.
+        // Back through time, a value head at a time, a chunk at a time from
+        // the state kept before it.
         let chunk = cfg.chunk.max(1);
-        let cols = column_block(dim);
-        let blocks = dim / cols;
+        let a_log = self.tensor(o.a_log, nv);
         let per_head: Vec<HeadGrads> = (0..nv)
             .into_par_iter()
             .map(|hv| {
                 let hk = hv % nk;
-                let at_q = |i: usize| i * kd + hk * dim..i * kd + (hk + 1) * dim;
-                let mut gr = HeadGrads {
-                    q: vec![0.0; t * dim],
-                    k: vec![0.0; t * dim],
-                    v: vec![0.0; t * dim],
-                    beta: vec![0.0; t],
-                    decay: vec![0.0; t],
+                let (beta, log_decay) = head_gates(&c.beta, &c.g, a_log[hv], hv, nv);
+                let x = HeadIn {
+                    q: &c.q[hk * dim..],
+                    k: &c.k[hk * dim..],
+                    qk_row: kd,
+                    v: &c.v[hv * dim..],
+                    v_row: vd,
+                    beta: &beta,
+                    log_decay: &log_decay,
+                    dim,
+                    chunk,
                 };
-                // Each block's gradient of its state after the chunk, its
-                // states before each token of the chunk, and its share.
-                let size = dim * cols;
-                let mut works: Vec<BlockWork> = (0..blocks)
-                    .map(|_| BlockWork {
-                        g_state: vec![0.0; size],
-                        marks: vec![0.0; chunk.min(t).div_ceil(SEGMENT) * size],
-                        segment: vec![0.0; SEGMENT * size],
-                        scratch: vec![0.0; STEP_SCRATCH * dim],
-                        share: HeadGrads {
-                            q: vec![0.0; chunk * dim],
-                            k: vec![0.0; chunk * dim],
-                            v: vec![0.0; chunk * cols],
-                            beta: vec![0.0; chunk],
-                            decay: vec![0.0; chunk],
-                        },
-                    })
-                    .collect();
-                for start in (0..t).step_by(chunk).rev() {
-                    let end = (start + chunk).min(t);
-                    let n = end - start;
-                    let checkpoint =
-                        &c.checkpoints[start / chunk][hv * dim * dim..(hv + 1) * dim * dim];
-                    works.par_iter_mut().enumerate().for_each(|(block, work)| {
-                        let a0 = block * cols;
-                        let at_v = |i: usize| i * vd + hv * dim + a0..i * vd + hv * dim + a0 + cols;
-                        let (marks, segment) = (&mut work.marks, &mut work.segment);
-                        for (dst, row) in marks[..size]
-                            .chunks_exact_mut(cols)
-                            .zip(checkpoint.chunks_exact(dim))
-                        {
-                            dst.copy_from_slice(&row[a0..a0 + cols]);
-                        }
-                        let mut out = vec![0.0f32; cols];
-                        // The state before token `r` of the chunk, from the one
-                        // before token `r - 1`.
-                        let advance =
-                            |prev: &[f32], next: &mut [f32], r: usize, out: &mut [f32]| {
-                                let i = start + r - 1;
-                                delta_advance(
-                                    prev,
-                                    next,
-                                    &c.q[at_q(i)],
-                                    &c.k[at_q(i)],
-                                    &c.v[at_v(i)],
-                                    c.beta[i * nv + hv],
-                                    c.decay[i * nv + hv],
-                                    out,
-                                );
-                            };
-                        // The marks: the states before every SEGMENT-th token,
-                        // stepped through two of the segment's slots.
-                        let last_mark = (n - 1) / SEGMENT * SEGMENT;
-                        segment[..size].copy_from_slice(&marks[..size]);
-                        for r in 1..=last_mark {
-                            let (prev, next) = slots(segment, size, (r - 1) % 2, r % 2);
-                            advance(prev, next, r, &mut out);
-                            if r % SEGMENT == 0 {
-                                marks[r / SEGMENT * size..(r / SEGMENT + 1) * size]
-                                    .copy_from_slice(next);
-                            }
-                        }
-                        // Then a segment at a time from the last: its states
-                        // from its mark, and the backward through them.
-                        let share = &mut work.share;
-                        for m in (0..n.div_ceil(SEGMENT)).rev() {
-                            let first = m * SEGMENT;
-                            let end = (first + SEGMENT).min(n);
-                            segment[..size].copy_from_slice(&marks[m * size..(m + 1) * size]);
-                            for r in first + 1..end {
-                                let (prev, next) = slots(segment, size, r - 1 - first, r - first);
-                                advance(prev, next, r, &mut out);
-                            }
-                            for r in (first..end).rev() {
-                                let i = start + r;
-                                let (db, dd) = delta_step_backward(
-                                    &segment[(r - first) * size..(r - first + 1) * size],
-                                    &c.q[at_q(i)],
-                                    &c.k[at_q(i)],
-                                    &c.v[at_v(i)],
-                                    c.beta[i * nv + hv],
-                                    c.decay[i * nv + hv],
-                                    &d_o[at_v(i)],
-                                    &mut work.g_state,
-                                    (
-                                        &mut share.q[r * dim..(r + 1) * dim],
-                                        &mut share.k[r * dim..(r + 1) * dim],
-                                        &mut share.v[r * cols..(r + 1) * cols],
-                                    ),
-                                    &mut work.scratch,
-                                );
-                                share.beta[r] = db;
-                                share.decay[r] = dd;
-                            }
-                        }
-                    });
-                    for (block, work) in works.iter().enumerate() {
-                        let share = &work.share;
-                        for r in 0..n {
-                            let i = start + r;
-                            let span = i * dim..(i + 1) * dim;
-                            let own = r * dim..(r + 1) * dim;
-                            for (d, s) in gr.q[span.clone()].iter_mut().zip(&share.q[own.clone()]) {
-                                *d += s;
-                            }
-                            for (d, s) in gr.k[span].iter_mut().zip(&share.k[own]) {
-                                *d += s;
-                            }
-                            gr.v[i * dim + block * cols..i * dim + (block + 1) * cols]
-                                .copy_from_slice(&share.v[r * cols..(r + 1) * cols]);
-                            gr.beta[i] += share.beta[r];
-                            gr.decay[i] += share.decay[r];
-                        }
-                    }
-                }
-                gr
+                delta_head_backward(&x, &c.checkpoints[hv], &d_o[hv * dim..])
             })
             .collect();
 
@@ -2538,10 +2423,9 @@ impl Model {
         // it, taken in head order.
         let mut d_q = Aligned::zeros(t * kd);
         let mut d_k = Aligned::zeros(t * kd);
-        let mut d_v = Aligned::zeros(t * vd);
-        let mut d_braw = Aligned::zeros(t * nv);
-        let mut d_g = Aligned::zeros(t * nv);
-        let a_log = self.tensor(o.a_log, nv);
+        let mut d_v = Aligned::to_overwrite(t * vd);
+        let mut d_braw = Aligned::to_overwrite(t * nv);
+        let mut d_g = Aligned::to_overwrite(t * nv);
         // A token at a time; each key head's sum over its value heads in
         // head order.
         d_q.par_chunks_mut(kd)
@@ -2561,8 +2445,8 @@ impl Model {
                     let at = i * nv + hv;
                     let b = c.beta[at];
                     d_braw[hv] = gr.beta[i] * b * (1.0 - b);
-                    // decay = exp(softplus(g) · a).
-                    let dl = gr.decay[i] * c.decay[at];
+                    // log decay = softplus(g) · a.
+                    let dl = gr.log_decay[i];
                     d_g[hv] = dl * a * softplus_grad(c.g[at]);
                 }
             });
@@ -2574,9 +2458,8 @@ impl Model {
             .map(|(hv, gr)| {
                 let a = -a_log[hv].exp();
                 let mut sum = 0.0f32;
-                for (i, &decay_i) in gr.decay.iter().enumerate().take(t) {
+                for (i, &dl) in gr.log_decay.iter().enumerate().take(t) {
                     let at = i * nv + hv;
-                    let dl = decay_i * c.decay[at];
                     sum += dl * softplus(c.g[at]) * a;
                 }
                 sum
@@ -2620,7 +2503,7 @@ impl Model {
             }
             d_act[2 * kd..].copy_from_slice(&d_v[i * vd..(i + 1) * vd]);
         });
-        let mut d_conv = Aligned::zeros(t * ch);
+        let mut d_conv = Aligned::to_overwrite(t * ch);
         d_conv
             .par_chunks_mut(ch)
             .zip(d_act.par_chunks(ch).zip(c.conv.par_chunks(ch)))
@@ -2647,15 +2530,21 @@ impl Model {
                     }
                 }
             });
+        // Blocks of channels side by side, so each token's row is read
+        // along rather than one channel down every row.
         grad_slice(grads, o.conv, ch * kw)
-            .par_chunks_mut(kw)
+            .par_chunks_mut(CONV_BLOCK * kw)
             .enumerate()
-            .for_each(|(cc, d_kernel)| {
+            .for_each(|(block, d_kernel)| {
+                let (c0, width) = (block * CONV_BLOCK, d_kernel.len() / kw);
                 for i in 0..t {
-                    let g = d_conv[i * ch + cc];
-                    for (j, d) in d_kernel.iter_mut().enumerate() {
+                    let g = &d_conv[i * ch + c0..i * ch + c0 + width];
+                    for j in 0..kw {
                         if let Some(src) = (i + j + 1).checked_sub(kw) {
-                            *d += c.mixed[src * ch + cc] * g;
+                            let m = &c.mixed[src * ch + c0..src * ch + c0 + width];
+                            for (cc, (&m, &g)) in m.iter().zip(g).enumerate() {
+                                d_kernel[cc * kw + j] += m * g;
+                            }
                         }
                     }
                 }
@@ -2687,7 +2576,7 @@ impl Model {
             cfg.expert_ffn,
             cfg.shared_ffn,
         );
-        let mut probs = Aligned::zeros(t * ne);
+        let mut probs = Aligned::to_overwrite(t * ne);
         matmul(&mut probs, x, self.tensor(m.router, ne * h), t, h, ne);
         let (chosen, sums): (Vec<Vec<(usize, f32)>>, Vec<f32>) = probs
             .par_chunks_mut(ne)
@@ -2712,7 +2601,8 @@ impl Model {
         }
         let experts: Vec<ExpertCache> = match accel::for_split(t * k, fe, h) {
             // Divided between the card and the processor, side by side, in
-            // proportion to what each has been measured to manage.
+            // proportion to what each has been measured to manage — or all
+            // on the processor, where that has been measured faster.
             Some(card) => {
                 let on_card =
                     split_experts(&members, accel::card_share(accel::Split::ExpertsForward));
@@ -2762,18 +2652,18 @@ impl Model {
         };
 
         // The shared expert and its gate.
-        let mut s_gate = Aligned::zeros(t * fs);
-        let mut s_up = Aligned::zeros(t * fs);
+        let mut s_gate = Aligned::to_overwrite(t * fs);
+        let mut s_up = Aligned::to_overwrite(t * fs);
         matmul(&mut s_gate, x, self.tensor(m.gate_shexp, fs * h), t, h, fs);
         matmul(&mut s_up, x, self.tensor(m.up_shexp, fs * h), t, h, fs);
-        let mut s_act = Aligned::zeros(t * fs);
+        let mut s_act = Aligned::to_overwrite(t * fs);
         s_act
             .par_chunks_mut(fs)
             .zip(s_gate.par_chunks(fs).zip(s_up.par_chunks(fs)))
             .for_each(|(act, (gate, up))| {
                 vector::map(act, [gate, up], |[g, u]| g * g.sigmoid() * u);
             });
-        let mut s_out = Aligned::zeros(t * h);
+        let mut s_out = Aligned::to_overwrite(t * h);
         matmul(
             &mut s_out,
             &s_act,
@@ -2795,7 +2685,7 @@ impl Model {
             .collect();
 
         // Shared expert first, then the routed ones in the order chosen.
-        let mut out = Aligned::zeros(t * h);
+        let mut out = Aligned::to_overwrite(t * h);
         let mut position = vec![vec![0usize; k]; t];
         for rows in &members {
             for (r, &(i, slot)) in rows.iter().enumerate() {
@@ -2873,7 +2763,7 @@ impl Model {
         );
 
         // The shared expert and its gate.
-        let mut d_s_out = Aligned::zeros(t * h);
+        let mut d_s_out = Aligned::to_overwrite(t * h);
         let mut d_score = vec![0.0f32; t];
         d_s_out
             .par_chunks_mut(h)
@@ -3066,12 +2956,12 @@ impl Model {
         let (h, fe) = (cfg.hidden, cfg.expert_ffn);
         let rows = &members[e];
         let m_n = rows.len();
-        let mut xin = Aligned::zeros(m_n * h);
+        let mut xin = Aligned::to_overwrite(m_n * h);
         for (r, &(i, _)) in rows.iter().enumerate() {
             xin[r * h..(r + 1) * h].copy_from_slice(&x[i * h..(i + 1) * h]);
         }
-        let mut gate = Aligned::zeros(m_n * fe);
-        let mut up = Aligned::zeros(m_n * fe);
+        let mut gate = Aligned::to_overwrite(m_n * fe);
+        let mut up = Aligned::to_overwrite(m_n * fe);
         matmul(
             &mut gate,
             &xin,
@@ -3088,9 +2978,9 @@ impl Model {
             h,
             fe,
         );
-        let mut act = Aligned::zeros(m_n * fe);
+        let mut act = Aligned::to_overwrite(m_n * fe);
         vector::map(&mut act, [&gate, &up], |[g, u]| g * g.sigmoid() * u);
-        let mut out = Aligned::zeros(m_n * h);
+        let mut out = Aligned::to_overwrite(m_n * h);
         matmul(
             &mut out,
             &act,
@@ -3127,7 +3017,7 @@ impl Model {
         }
         let ec = &c.experts[e];
         let m_n = rows.len();
-        let mut d_eout = Aligned::zeros(m_n * h);
+        let mut d_eout = Aligned::to_overwrite(m_n * h);
         let mut dots = vec![0.0f32; m_n];
         for (r, &(i, slot)) in rows.iter().enumerate() {
             let wgt = c.chosen[i][slot].1;
@@ -3172,7 +3062,7 @@ impl Model {
         let (h, ne, fe) = (cfg.hidden, cfg.experts, cfg.expert_ffn);
         let (starts, total) = stack_starts(members);
         let order: Vec<usize> = members.iter().flatten().map(|&(i, _)| i).collect();
-        let mut xin = Aligned::zeros(total * h);
+        let mut xin = Aligned::to_overwrite(total * h);
         xin.par_chunks_mut(h)
             .zip(order.par_iter())
             .for_each(|(row, &i)| row.copy_from_slice(&x[i * h..(i + 1) * h]));
@@ -3190,8 +3080,8 @@ impl Model {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut gate = Aligned::zeros(total * fe);
-        let mut up = Aligned::zeros(total * fe);
+        let mut gate = Aligned::to_overwrite(total * fe);
+        let mut up = Aligned::to_overwrite(total * fe);
         let into = parts(h, fe * h, fe, h);
         for (out, w) in [(&mut gate, m.gate_exps), (&mut up, m.up_exps)] {
             card.grouped(
@@ -3212,13 +3102,13 @@ impl Model {
                 true,
             );
         }
-        let mut act = Aligned::zeros(total * fe);
+        let mut act = Aligned::to_overwrite(total * fe);
         act.par_chunks_mut(fe)
             .zip(gate.par_chunks(fe).zip(up.par_chunks(fe)))
             .for_each(|(act, (gate, up))| {
                 vector::map(act, [gate, up], |[g, u]| g * g.sigmoid() * u);
             });
-        let mut out = Aligned::zeros(total * h);
+        let mut out = Aligned::to_overwrite(total * h);
         card.grouped(
             &mut out,
             View {
@@ -3274,7 +3164,7 @@ impl Model {
         }
         let (starts, total) = stack_starts(&mine);
         let stack = |width: usize, of: &dyn Fn(&ExpertCache) -> &Aligned| {
-            let mut all = Aligned::zeros(total * width);
+            let mut all = Aligned::to_overwrite(total * width);
             for &e in &used {
                 let at = starts[e] * width;
                 all[at..at + mine[e].len() * width].copy_from_slice(of(&c.experts[e]));
@@ -3289,7 +3179,7 @@ impl Model {
         // Each routed row's output gradient, and the dot its weight's
         // gradient is.
         let rows: Vec<(usize, usize)> = mine.iter().flatten().copied().collect();
-        let mut d_eout = Aligned::zeros(total * h);
+        let mut d_eout = Aligned::to_overwrite(total * h);
         let mut dots = vec![0.0f32; total];
         d_eout
             .par_chunks_mut(h)
@@ -3356,7 +3246,7 @@ impl Model {
             false,
             &mut |i, got| add_into(grads[i].1.2, got),
         );
-        let mut d_act = Aligned::zeros(total * fe);
+        let mut d_act = Aligned::to_overwrite(total * fe);
         card.grouped(
             &mut d_act,
             View {
@@ -3374,8 +3264,8 @@ impl Model {
             false,
             true,
         );
-        let mut d_gate = Aligned::zeros(total * fe);
-        let mut d_up = Aligned::zeros(total * fe);
+        let mut d_gate = Aligned::to_overwrite(total * fe);
+        let mut d_up = Aligned::to_overwrite(total * fe);
         d_gate
             .par_chunks_mut(fe)
             .zip(d_up.par_chunks_mut(fe))
@@ -3390,7 +3280,7 @@ impl Model {
                 }
             });
         // gate = x · Gᵀ, up = x · Uᵀ: into G, U and x.
-        let mut d_xin = Aligned::zeros(total * h);
+        let mut d_xin = Aligned::to_overwrite(total * h);
         for (which, w_at, dy) in [(0, m.gate_exps, &d_gate), (1, m.up_exps, &d_up)] {
             card.grouped_with(
                 used.len() * fe * h,
@@ -3468,16 +3358,13 @@ impl Model {
                 (out, MixerCache::Linear(c))
             }
         };
-        let mut mid = Aligned::from_slice(x);
-        time(Stage::HcCombine, || {
-            self.combine(&mut mid, &attn_out, &attn_mix.inject, t)
+        let mid = time(Stage::HcCombine, || {
+            self.combined(x, &attn_out, &attn_mix.inject)
         });
         let (ffn_in, ffn_mix) = time(Stage::HcMix, || self.mix(o.hc_ffn, &mid, t));
         let (ffn_out, moe) = time(Stage::Moe, || self.moe_forward(o.moe, &ffn_in, t));
         let out = time(Stage::HcCombine, || {
-            let mut out = mid.clone();
-            self.combine(&mut out, &ffn_out, &ffn_mix.inject, t);
-            out
+            self.combined(&mid, &ffn_out, &ffn_mix.inject)
         });
         LayerCache {
             ple,
@@ -3734,6 +3621,19 @@ impl Model {
         targets: &[u32],
         grads: Option<&mut [f32]>,
     ) -> Loss {
+        self.forward_backward_with(tokens, targets, grads, None)
+    }
+
+    /// [`Self::forward_backward`], calling `block_done(l, grads)` once block
+    /// `l`'s backward is done: nothing after it writes its tensors'
+    /// gradients.
+    fn forward_backward_with(
+        &self,
+        tokens: &[u32],
+        targets: &[u32],
+        grads: Option<&mut [f32]>,
+        block_done: Option<&crate::train::BlockDone<'_>>,
+    ) -> Loss {
         let cfg = &self.cfg;
         let (t, h, hc, w) = (tokens.len(), cfg.hidden, cfg.hc, cfg.wide());
         let embd = self.tensor(self.layout.tok_embd, cfg.vocab * h);
@@ -3752,8 +3652,8 @@ impl Model {
         // process's budget for them has room; the rest are recomputed.
         let mut kept: Vec<Option<Kept>> = Vec::with_capacity(cfg.layers);
         for l in 0..cfg.layers {
-            inputs.push(x.clone());
-            let mut c = self.layer_forward(l, &x, tokens, t);
+            inputs.push(std::mem::take(&mut x));
+            let mut c = self.layer_forward(l, &inputs[l], tokens, t);
             aux += c.moe.aux;
             if let MixerCache::Full(ac) = &c.mixer {
                 idx += ac.idx_loss;
@@ -3765,7 +3665,7 @@ impl Model {
         let out_w = self.tensor(self.layout.output, cfg.vocab * h);
         let want = grads.is_some();
         let (logits, loss) = time(Stage::OutputHead, || {
-            let mut logits = Aligned::zeros(t * cfg.vocab);
+            let mut logits = Aligned::to_overwrite(t * cfg.vocab);
             matmul(&mut logits, &collapsed, out_w, t, h, cfg.vocab);
             let inv = 1.0 / t as f32;
             // Each row's softmax side by side; the losses summed in row order.
@@ -3820,6 +3720,12 @@ impl Model {
             )
         });
         for l in (0..cfg.layers).rev() {
+            // Short of memory: what is still held goes back now, and the
+            // blocks it was for are recomputed.
+            if model::under_pressure() && kept.iter().any(Option::is_some) {
+                kept.iter_mut().for_each(|k| *k = None);
+                crate::aligned::give_back_pooled();
+            }
             let cache = kept.pop().flatten();
             dx = self.layer_backward(
                 l,
@@ -3830,6 +3736,9 @@ impl Model {
                 grads,
                 cache.as_ref().map(|k| &k.cache),
             );
+            if let Some(done) = block_done {
+                done(l, grads);
+            }
         }
         time(Stage::EmbedBackward, || {
             let d_embd = grad_slice(grads, self.layout.tok_embd, cfg.vocab * h);
@@ -3919,8 +3828,8 @@ fn swiglu_backward(
     matmul_add_dw(g_down, d_out, act, t, f, h);
     let mut d_act = Aligned::zeros(t * f);
     matmul_add_dx(&mut d_act, d_out, w_down, t, f, h);
-    let mut d_gate = Aligned::zeros(t * f);
-    let mut d_up = Aligned::zeros(t * f);
+    let mut d_gate = Aligned::to_overwrite(t * f);
+    let mut d_up = Aligned::to_overwrite(t * f);
     d_gate
         .par_chunks_mut(f)
         .zip(d_up.par_chunks_mut(f))
@@ -4213,8 +4122,8 @@ struct IndexerCache {
 /// Each `h`-wide stream of `x` (`[rows, hc·h]`) RMS-normed alone, times a
 /// gamma spanning every stream: the output and each stream's `1/rms`.
 fn grouped_norm(x: &[f32], gamma: &[f32], hc: usize, h: usize, eps: f32) -> (Aligned, Aligned) {
-    let mut out = Aligned::zeros(x.len());
-    let mut scales = Aligned::zeros(x.len() / h);
+    let mut out = Aligned::to_overwrite(x.len());
+    let mut scales = Aligned::to_overwrite(x.len() / h);
     out.par_chunks_mut(h)
         .zip(scales.par_iter_mut())
         .zip(x.par_chunks(h))
@@ -4297,114 +4206,569 @@ struct PleCache {
     out: Aligned,
 }
 
-/// One value head's gradients from the recurrence, a token at a time, or a
-/// column block's share of them over a chunk.
+/// Channels of the delta rule's convolution whose kernel gradient one task
+/// sums: a quarter of a kilobyte of each token's row.
+const CONV_BLOCK: usize = 64;
+
+/// One value head's gradients from the recurrence, a row per token: those
+/// of its queries, keys and values, of its `beta`, and of the log of its
+/// decay.
 struct HeadGrads {
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
     beta: Vec<f32>,
-    decay: Vec<f32>,
+    log_decay: Vec<f32>,
 }
 
-/// The columns of a head's state one block holds: two eight-lane vectors, so a
-/// block's running sums stay in registers and its state in the first-level
-/// cache, and a head splits into several blocks. Any width runs, through the
-/// portable kernels, when the head is not a multiple of it.
-const BLOCK: usize = 16;
-
-fn column_block(dim: usize) -> usize {
-    if dim.is_multiple_of(BLOCK) {
-        BLOCK
-    } else {
-        dim
+impl HeadGrads {
+    fn new(t: usize, dim: usize) -> HeadGrads {
+        HeadGrads {
+            q: vec![0.0; t * dim],
+            k: vec![0.0; t * dim],
+            v: vec![0.0; t * dim],
+            beta: vec![0.0; t],
+            log_decay: vec![0.0; t],
+        }
     }
 }
 
-/// One block's working set in the delta rule's backward, kept across its
-/// chunks.
-struct BlockWork {
-    g_state: Vec<f32>,
-    /// The block's state before every [`SEGMENT`]th token of the chunk.
-    marks: Vec<f32>,
-    /// Its states before each token of one segment.
-    segment: Vec<f32>,
+/// One value head's `beta` and log decay per token, from `[t, v_heads]`
+/// rows: the log decay is `softplus(g)·a` with `a = −exp(a_log)`, whose
+/// exponential is the decay.
+fn head_gates(beta: &[f32], g: &[f32], a_log: f32, hv: usize, nv: usize) -> (Vec<f32>, Vec<f32>) {
+    let a = -a_log.exp();
+    (
+        beta.iter().skip(hv).step_by(nv).copied().collect(),
+        g.iter()
+            .skip(hv)
+            .step_by(nv)
+            .map(|&g| softplus(g) * a)
+            .collect(),
+    )
+}
+
+/// One value head's inputs to the gated delta rule over a sequence: token
+/// `i`'s query and key at `q[i * qk_row..]` and `k[i * qk_row..]`, its value
+/// at `v[i * v_row..]`, each `dim` wide, and one `beta` and log decay a
+/// token.
+struct HeadIn<'a> {
+    q: &'a [f32],
+    k: &'a [f32],
+    qk_row: usize,
+    v: &'a [f32],
+    v_row: usize,
+    beta: &'a [f32],
+    log_decay: &'a [f32],
+    dim: usize,
+    chunk: usize,
+}
+
+impl HeadIn<'_> {
+    fn tokens(&self) -> usize {
+        self.beta.len()
+    }
+    fn chunks(&self) -> usize {
+        self.tokens().div_ceil(self.chunk)
+    }
+    /// Chunk `c`'s first token and its length.
+    fn span(&self, c: usize) -> (usize, usize) {
+        let start = c * self.chunk;
+        (start, (start + self.chunk).min(self.tokens()) - start)
+    }
+}
+
+/// Rows `start..` of a matrix whose rows are `stride` apart.
+fn rows_at(data: &[f32], start: usize, stride: usize) -> View<'_> {
+    View {
+        data: &data[start * stride..],
+        row: stride,
+        col: 1,
+    }
+}
+
+/// A matrix of `stride`-wide rows.
+fn rows(data: &[f32], stride: usize) -> View<'_> {
+    rows_at(data, 0, stride)
+}
+
+/// `m`'s transpose, read in place.
+fn transposed(m: View<'_>) -> View<'_> {
+    View {
+        data: m.data,
+        row: m.col,
+        col: m.row,
+    }
+}
+
+/// One value head's chunk of the gated delta rule in its chunked form, and
+/// the working space it is computed in, kept across a head's chunks.
+///
+/// Over a chunk of `n` tokens from the state `S₀` (`[dim, dim]`, a row per
+/// key index), with `Lᵣ` the sum of the log decays of the chunk's tokens
+/// up to `r`, `γᵣ = e^Lᵣ` and `Eᵣⱼ = e^(Lᵣ − Lⱼ)` for `j ≤ r`:
+///
+/// - the corrections `D` solve `(I + A) D = U`, with `Aᵣⱼ = βᵣ Eᵣⱼ kᵣ·kⱼ`
+///   for `j < r` and `Uᵣ = βᵣ (vᵣ − γᵣ kᵣS₀)`: `D = T U`, where
+///   `T = (I + A)⁻¹` is lower triangular, found by forward substitution;
+/// - the outputs are `Oᵣ = γᵣ qᵣS₀ + Σⱼ≤ᵣ Eᵣⱼ (qᵣ·kⱼ) Dⱼ`;
+/// - the state after the chunk is `γₙ₋₁ S₀ + Σⱼ e^(Lₙ₋₁ − Lⱼ) kⱼ Dⱼᵀ`.
+///
+/// A token at a time this is the recurrence `S ← decay·S`,
+/// `d ← β(v − kᵀS)`, `S ← S + k dᵀ`, `out ← qᵀS`. Every factor of decay
+/// is a later token's over an earlier one's, never above one. The backward
+/// needs only the state before each chunk.
+struct Chunk {
+    dim: usize,
+    /// `[n]`: the chunk's `beta`, its running log decay, and the gradient
+    /// of the latter.
+    beta: Vec<f32>,
+    ll: Vec<f32>,
+    d_ll: Vec<f32>,
+    /// `[n]`: one row of `A`.
+    row: Vec<f32>,
+    /// `[n, n]`: `K Kᵀ`, `Q Kᵀ`, `E`, `M = E ⊙ Q Kᵀ` (`j ≤ r`) and `T`;
+    /// then the backward's.
+    kk: Vec<f32>,
+    qk: Vec<f32>,
+    e: Vec<f32>,
+    m: Vec<f32>,
+    t: Vec<f32>,
+    dm: Vec<f32>,
+    da: Vec<f32>,
+    p: Vec<f32>,
+    x: Vec<f32>,
+    /// `[n, dim]`: `K S₀`, `Q S₀`, `U`, `D`; then the backward's.
+    ks: Vec<f32>,
+    qs: Vec<f32>,
+    u: Vec<f32>,
+    d: Vec<f32>,
+    dd: Vec<f32>,
+    du: Vec<f32>,
+    kg: Vec<f32>,
     scratch: Vec<f32>,
-    share: HeadGrads,
 }
 
-/// Tokens whose states the delta rule's backward holds at once: the states
-/// of a whole chunk would fill a core's second-level cache, and every
-/// backward step would then read its state from memory. A segment's are
-/// recomputed from the state marked before it, just before they are used.
-const SEGMENT: usize = 8;
+impl Chunk {
+    fn new(chunk: usize, dim: usize) -> Chunk {
+        let (square, wide) = (chunk * chunk, chunk * dim);
+        Chunk {
+            dim,
+            beta: vec![0.0; chunk],
+            ll: vec![0.0; chunk],
+            d_ll: vec![0.0; chunk],
+            row: vec![0.0; chunk],
+            kk: vec![0.0; square],
+            qk: vec![0.0; square],
+            e: vec![0.0; square],
+            m: vec![0.0; square],
+            t: vec![0.0; square],
+            dm: vec![0.0; square],
+            da: vec![0.0; square],
+            p: vec![0.0; square],
+            x: vec![0.0; square],
+            ks: vec![0.0; wide],
+            qs: vec![0.0; wide],
+            u: vec![0.0; wide],
+            d: vec![0.0; wide],
+            dd: vec![0.0; wide],
+            du: vec![0.0; wide],
+            kg: vec![0.0; wide],
+            scratch: vec![0.0; wide],
+        }
+    }
 
-/// Slot `from` of `buffer` (slots `size` long) to read, and slot `to` to
-/// write.
-fn slots(buffer: &mut [f32], size: usize, from: usize, to: usize) -> (&[f32], &mut [f32]) {
-    if from < to {
-        let (low, high) = buffer.split_at_mut(to * size);
-        (&low[from * size..(from + 1) * size], &mut high[..size])
-    } else {
-        let (low, high) = buffer.split_at_mut(from * size);
-        (&high[..size], &mut low[to * size..(to + 1) * size])
+    /// The chunk's products from its inputs and `s0`: everything but its
+    /// outputs and the state after it.
+    fn prepare(&mut self, x: &HeadIn, start: usize, n: usize, s0: &[f32]) {
+        let dim = self.dim;
+        let (q, k) = (rows_at(x.q, start, x.qk_row), rows_at(x.k, start, x.qk_row));
+        let mut sum = 0.0f32;
+        for r in 0..n {
+            sum += x.log_decay[start + r];
+            self.ll[r] = sum;
+            self.beta[r] = x.beta[start + r];
+        }
+        library(&mut self.kk, k, transposed(k), n, n, dim, false);
+        library(&mut self.qk, q, transposed(k), n, n, dim, false);
+        for r in 0..n {
+            for j in 0..n {
+                let at = r * n + j;
+                let e = if j <= r {
+                    (self.ll[r] - self.ll[j]).exp()
+                } else {
+                    0.0
+                };
+                self.e[at] = e;
+                self.m[at] = e * self.qk[at];
+            }
+        }
+        // (I + A) T = I a row at a time: Tᵣ = eᵣ − Σⱼ<ᵣ Aᵣⱼ Tⱼ.
+        for r in 0..n {
+            for j in 0..r {
+                self.row[j] = self.beta[r] * self.e[r * n + j] * self.kk[r * n + j];
+            }
+            self.t[r * n..(r + 1) * n].fill(0.0);
+            self.t[r * n + r] = 1.0;
+            for c in 0..r {
+                let mut s = 0.0f32;
+                for j in c..r {
+                    s += self.row[j] * self.t[j * n + c];
+                }
+                self.t[r * n + c] = -s;
+            }
+        }
+        let state = rows(s0, dim);
+        library(&mut self.ks, k, state, n, dim, dim, false);
+        library(&mut self.qs, q, state, n, dim, dim, false);
+        for r in 0..n {
+            let (b, gamma) = (self.beta[r], self.ll[r].exp());
+            let v = &x.v[(start + r) * x.v_row..][..dim];
+            let (u, ks) = (&mut self.u[r * dim..(r + 1) * dim], &self.ks[r * dim..]);
+            for a in 0..dim {
+                u[a] = b * (v[a] - gamma * ks[a]);
+            }
+        }
+        library(
+            &mut self.d,
+            rows(&self.t, n),
+            rows(&self.u, dim),
+            n,
+            dim,
+            n,
+            false,
+        );
+    }
+
+    /// The chunk's outputs into `out` (`[n, dim]`), and the state after it
+    /// into `next` when there is one.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &mut self,
+        x: &HeadIn,
+        start: usize,
+        n: usize,
+        s0: &[f32],
+        out: &mut [f32],
+        next: Option<&mut [f32]>,
+    ) {
+        self.prepare(x, start, n, s0);
+        let dim = self.dim;
+        for r in 0..n {
+            let gamma = self.ll[r].exp();
+            for (o, &s) in out[r * dim..(r + 1) * dim]
+                .iter_mut()
+                .zip(&self.qs[r * dim..])
+            {
+                *o = gamma * s;
+            }
+        }
+        library(out, rows(&self.m, n), rows(&self.d, dim), n, dim, n, true);
+        if let Some(next) = next {
+            let last = self.ll[n - 1];
+            for r in 0..n {
+                let w = (last - self.ll[r]).exp();
+                for a in 0..dim {
+                    self.scratch[r * dim + a] = w * self.d[r * dim + a];
+                }
+            }
+            let gamma = last.exp();
+            for (dst, &s) in next.iter_mut().zip(s0) {
+                *dst = gamma * s;
+            }
+            let k = rows_at(x.k, start, x.qk_row);
+            library(
+                next,
+                transposed(k),
+                rows(&self.scratch, dim),
+                dim,
+                dim,
+                n,
+                true,
+            );
+        }
+    }
+
+    /// The chunk's backward: from `s0`, the gradient of its outputs (token
+    /// `i`'s at `d_out[i * x.v_row..]`) and `g`, that of the state after
+    /// it, writes its tokens' rows of `gr` and the gradient of `s0` into
+    /// `g_before`.
+    #[allow(clippy::too_many_arguments)]
+    fn backward(
+        &mut self,
+        x: &HeadIn,
+        start: usize,
+        n: usize,
+        s0: &[f32],
+        d_out: &[f32],
+        g: &[f32],
+        g_before: &mut [f32],
+        gr: &mut HeadGrads,
+    ) {
+        self.prepare(x, start, n, s0);
+        let dim = self.dim;
+        let (q, k) = (rows_at(x.q, start, x.qk_row), rows_at(x.k, start, x.qk_row));
+        let d_o = rows_at(d_out, start, x.v_row);
+        let span = start * dim..(start + n) * dim;
+        let (gq, gk, gv) = (
+            &mut gr.q[span.clone()],
+            &mut gr.k[span.clone()],
+            &mut gr.v[span],
+        );
+        self.d_ll[..n].fill(0.0);
+
+        // The state after the chunk: γₙ₋₁ S₀ + Kᵀ diag(w) D.
+        library(
+            &mut self.dd,
+            transposed(rows(&self.m, n)),
+            d_o,
+            n,
+            dim,
+            n,
+            false,
+        );
+        library(&mut self.kg, k, rows(g, dim), n, dim, dim, false);
+        let last = self.ll[n - 1];
+        for j in 0..n {
+            let w = (last - self.ll[j]).exp();
+            let mut dw = 0.0f32;
+            for a in 0..dim {
+                let at = j * dim + a;
+                dw += self.kg[at] * self.d[at];
+                self.dd[at] += w * self.kg[at];
+                self.scratch[at] = w * self.d[at];
+            }
+            self.d_ll[j] -= dw * w;
+            self.d_ll[n - 1] += dw * w;
+        }
+        library(
+            gk,
+            rows(&self.scratch, dim),
+            transposed(rows(g, dim)),
+            n,
+            dim,
+            dim,
+            false,
+        );
+        let gamma = last.exp();
+        let mut along = 0.0f32;
+        for (dst, (&gs, &s)) in g_before.iter_mut().zip(g.iter().zip(s0)) {
+            *dst = gamma * gs;
+            along += gs * s;
+        }
+        self.d_ll[n - 1] += gamma * along;
+
+        // The outputs' γᵣ qᵣS₀.
+        for r in 0..n {
+            let gamma = self.ll[r].exp();
+            let o = &d_out[(start + r) * x.v_row..][..dim];
+            let mut along = 0.0f32;
+            for a in 0..dim {
+                self.scratch[r * dim + a] = gamma * o[a];
+                along += self.qs[r * dim + a] * o[a];
+            }
+            self.d_ll[r] += gamma * along;
+        }
+        library(
+            g_before,
+            transposed(q),
+            rows(&self.scratch, dim),
+            dim,
+            dim,
+            n,
+            true,
+        );
+        library(
+            gq,
+            rows(&self.scratch, dim),
+            transposed(rows(s0, dim)),
+            n,
+            dim,
+            dim,
+            false,
+        );
+
+        // The outputs' M D, and D = T U with T = (I + A)⁻¹.
+        library(
+            &mut self.dm,
+            d_o,
+            transposed(rows(&self.d, dim)),
+            n,
+            n,
+            dim,
+            false,
+        );
+        library(
+            &mut self.du,
+            transposed(rows(&self.t, n)),
+            rows(&self.dd, dim),
+            n,
+            dim,
+            n,
+            false,
+        );
+        library(
+            &mut self.p,
+            rows(&self.dd, dim),
+            transposed(rows(&self.u, dim)),
+            n,
+            n,
+            dim,
+            false,
+        );
+        library(
+            &mut self.x,
+            transposed(rows(&self.t, n)),
+            rows(&self.p, n),
+            n,
+            n,
+            n,
+            false,
+        );
+        // −(Tᵀ dT) Tᵀ is A's gradient.
+        library(
+            &mut self.da,
+            rows(&self.x, n),
+            transposed(rows(&self.t, n)),
+            n,
+            n,
+            n,
+            false,
+        );
+
+        // U = diag(β) (V − diag(γ) K S₀).
+        for r in 0..n {
+            let (b, gamma) = (self.beta[r], self.ll[r].exp());
+            let v = &x.v[(start + r) * x.v_row..][..dim];
+            let (mut d_beta, mut along) = (0.0f32, 0.0f32);
+            for (a, &va) in v.iter().enumerate() {
+                let at = r * dim + a;
+                let du = self.du[at];
+                gv[at] = b * du;
+                d_beta += du * (va - gamma * self.ks[at]);
+                along += du * self.ks[at];
+                self.scratch[at] = -b * gamma * du;
+            }
+            gr.beta[start + r] = d_beta;
+            self.d_ll[r] -= b * gamma * along;
+        }
+        library(
+            gk,
+            rows(&self.scratch, dim),
+            transposed(rows(s0, dim)),
+            n,
+            dim,
+            dim,
+            true,
+        );
+        library(
+            g_before,
+            transposed(k),
+            rows(&self.scratch, dim),
+            dim,
+            dim,
+            n,
+            true,
+        );
+
+        // A and M through E, K Kᵀ and Q Kᵀ: `p` takes K Kᵀ's gradient, `x`
+        // Q Kᵀ's.
+        for r in 0..n {
+            let b = self.beta[r];
+            let mut d_beta = 0.0f32;
+            for j in 0..n {
+                let at = r * n + j;
+                let (mut d_e, mut pk, mut pq) = (0.0f32, 0.0f32, 0.0f32);
+                if j < r {
+                    let da = -self.da[at];
+                    d_e += da * b * self.kk[at];
+                    d_beta += da * self.e[at] * self.kk[at];
+                    pk = da * b * self.e[at];
+                }
+                if j <= r {
+                    let dm = self.dm[at];
+                    d_e += dm * self.qk[at];
+                    pq = dm * self.e[at];
+                    let s = d_e * self.e[at];
+                    self.d_ll[r] += s;
+                    self.d_ll[j] -= s;
+                }
+                self.p[at] = pk;
+                self.x[at] = pq;
+            }
+            gr.beta[start + r] += d_beta;
+        }
+        // K Kᵀ is symmetric: its gradient's lower half mirrored.
+        for r in 0..n {
+            for j in 0..r {
+                self.p[j * n + r] = self.p[r * n + j];
+            }
+        }
+        library(gk, rows(&self.p, n), k, n, dim, n, true);
+        library(gq, rows(&self.x, n), k, n, dim, n, true);
+        library(gk, transposed(rows(&self.x, n)), q, n, dim, n, true);
+
+        // Lᵣ sums the log decays up to r.
+        let mut sum = 0.0f32;
+        for r in (0..n).rev() {
+            sum += self.d_ll[r];
+            gr.log_decay[start + r] = sum;
+        }
     }
 }
 
-/// `delta_step_backward`'s scratch, in floats per row of the state.
-const STEP_SCRATCH: usize = 24;
+/// One value head's outputs into `out` (`[t, dim]`), and the state before
+/// each chunk into `states` (`[chunks, dim, dim]`, the first all zeros).
+fn delta_head_forward(x: &HeadIn, out: &mut [f32], states: &mut [f32]) {
+    let (dim, size) = (x.dim, x.dim * x.dim);
+    let mut work = Chunk::new(x.chunk.min(x.tokens()).max(1), dim);
+    states[..size].fill(0.0);
+    for c in 0..x.chunks() {
+        let (start, n) = x.span(c);
+        let (before, after) = states.split_at_mut((c + 1) * size);
+        work.forward(
+            x,
+            start,
+            n,
+            &before[c * size..],
+            &mut out[start * dim..(start + n) * dim],
+            after.get_mut(..size),
+        );
+    }
+}
 
-/// Whether the vector kernels take a block `cols` wide over `rows` rows.
-#[inline]
-fn vector_block(rows: usize, cols: usize) -> bool {
-    cols == BLOCK && rows.is_multiple_of(8)
+/// [`delta_head_forward`]'s backward, from the states it kept and the
+/// gradient of its outputs (token `i`'s at `d_out[i * x.v_row..]`).
+fn delta_head_backward(x: &HeadIn, states: &[f32], d_out: &[f32]) -> HeadGrads {
+    let (dim, size) = (x.dim, x.dim * x.dim);
+    let mut work = Chunk::new(x.chunk.min(x.tokens()).max(1), dim);
+    let mut gr = HeadGrads::new(x.tokens(), dim);
+    let mut g = vec![0.0f32; size];
+    let mut before = vec![0.0f32; size];
+    for c in (0..x.chunks()).rev() {
+        let (start, n) = x.span(c);
+        work.backward(
+            x,
+            start,
+            n,
+            &states[c * size..(c + 1) * size],
+            d_out,
+            &g,
+            &mut before,
+            &mut gr,
+        );
+        std::mem::swap(&mut g, &mut before);
+    }
+    gr
 }
 
 /// One token of one head's gated delta rule, on a `[k.len(), out.len()]`
-/// block of its state `S` (row `b` the key index, column `a` the value
-/// index): `S ← decay·S`, `d ← beta·(v − kᵀS)`, `S ← S + k dᵀ`,
-/// `out ← qᵀS`. `out` arrives zeroed.
+/// state `S` (row `b` the key index, column `a` the value index), summed in
+/// the engine's `delta_head_step` order: `S ← decay·S`,
+/// `d ← beta·(v − kᵀS)`, `S ← S + k dᵀ`, `out ← qᵀS`. `out` arrives
+/// zeroed. The reference the chunked form is held to.
+#[cfg(test)]
 fn delta_step(
-    state: &mut [f32],
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    beta: f32,
-    decay: f32,
-    out: &mut [f32],
-) {
-    if vector_block(k.len(), out.len()) {
-        block::step(state, q, k, v, beta, decay, out);
-        return;
-    }
-    delta_step_portable(state, q, k, v, beta, decay, out);
-}
-
-/// The state after one token of [`delta_step`], from `prev` into `next`,
-/// without its output: what a backward pass recomputes between checkpoints.
-#[allow(clippy::too_many_arguments)]
-fn delta_advance(
-    prev: &[f32],
-    next: &mut [f32],
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    beta: f32,
-    decay: f32,
-    out: &mut [f32],
-) {
-    if vector_block(k.len(), out.len()) {
-        block::advance(prev, next, k, v, beta, decay);
-        return;
-    }
-    next.copy_from_slice(prev);
-    out.fill(0.0);
-    delta_step_portable(next, q, k, v, beta, decay, out);
-}
-
-/// [`delta_step`] for any block, summed in the engine's `delta_head_step`
-/// order.
-fn delta_step_portable(
     state: &mut [f32],
     q: &[f32],
     k: &[f32],
@@ -4427,335 +4791,6 @@ fn delta_step_portable(
             *s += ki * dj;
             *o += qi * *s;
         }
-    }
-}
-
-/// [`delta_step`]'s backward on a block of columns, from the block's state
-/// before the step, the gradient of its output, and `g_state` — the
-/// gradient of the block after the step, which becomes that of the block
-/// before it. Writes the block's share of the `q` and `k` gradients and its
-/// columns of `v`'s; returns its share of the `beta` and `decay` ones.
-/// `scratch` holds [`STEP_SCRATCH`] floats per row.
-#[allow(clippy::too_many_arguments)]
-fn delta_step_backward(
-    before: &[f32],
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    beta: f32,
-    decay: f32,
-    d_out: &[f32],
-    g_state: &mut [f32],
-    grads: (&mut [f32], &mut [f32], &mut [f32]),
-    scratch: &mut [f32],
-) -> (f32, f32) {
-    if vector_block(k.len(), v.len()) {
-        return block::step_backward(before, q, k, v, beta, decay, d_out, g_state, grads, scratch);
-    }
-    delta_step_backward_portable(before, q, k, v, beta, decay, d_out, g_state, grads)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn delta_step_backward_portable(
-    before: &[f32],
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    beta: f32,
-    decay: f32,
-    d_out: &[f32],
-    g_state: &mut [f32],
-    (dq, dk, dv): (&mut [f32], &mut [f32], &mut [f32]),
-) -> (f32, f32) {
-    let cols = v.len();
-    // The step's intermediates again: S1 = decay·S0, kᵀS1, d.
-    let mut sk = vec![0.0f32; cols];
-    for (row, &kb) in before.chunks_exact(cols).zip(k) {
-        for (&s0, ska) in row.iter().zip(sk.iter_mut()) {
-            *ska += kb * (s0 * decay);
-        }
-    }
-    let d: Vec<f32> = v.iter().zip(&sk).map(|(&va, &s)| beta * (va - s)).collect();
-    // out = qᵀS2, S2 = S1 + k dᵀ: into q, the state, and k and d.
-    let mut dd = vec![0.0f32; cols];
-    for (i, (row, g_row)) in before
-        .chunks_exact(cols)
-        .zip(g_state.chunks_exact_mut(cols))
-        .enumerate()
-    {
-        let mut acc = 0.0f32;
-        for ((&s0, &dj), &da) in row.iter().zip(&d).zip(d_out) {
-            acc += da * (s0 * decay + k[i] * dj);
-        }
-        dq[i] = acc;
-        for (g, &da) in g_row.iter_mut().zip(d_out) {
-            *g += q[i] * da;
-        }
-        let mut acc = 0.0f32;
-        for ((&g, &dj), ddj) in g_row.iter().zip(&d).zip(dd.iter_mut()) {
-            acc += g * dj;
-            *ddj += k[i] * g;
-        }
-        dk[i] = acc;
-    }
-    // d = beta·(v − kᵀS1).
-    let mut d_beta = 0.0f32;
-    let mut dsk = vec![0.0f32; cols];
-    for a in 0..cols {
-        d_beta += dd[a] * (v[a] - sk[a]);
-        dv[a] = beta * dd[a];
-        dsk[a] = -beta * dd[a];
-    }
-    // kᵀS1 into S1's gradient and k's, then S1 = decay·S0.
-    let mut d_decay = 0.0f32;
-    for (b, (row, g_row)) in before
-        .chunks_exact(cols)
-        .zip(g_state.chunks_exact_mut(cols))
-        .enumerate()
-    {
-        let mut acc = 0.0f32;
-        for ((&s0, g), &dska) in row.iter().zip(g_row.iter_mut()).zip(&dsk) {
-            acc += dska * (s0 * decay);
-            *g += k[b] * dska;
-        }
-        dk[b] += acc;
-        for (g, &s0) in g_row.iter_mut().zip(row) {
-            d_decay += *g * s0;
-            *g *= decay;
-        }
-    }
-    (d_beta, d_decay)
-}
-
-/// The delta rule's step and its backward on a block of [`BLOCK`] columns,
-/// two eight-lane vectors a row, with every running sum in a register.
-mod block {
-    use crate::vector::V8;
-
-    /// Running sums kept four rows apart, so consecutive rows' multiply-adds
-    /// do not wait on each other; folded `(0 + 1) + (2 + 3)`.
-    #[derive(Clone, Copy)]
-    struct Four([V8; 4]);
-
-    impl Four {
-        #[inline(always)]
-        fn new() -> Four {
-            Four([V8::splat(0.0); 4])
-        }
-        #[inline(always)]
-        fn total(self) -> V8 {
-            (self.0[0] + self.0[1]) + (self.0[2] + self.0[3])
-        }
-    }
-
-    /// Writes the lane sums of `rows` vectors, stored eight floats each in
-    /// `parts`, into `out`; adds them when `add`.
-    fn reduce_rows(parts: &[f32], out: &mut [f32], add: bool) {
-        for (group, dst) in parts
-            .as_chunks::<64>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<8>().0)
-        {
-            let mut s = V8::sums8(std::array::from_fn(|i| V8::load(&group[i * 8..])));
-            if add {
-                s = s + V8::load(dst);
-            }
-            s.store(dst);
-        }
-    }
-
-    pub(super) fn step(
-        state: &mut [f32],
-        q: &[f32],
-        k: &[f32],
-        v: &[f32],
-        beta: f32,
-        decay: f32,
-        out: &mut [f32],
-    ) {
-        let rows = k.len();
-        assert!(state.len() == rows * 16 && q.len() == rows && v.len() == 16 && out.len() == 16);
-        let dv = V8::splat(decay);
-        let (mut sk0, mut sk1) = (Four::new(), Four::new());
-        for b4 in (0..rows).step_by(4) {
-            for j in 0..4 {
-                let b = b4 + j;
-                // SAFETY: row `b` of `rows` rows of 16, `rows` a multiple
-                // of eight.
-                unsafe {
-                    let s0 = V8::at(state, b * 16) * dv;
-                    let s1 = V8::at(state, b * 16 + 8) * dv;
-                    s0.put(state, b * 16);
-                    s1.put(state, b * 16 + 8);
-                    let kv = V8::splat(*k.get_unchecked(b));
-                    sk0.0[j] = kv.mul_add(s0, sk0.0[j]);
-                    sk1.0[j] = kv.mul_add(s1, sk1.0[j]);
-                }
-            }
-        }
-        let bv = V8::splat(beta);
-        let d0 = bv * (V8::load(v) - sk0.total());
-        let d1 = bv * (V8::load(&v[8..]) - sk1.total());
-        let (mut o0, mut o1) = (Four::new(), Four::new());
-        for b4 in (0..rows).step_by(4) {
-            for j in 0..4 {
-                let b = b4 + j;
-                // SAFETY: as above.
-                unsafe {
-                    let kv = V8::splat(*k.get_unchecked(b));
-                    let qv = V8::splat(*q.get_unchecked(b));
-                    let s0 = kv.mul_add(d0, V8::at(state, b * 16));
-                    let s1 = kv.mul_add(d1, V8::at(state, b * 16 + 8));
-                    s0.put(state, b * 16);
-                    s1.put(state, b * 16 + 8);
-                    o0.0[j] = qv.mul_add(s0, o0.0[j]);
-                    o1.0[j] = qv.mul_add(s1, o1.0[j]);
-                }
-            }
-        }
-        (V8::load(out) + o0.total()).store(out);
-        (V8::load(&out[8..]) + o1.total()).store(&mut out[8..]);
-    }
-
-    /// [`step`]'s new state, read from `prev` and written to `next`, with
-    /// no output: the same roundings, `prev·decay` once and then fused with
-    /// `k·d`, so `next` is the state [`step`] leaves.
-    pub(super) fn advance(
-        prev: &[f32],
-        next: &mut [f32],
-        k: &[f32],
-        v: &[f32],
-        beta: f32,
-        decay: f32,
-    ) {
-        let rows = k.len();
-        assert!(prev.len() == rows * 16 && next.len() == rows * 16 && v.len() == 16);
-        let dv = V8::splat(decay);
-        let (mut sk0, mut sk1) = (Four::new(), Four::new());
-        for b4 in (0..rows).step_by(4) {
-            for j in 0..4 {
-                let b = b4 + j;
-                // SAFETY: row `b` of `rows` rows of 16, `rows` a multiple
-                // of eight.
-                unsafe {
-                    let kv = V8::splat(*k.get_unchecked(b));
-                    sk0.0[j] = kv.mul_add(V8::at(prev, b * 16) * dv, sk0.0[j]);
-                    sk1.0[j] = kv.mul_add(V8::at(prev, b * 16 + 8) * dv, sk1.0[j]);
-                }
-            }
-        }
-        let bv = V8::splat(beta);
-        let d0 = bv * (V8::load(v) - sk0.total());
-        let d1 = bv * (V8::load(&v[8..]) - sk1.total());
-        for b in 0..rows {
-            // SAFETY: as above.
-            unsafe {
-                let kv = V8::splat(*k.get_unchecked(b));
-                kv.mul_add(d0, V8::at(prev, b * 16) * dv).put(next, b * 16);
-                kv.mul_add(d1, V8::at(prev, b * 16 + 8) * dv)
-                    .put(next, b * 16 + 8);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn step_backward(
-        before: &[f32],
-        q: &[f32],
-        k: &[f32],
-        v: &[f32],
-        beta: f32,
-        decay: f32,
-        d_out: &[f32],
-        g_state: &mut [f32],
-        (dq, dk, dv): (&mut [f32], &mut [f32], &mut [f32]),
-        scratch: &mut [f32],
-    ) -> (f32, f32) {
-        let rows = k.len();
-        assert!(before.len() == rows * 16 && g_state.len() == rows * 16 && q.len() == rows);
-        assert!(scratch.len() >= rows * super::STEP_SCRATCH && dq.len() >= rows);
-        assert!(dk.len() >= rows && dv.len() >= 16 && v.len() >= 16 && d_out.len() >= 16);
-        let (q_parts, rest) = scratch.split_at_mut(rows * 8);
-        let (k_parts, rest) = rest.split_at_mut(rows * 8);
-        let k_more = &mut rest[..rows * 8];
-        let dc = V8::splat(decay);
-
-        // S1 = decay·S0, kᵀS1.
-        let (mut sk0, mut sk1) = (Four::new(), Four::new());
-        for b4 in (0..rows).step_by(4) {
-            for j in 0..4 {
-                let b = b4 + j;
-                // SAFETY: row `b` of `rows` rows of 16, `rows` a multiple
-                // of eight.
-                unsafe {
-                    let kv = V8::splat(*k.get_unchecked(b));
-                    sk0.0[j] = kv.mul_add(V8::at(before, b * 16) * dc, sk0.0[j]);
-                    sk1.0[j] = kv.mul_add(V8::at(before, b * 16 + 8) * dc, sk1.0[j]);
-                }
-            }
-        }
-        let (sk0, sk1) = (sk0.total(), sk1.total());
-        let bv = V8::splat(beta);
-        let (v0, v1) = (V8::load(v), V8::load(&v[8..]));
-        let d0 = bv * (v0 - sk0);
-        let d1 = bv * (v1 - sk1);
-        let (o0, o1) = (V8::load(d_out), V8::load(&d_out[8..]));
-
-        // out = qᵀS2 with S2 = S1 + k dᵀ: into q, the state, and k and d.
-        let (mut dd0, mut dd1) = (Four::new(), Four::new());
-        for b4 in (0..rows).step_by(4) {
-            for j in 0..4 {
-                let b = b4 + j;
-                // SAFETY: row `b` of the state and of the eight-a-row parts.
-                unsafe {
-                    let kv = V8::splat(*k.get_unchecked(b));
-                    let qv = V8::splat(*q.get_unchecked(b));
-                    let s20 = kv.mul_add(d0, V8::at(before, b * 16) * dc);
-                    let s21 = kv.mul_add(d1, V8::at(before, b * 16 + 8) * dc);
-                    o1.mul_add(s21, o0 * s20).put(q_parts, b * 8);
-                    let g0 = qv.mul_add(o0, V8::at(g_state, b * 16));
-                    let g1 = qv.mul_add(o1, V8::at(g_state, b * 16 + 8));
-                    g0.put(g_state, b * 16);
-                    g1.put(g_state, b * 16 + 8);
-                    g1.mul_add(d1, g0 * d0).put(k_parts, b * 8);
-                    dd0.0[j] = kv.mul_add(g0, dd0.0[j]);
-                    dd1.0[j] = kv.mul_add(g1, dd1.0[j]);
-                }
-            }
-        }
-        let (dd0, dd1) = (dd0.total(), dd1.total());
-        reduce_rows(q_parts, dq, false);
-
-        // d = beta·(v − kᵀS1).
-        let d_beta = dd1.mul_add(v1 - sk1, dd0 * (v0 - sk0)).sum();
-        (bv * dd0).store(dv);
-        (bv * dd1).store(&mut dv[8..]);
-        let nb = V8::splat(-beta);
-        let (dsk0, dsk1) = (nb * dd0, nb * dd1);
-
-        // kᵀS1 into S1's gradient and k's, then S1 = decay·S0.
-        let (mut dec0, mut dec1) = (Four::new(), Four::new());
-        for b4 in (0..rows).step_by(4) {
-            for j in 0..4 {
-                let b = b4 + j;
-                // SAFETY: as above.
-                unsafe {
-                    let kv = V8::splat(*k.get_unchecked(b));
-                    let (a0, a1) = (V8::at(before, b * 16), V8::at(before, b * 16 + 8));
-                    (dc * dsk1.mul_add(a1, dsk0 * a0)).put(k_more, b * 8);
-                    let g0 = kv.mul_add(dsk0, V8::at(g_state, b * 16));
-                    let g1 = kv.mul_add(dsk1, V8::at(g_state, b * 16 + 8));
-                    dec0.0[j] = g0.mul_add(a0, dec0.0[j]);
-                    dec1.0[j] = g1.mul_add(a1, dec1.0[j]);
-                    (g0 * dc).put(g_state, b * 16);
-                    (g1 * dc).put(g_state, b * 16 + 8);
-                }
-            }
-        }
-        reduce_rows(k_parts, dk, false);
-        reduce_rows(k_more, dk, true);
-        (d_beta, (dec0.total() + dec1.total()).sum())
     }
 }
 
@@ -4917,85 +4952,6 @@ pub(crate) mod tests {
         assert_eq!(out_ours, out_theirs);
     }
 
-    /// Advancing a state out of place leaves, bit for bit, the state a
-    /// step in place does, on the vector block and on any other.
-    #[test]
-    fn advancing_a_state_is_stepping_it() {
-        let wave =
-            |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
-        for (rows, cols) in [(32, BLOCK), (5, 3)] {
-            let (q, k, v) = (wave(rows, 0.7), wave(rows, 1.3), wave(cols, 0.4));
-            let prev = wave(rows * cols, 0.21);
-            let mut stepped = prev.clone();
-            let mut out = vec![0.0; cols];
-            delta_step(&mut stepped, &q, &k, &v, 0.6, 0.9, &mut out);
-            let mut next = vec![f32::NAN; rows * cols];
-            delta_advance(&prev, &mut next, &q, &k, &v, 0.6, 0.9, &mut out);
-            assert_eq!(next, stepped, "{rows}x{cols}");
-        }
-    }
-
-    /// The vector kernels give the portable ones' step and backward, to
-    /// rounding, on a block of [`BLOCK`] columns.
-    #[test]
-    fn the_vector_step_is_the_portable_one() {
-        let rows = 32;
-        let wave =
-            |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
-        let (q, k, v, d_out) = (
-            wave(rows, 0.7),
-            wave(rows, 1.3),
-            wave(BLOCK, 0.4),
-            wave(BLOCK, 0.9),
-        );
-        let close = |a: &[f32], b: &[f32]| {
-            for (x, y) in a.iter().zip(b) {
-                assert!((x - y).abs() <= 1e-5 * x.abs().max(1.0), "{x} vs {y}");
-            }
-        };
-        let start = wave(rows * BLOCK, 0.21);
-        let (mut fast, mut slow) = (start.clone(), start.clone());
-        let (mut out_fast, mut out_slow) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
-        delta_step(&mut fast, &q, &k, &v, 0.6, 0.9, &mut out_fast);
-        delta_step_portable(&mut slow, &q, &k, &v, 0.6, 0.9, &mut out_slow);
-        close(&fast, &slow);
-        close(&out_fast, &out_slow);
-
-        let mut g_fast = wave(rows * BLOCK, 0.33);
-        let mut g_slow = g_fast.clone();
-        let mut fast = (vec![0.0; rows], vec![0.0; rows], vec![0.0; BLOCK]);
-        let mut slow = fast.clone();
-        let mut scratch = vec![0.0; STEP_SCRATCH * rows];
-        let a = delta_step_backward(
-            &start,
-            &q,
-            &k,
-            &v,
-            0.6,
-            0.9,
-            &d_out,
-            &mut g_fast,
-            (&mut fast.0, &mut fast.1, &mut fast.2),
-            &mut scratch,
-        );
-        let b = delta_step_backward_portable(
-            &start,
-            &q,
-            &k,
-            &v,
-            0.6,
-            0.9,
-            &d_out,
-            &mut g_slow,
-            (&mut slow.0, &mut slow.1, &mut slow.2),
-        );
-        close(&[a.0, a.1], &[b.0, b.1]);
-        close(&g_fast, &g_slow);
-        close(&fast.0, &slow.0);
-        close(&fast.1, &slow.1);
-        close(&fast.2, &slow.2);
-    }
-
     /// The whole model on the card — every product, routed experts
     /// included — gives the processor's loss and gradients, to rounding.
     #[test]
@@ -5045,26 +5001,6 @@ pub(crate) mod tests {
                 );
             }
         }
-    }
-
-    /// Where the delta rule's backward keeps its state changes nothing: a
-    /// checkpoint every token, every third and none at all give the same
-    /// gradients, bit for bit.
-    #[test]
-    fn checkpoints_change_nothing() {
-        let tokens: Vec<u32> = vec![1, 5, 2, 9, 4, 4, 7, 3, 2, 8];
-        let targets: Vec<u32> = vec![5, 2, 9, 4, 4, 7, 3, 2, 8, 1];
-        let grads = |chunk: usize| {
-            let model = Model::new(Config { chunk, ..tiny() }, 11);
-            let mut g = Aligned::zeros(model.layout.total);
-            let loss = model
-                .forward_backward(&tokens, &targets, Some(&mut g))
-                .objective();
-            (loss, g.to_vec())
-        };
-        let reference = grads(100);
-        assert_eq!(grads(1), reference);
-        assert_eq!(grads(3), reference);
     }
 
     /// Kept intermediates and recomputed ones give the same gradients, bit
@@ -5134,23 +5070,186 @@ pub(crate) mod tests {
         }
     }
 
-    /// The delta rule's chunks and the segments its backward recomputes
-    /// move where states are kept, never what they are: a chunk spanning
-    /// several segments gives the gradient of short chunks, bit for bit.
+    /// One head's inputs for the chunked form's checks: `t` tokens `dim`
+    /// wide, the queries and keys of unit length, the decays in (0, 1).
+    /// In order: `q`, `k`, `v`, `beta`, the log decay.
+    fn head_inputs(t: usize, dim: usize) -> [Vec<f32>; 5] {
+        let wave =
+            |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
+        let unit = |mut x: Vec<f32>| {
+            for row in x.chunks_exact_mut(dim) {
+                let len = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+                row.iter_mut().for_each(|v| *v /= len);
+            }
+            x
+        };
+        let q = unit(wave(t * dim, 0.7));
+        let k = unit(wave(t * dim, 1.3));
+        let v = wave(t * dim, 0.4);
+        let beta: Vec<f32> = (0..t)
+            .map(|i| 0.3 + 0.4 * (i as f32 * 0.9).sin().abs())
+            .collect();
+        let log_decay: Vec<f32> = (0..t)
+            .map(|i| -0.05 - 0.3 * (i as f32 * 0.5).cos().abs())
+            .collect();
+        [q, k, v, beta, log_decay]
+    }
+
+    /// The chunked form gives the recurrence's outputs, and its states
+    /// before each chunk, to rounding: for chunks that divide the sequence,
+    /// that do not, and one longer than it.
     #[test]
-    fn the_gradient_does_not_depend_on_the_chunk() {
+    fn the_chunked_form_is_the_recurrence() {
+        let (t, dim) = (11, 8);
+        let [q, k, v, beta, log_decay] = head_inputs(t, dim);
+        let mut state = vec![0.0f32; dim * dim];
+        let mut expected = vec![0.0f32; t * dim];
+        let mut states = Vec::new();
+        for i in 0..t {
+            states.push(state.clone());
+            let r = i * dim..(i + 1) * dim;
+            delta_step(
+                &mut state,
+                &q[r.clone()],
+                &k[r.clone()],
+                &v[r.clone()],
+                beta[i],
+                log_decay[i].exp(),
+                &mut expected[r],
+            );
+        }
+        for chunk in [1, 3, 4, 11, 16] {
+            let x = HeadIn {
+                q: &q,
+                k: &k,
+                qk_row: dim,
+                v: &v,
+                v_row: dim,
+                beta: &beta,
+                log_decay: &log_decay,
+                dim,
+                chunk,
+            };
+            let mut out = vec![f32::NAN; t * dim];
+            let mut kept = vec![f32::NAN; x.chunks() * dim * dim];
+            delta_head_forward(&x, &mut out, &mut kept);
+            for (i, (a, b)) in out.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-5 * (1.0 + b.abs()),
+                    "chunk {chunk}, out[{i}]: {a} vs {b}"
+                );
+            }
+            for c in 0..x.chunks() {
+                let size = dim * dim;
+                for (a, b) in kept[c * size..(c + 1) * size]
+                    .iter()
+                    .zip(&states[c * chunk])
+                {
+                    assert!(
+                        (a - b).abs() <= 1e-5 * (1.0 + b.abs()),
+                        "chunk {chunk}, state {c}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every input of the chunked form against a central difference of
+    /// `Σ w ⊙ out`, over chunks that do and do not divide the sequence.
+    #[test]
+    fn the_chunked_backward_is_its_finite_difference() {
+        let (t, dim) = (7, 4);
+        let [q, k, v, beta, log_decay] = head_inputs(t, dim);
+        let w: Vec<f32> = (0..t * dim).map(|i| (i as f32 * 0.37).cos()).collect();
+        for chunk in [3, 7] {
+            let loss = |inputs: [&[f32]; 5]| {
+                let x = HeadIn {
+                    q: inputs[0],
+                    k: inputs[1],
+                    qk_row: dim,
+                    v: inputs[2],
+                    v_row: dim,
+                    beta: inputs[3],
+                    log_decay: inputs[4],
+                    dim,
+                    chunk,
+                };
+                let mut out = vec![0.0f32; t * dim];
+                let mut states = vec![0.0f32; x.chunks() * dim * dim];
+                delta_head_forward(&x, &mut out, &mut states);
+                (out.iter().zip(&w).map(|(o, w)| o * w).sum::<f32>(), states)
+            };
+            let inputs = [
+                q.clone(),
+                k.clone(),
+                v.clone(),
+                beta.clone(),
+                log_decay.clone(),
+            ];
+            let (_, states) = loss([&q, &k, &v, &beta, &log_decay]);
+            let x = HeadIn {
+                q: &q,
+                k: &k,
+                qk_row: dim,
+                v: &v,
+                v_row: dim,
+                beta: &beta,
+                log_decay: &log_decay,
+                dim,
+                chunk,
+            };
+            let gr = delta_head_backward(&x, &states, &w);
+            let analytic = [&gr.q, &gr.k, &gr.v, &gr.beta, &gr.log_decay];
+            for (which, name) in ["q", "k", "v", "beta", "log_decay"].iter().enumerate() {
+                for at in 0..inputs[which].len() {
+                    let eps = 1e-2f32;
+                    let mut moved = inputs.clone();
+                    moved[which][at] += eps;
+                    let up = loss([&moved[0], &moved[1], &moved[2], &moved[3], &moved[4]]).0;
+                    moved[which][at] -= 2.0 * eps;
+                    let down = loss([&moved[0], &moved[1], &moved[2], &moved[3], &moved[4]]).0;
+                    let numeric = (up - down) / (2.0 * eps);
+                    let got = analytic[which][at];
+                    assert!(
+                        (numeric - got).abs() <= 2e-3 + 2e-2 * got.abs(),
+                        "chunk {chunk}, {name}[{at}]: analytic {got}, numeric {numeric}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The delta rule's chunk changes its arithmetic, not its answer: the
+    /// gradients of a chunk a token long, of three, and of one spanning
+    /// the sequence agree to rounding.
+    #[test]
+    fn the_chunk_changes_the_gradient_only_by_rounding() {
         let tokens: Vec<u32> = (0..24).map(|i| (i * 7 % 11) as u32).collect();
         let targets: Vec<u32> = (0..24).map(|i| (i * 5 % 11) as u32).collect();
         let gradient = |chunk: usize| {
             let model = Model::new(Config { chunk, ..tiny() }, 9);
             let mut grads = Aligned::zeros(model.layout.total);
-            model.forward_backward(&tokens, &targets, Some(&mut grads));
-            grads.to_vec()
+            let loss = model
+                .forward_backward(&tokens, &targets, Some(&mut grads))
+                .objective();
+            (loss, grads.to_vec())
         };
-        let short = gradient(3);
-        assert!(short.iter().any(|g| *g != 0.0));
-        assert_eq!(gradient(20), short);
-        assert_eq!(gradient(SEGMENT), short);
+        let (loss, reference) = gradient(100);
+        assert!(reference.iter().any(|g| *g != 0.0));
+        for chunk in [1, 3, 20] {
+            let (other_loss, other) = gradient(chunk);
+            assert!(
+                (other_loss - loss).abs() <= 1e-5 * loss.abs(),
+                "chunk {chunk}: loss {other_loss} vs {loss}"
+            );
+            let scale = reference.iter().fold(0.0f32, |m, g| m.max(g.abs()));
+            for (i, (a, b)) in other.iter().zip(&reference).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-4 * scale,
+                    "chunk {chunk}, gradient {i}: {a} vs {b}"
+                );
+            }
+        }
     }
 
     /// Every element of the router, the shared gate and the experts against
@@ -5549,9 +5648,8 @@ pub(crate) mod tests {
     fn a_zero_injection_adds_the_output_to_every_stream() {
         let model = Model::new(tiny(), 1);
         let (h, hc) = (model.cfg.hidden, model.cfg.hc);
-        let mut x = Aligned::zeros(hc * h);
         let sub: Vec<f32> = (0..h).map(|j| j as f32).collect();
-        model.combine(&mut x, &sub, &vec![0.0; hc], 1);
+        let x = model.combined(&Aligned::zeros(hc * h), &sub, &vec![0.0; hc]);
         for s in 0..hc {
             assert_eq!(&x[s * h..(s + 1) * h], &sub[..]);
         }

@@ -1321,10 +1321,20 @@ fn train_and_write<N: Trained>(run: &Run, cfg: N::Config) -> Result<u64> {
         // run that quietly took a gigabyte should say so.
         if N::CACHES_ACTIVATIONS {
             let budget = model::activation_budget();
+            let reserve = bytes(model::memory_reserve() as u64);
             if budget == 0 {
                 println!("activations recomputed (ORANGU_GGUF_CACHE_MIB=0)");
+            } else if model::activation_budget_set() {
+                println!(
+                    "activations cached up to {}, from {}, leaving {reserve} free",
+                    bytes(budget as u64),
+                    bytes(model::cache_limit() as u64)
+                );
             } else {
-                println!("activations cached up to {}", bytes(budget as u64));
+                println!(
+                    "activations cached as memory allows, from {}, leaving {reserve} free",
+                    bytes(model::cache_limit() as u64)
+                );
             }
         }
         println!();

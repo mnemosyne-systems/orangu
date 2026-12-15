@@ -92,7 +92,7 @@ test can fetch in seconds while still covering both kinds of source.
 
 | Script | What it does | How long |
 |:---|:---|:---|
-| `00-smoke.sh` | The whole pipeline on a 20 MB corpus at the `smoke` size, then both quantizations | ~1 hour |
+| `00-smoke.sh` | The whole pipeline on a 20 MB corpus at the `smoke` size, then both quantizations | the shortest training run; depends on the machine |
 | `10-bf16.sh` | The training run: random weights to a BF16 GGUF | days to weeks |
 | `20-q6_k.sh` | BF16 to Q6_K | seconds to minutes |
 | `30-q4_k_m.sh` | BF16 to Q4_K_M | seconds to minutes |
@@ -154,7 +154,7 @@ downloaded copy of the same one — makes it stop rather than rewrite it.
 
 ### Run the smoke test first
 
-It costs about an hour, and it is the only thing standing between a typo in the
+It costs little beside the real run, and it is the only thing standing between a typo in the
 settings and finding out about it a week into the training run. Its output
 is meant to be gibberish — 240 steps on 20 MB of source teaches a model
 nothing. What it proves is that every stage runs on this machine and that
@@ -212,14 +212,16 @@ everything in `smoke/` so it never collides with the real run.
 - **Memory.** Training holds four numbers per parameter: the weight, its
   gradient, and the optimizer's two moments. That is ~17 GB for `1b`
   before activations and the gradients of the sequences run side by side.
-  `smoke` (~208M parameters) holds ~4 GB of that state and peaks at about
-  6.5 GB with its activation cache and buffer pool, so it does not fit
-  beside other work in an 8 GB machine or WSL VM. There, run
-  `./00-smoke.sh -ts tiny` (~1.5 GB), or set `ORANGU_GGUF_CACHE_MIB=0
-  ORANGU_GGUF_POOL_MIB=0` to trade ~1.5 GB for slower steps.
+  `smoke` (~208M parameters) holds ~3.3 GB of that state. How much is used
+  beyond it follows the memory the machine has free, because spare memory
+  makes a step faster. On a machine or WSL VM with little of it, run
+  `./00-smoke.sh -ts tiny`, or set `ORANGU_GGUF_CACHE_MIB=0
+  ORANGU_GGUF_SEQUENCES=1 ORANGU_GGUF_POOL_MIB=0
+  ORANGU_GGUF_MAPPED_POOL_MIB=0` to use the least, for slower steps.
 - **Time.** Training runs in 32-bit floating point on every core, and on
-  the graphics cards and NPU the machine has. `smoke` is minutes. `1b` is
-  days or longer, depending on the machine.
+  the graphics cards and NPU the machine has, so how long
+  it takes depends on the machine. `1b` on the full corpus takes far longer
+  than `smoke`; the lines printed as it trains give the pace on yours.
 - **Re-running a stage.** A finished run leaves a checkpoint, and the next
   run replaces it and says so. Only an *unfinished* one stops a run, so
   `00-smoke.sh` can be run as often as you like without cleaning up first.

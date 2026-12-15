@@ -38,6 +38,7 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 // One cache line of floats. `align(64)` is what the `Vec` inherits.
@@ -54,20 +55,14 @@ impl Line {
 // A training step allocates and frees roughly two hundred of these — a
 // dozen per block forward, again for the recompute, again for the
 // backward. Freeing them returns the pages to the kernel, and asking for
-// them again takes them back one page fault at a time: **575,212 minor
-// faults over a twenty-step run**, each one a trap into the kernel and a
-// page of zeroing that the allocation is about to overwrite anyway.
+// them again takes them back one page fault at a time.
 //
-// Recycling them keeps the pages mapped. The buffer is still zeroed on
-// the way out, because callers are entitled to that, but zeroing memory
-// that is already resident is a `memset` rather than a fault storm.
-//
-// The pool is thread-local, which is what makes it lock-free and what
-// makes it work under a work-stealing pool: a buffer allocated on one
-// thread and dropped on another simply joins the second thread's list.
-// It is bounded twice — by count per thread and by total bytes across the
-// process — so a run that briefly needs a large buffer does not keep it
-// forever, and a machine with more cores does not hold more.
+// Recycling them keeps the pages mapped. The pool is thread-local, which
+// is what makes it lock-free; a buffer allocated on one thread and dropped
+// on another joins the second thread's list. It is bounded twice — by
+// count per thread and by total bytes across the process. Buffers of
+// [`map::BYTES`] and more are mappings of their own, pooled across threads
+// in [`map`].
 thread_local! {
     static POOL: RefCell<Pool> = const { RefCell::new(Pool(Vec::new())) };
 }
@@ -94,16 +89,11 @@ impl Drop for Pool {
     }
 }
 
-// Buffers one thread keeps, and the total all of them may occupy. Sized
-// for a block's working set rather than a whole model: what the pool is
-// for is the churn inside a step, not holding the model twice.
+// Buffers one thread keeps, and the total all of them may occupy.
 const POOL_COUNT: usize = 48;
 const POOL_BYTES: usize = 256 << 20;
 
-/// The bounds above, overridable so they can be swept. They were measured
-/// before a training step kept any of its activations; a step that holds
-/// several hundred megabytes of them takes those buffers out of
-/// circulation, and the pool has to be big enough to cover what is left.
+/// The bounds above, overridable so they can be swept.
 fn pool_count() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -127,8 +117,8 @@ fn pool_bytes() -> usize {
 
 // Takes a buffer of at least `lines` lines from this thread's pool.
 //
-// Best fit, not first fit: handing a 32 MiB buffer to a request for 8 KiB
-// would keep the large one busy and force the next large request to
+// Best fit, not first fit: handing a large buffer to a request for a small
+// one would keep the large one busy and force the next large request to
 // allocate.
 fn take(lines: usize) -> Option<Vec<Line>> {
     POOL.try_with(|pool| {
@@ -169,54 +159,389 @@ fn give(buffer: Vec<Line>) {
     });
 }
 
+/// Large buffers: each an anonymous mapping of its own, so a new one
+/// arrives zeroed by the kernel and is not zeroed again, on Linux backed by
+/// huge pages where the kernel has them, so it faults once every two
+/// megabytes rather than every four kilobytes. Freed ones wait in one pool
+/// for every thread, since a buffer is often freed on another worker than
+/// the one that next asks for its size.
+#[cfg(unix)]
+mod map {
+    use std::ptr::NonNull;
+    use std::sync::Mutex;
+
+    /// The smallest buffer mapped, and the alignment of every mapping: one
+    /// huge page.
+    pub const BYTES: usize = 2 << 20;
+
+    /// The granule a mapping is sized to: one small page.
+    const PAGE: usize = 4 << 10;
+
+    pub struct Mapping {
+        pub ptr: NonNull<u8>,
+        pub bytes: usize,
+    }
+
+    // SAFETY: a mapping is owned by one `Mapping` alone, as a `Vec`'s
+    // buffer is by its `Vec`.
+    unsafe impl Send for Mapping {}
+    unsafe impl Sync for Mapping {}
+
+    impl Mapping {
+        /// A zeroed mapping of at least `bytes`, aligned to [`BYTES`]. Its
+        /// whole huge pages are asked for as such; the remainder stays in
+        /// small pages, so a buffer occupies no more than it uses.
+        pub fn new(bytes: usize) -> Mapping {
+            let bytes = bytes.next_multiple_of(PAGE);
+            let span = bytes + BYTES;
+            // SAFETY: a fresh private anonymous mapping; the slack before
+            // the aligned start and after its end is unmapped again.
+            unsafe {
+                let raw = libc::mmap(
+                    std::ptr::null_mut(),
+                    span,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if raw == libc::MAP_FAILED {
+                    std::alloc::handle_alloc_error(
+                        std::alloc::Layout::from_size_align(bytes, BYTES).expect("a valid layout"),
+                    );
+                }
+                let start = (raw as usize).next_multiple_of(BYTES);
+                let head = start - raw as usize;
+                let tail = span - head - bytes;
+                if head > 0 {
+                    libc::munmap(raw, head);
+                }
+                if tail > 0 {
+                    libc::munmap((start + bytes) as *mut libc::c_void, tail);
+                }
+                #[cfg(target_os = "linux")]
+                libc::madvise(
+                    start as *mut libc::c_void,
+                    bytes / BYTES * BYTES,
+                    libc::MADV_HUGEPAGE,
+                );
+                Mapping {
+                    ptr: NonNull::new(start as *mut u8).expect("mmap returned a mapping"),
+                    bytes,
+                }
+            }
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: the mapping was made by `new` and is unmapped once.
+            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.bytes) };
+        }
+    }
+
+    /// The pooled mappings and their total size.
+    static FREE: Mutex<(Vec<Mapping>, usize)> = Mutex::new((Vec::new(), 0));
+
+    /// `ORANGU_GGUF_MAPPED_POOL_MIB`, or half the machine's memory: a
+    /// training step frees and maps again most of what it holds, and the
+    /// memory guard empties the pool when the machine runs short.
+    fn budget() -> usize {
+        static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *B.get_or_init(|| {
+            std::env::var("ORANGU_GGUF_MAPPED_POOL_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|mib| mib << 20)
+                .unwrap_or_else(default_budget)
+        })
+    }
+
+    #[cfg(not(test))]
+    fn default_budget() -> usize {
+        orangu::hardware::detect_cpu().total_memory_bytes as usize / 2
+    }
+
+    /// Small under test, so the tests that fill the pool stay small.
+    #[cfg(test)]
+    fn default_budget() -> usize {
+        2 << 30
+    }
+
+    /// The pooled mapping that fits `bytes` best, if one is no more than
+    /// twice as large.
+    pub fn take(bytes: usize) -> Option<Mapping> {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let best = free
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.bytes >= bytes && m.bytes <= 2 * bytes.max(BYTES))
+            .min_by_key(|(_, m)| m.bytes)
+            .map(|(at, _)| at)?;
+        let mapping = free.0.swap_remove(best);
+        free.1 -= mapping.bytes;
+        Some(mapping)
+    }
+
+    /// Whether freed mappings are kept: not while the machine is short.
+    pub static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    /// Keeps `mapping` for another buffer, or unmaps it when the pool is
+    /// full or the machine is short of memory.
+    pub fn give(mapping: Mapping) {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if KEEP.load(std::sync::atomic::Ordering::Relaxed) && free.1 + mapping.bytes <= budget() {
+            free.1 += mapping.bytes;
+            free.0.push(mapping);
+        } else {
+            drop(free);
+            drop(mapping);
+        }
+    }
+
+    /// Unmaps every pooled mapping.
+    pub fn empty() {
+        let pooled = {
+            let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+            free.1 = 0;
+            std::mem::take(&mut free.0)
+        };
+        drop(pooled);
+    }
+
+    #[cfg(test)]
+    pub fn held() -> usize {
+        FREE.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    #[cfg(test)]
+    pub fn budget_for_tests() -> usize {
+        budget()
+    }
+}
+
+// What an `Aligned` owns.
+enum Store {
+    Lines(Vec<Line>),
+    #[cfg(unix)]
+    Mapped(map::Mapping),
+}
+
 // A `f32` buffer whose start is 64-byte aligned.
 //
 // Derefs to `[f32]`, so it is used exactly like the `Vec<f32>` it
 // replaces; the padding past `len` is never visible through that slice.
-#[derive(Clone)]
 pub struct Aligned {
-    lines: Vec<Line>,
+    ptr: NonNull<f32>,
     len: usize,
+    store: Store,
 }
 
+// SAFETY: an `Aligned` owns its buffer outright, as a `Vec` does, and
+// `ptr` points into the buffer `store` owns.
+unsafe impl Send for Aligned {}
+unsafe impl Sync for Aligned {}
+
 impl Aligned {
+    /// `len` zeros.
     pub fn zeros(len: usize) -> Self {
-        let lines = len.div_ceil(Line::FLOATS);
-        let mut buffer = take(lines).unwrap_or_else(|| Vec::with_capacity(lines));
-        buffer.clear();
-        if lines < PARALLEL_LINES {
-            buffer.resize(lines, Line([0.0; Line::FLOATS]));
-        } else {
-            // A model's parameters, gradients and moments run to
-            // gigabytes: zeroed by every core, not one.
-            buffer.spare_capacity_mut()[..lines]
-                .par_chunks_mut(PARALLEL_LINES)
-                .for_each(|chunk| {
-                    for line in chunk {
-                        line.write(Line([0.0; Line::FLOATS]));
-                    }
-                });
-            // SAFETY: the first `lines` elements were just written.
-            unsafe { buffer.set_len(lines) };
-        }
-        Aligned { lines: buffer, len }
+        Aligned::make(len, true)
     }
 
-    // Copies an existing buffer into an aligned one — the checkpoint
-    // reader's path, which has no say in how its bytes arrived.
+    /// [`Aligned::zeros`] for a buffer that lives as long as the run, its
+    /// pages made resident now rather than at first use: what the process
+    /// reads as free memory then counts it, as it would once it is used.
+    pub fn resident(len: usize) -> Self {
+        #[allow(unused_mut)]
+        let mut out = Aligned::zeros(len);
+        #[cfg(target_os = "linux")]
+        if let Store::Mapped(mapping) = &out.store {
+            // SAFETY: the range is this buffer's own mapping.
+            let populated = unsafe {
+                libc::madvise(
+                    mapping.ptr.as_ptr().cast(),
+                    mapping.bytes,
+                    libc::MADV_POPULATE_WRITE,
+                )
+            } == 0;
+            if !populated {
+                fill_zero(&mut out);
+            }
+        }
+        out
+    }
+
+    /// `len` floats for a caller that writes every one before reading any:
+    /// a recycled buffer keeps whatever it last held, a new one is zero.
+    pub fn to_overwrite(len: usize) -> Self {
+        #[allow(unused_mut)]
+        let mut out = Aligned::make(len, false);
+        // Under test, an element read before it is written shows.
+        #[cfg(test)]
+        out.fill(f32::NAN);
+        out
+    }
+
+    fn make(len: usize, zero: bool) -> Self {
+        let lines = len.div_ceil(Line::FLOATS);
+        #[cfg(unix)]
+        if lines * size_of::<Line>() >= map::BYTES {
+            let bytes = lines * size_of::<Line>();
+            let (mapping, fresh) = match map::take(bytes) {
+                Some(mapping) => (mapping, false),
+                None => (map::Mapping::new(bytes), true),
+            };
+            let ptr = mapping.ptr.cast();
+            let mut out = Aligned {
+                ptr,
+                len,
+                store: Store::Mapped(mapping),
+            };
+            if zero && !fresh {
+                fill_zero(&mut out);
+            }
+            return out;
+        }
+        let mut buffer = take(lines).unwrap_or_else(|| Vec::with_capacity(lines));
+        if zero || buffer.len() < lines {
+            buffer.clear();
+            if lines < PARALLEL_LINES {
+                buffer.resize(lines, Line([0.0; Line::FLOATS]));
+            } else {
+                // A model's parameters, gradients and moments run to
+                // gigabytes: zeroed by every core, not one.
+                buffer.spare_capacity_mut()[..lines]
+                    .par_chunks_mut(PARALLEL_LINES)
+                    .for_each(|chunk| {
+                        for line in chunk {
+                            line.write(Line([0.0; Line::FLOATS]));
+                        }
+                    });
+                // SAFETY: the first `lines` elements were just written.
+                unsafe { buffer.set_len(lines) };
+            }
+        }
+        let ptr = NonNull::new(buffer.as_mut_ptr().cast::<f32>()).expect("a Vec's pointer");
+        Aligned {
+            ptr,
+            len,
+            store: Store::Lines(buffer),
+        }
+    }
+
+    // Copies an existing buffer into an aligned one.
     pub fn from_slice(values: &[f32]) -> Self {
-        let mut out = Aligned::zeros(values.len());
+        let mut out = Aligned::to_overwrite(values.len());
         out.copy_from_slice(values);
         out
+    }
+}
+
+/// Gives the memory of freed buffers kept for reuse back to the machine.
+pub fn give_back_pooled() {
+    #[cfg(unix)]
+    map::empty();
+}
+
+/// Whether freed buffers of the mapped pool's size are kept for reuse;
+/// stopping gives back what the pool holds.
+pub fn keep_freed(keep: bool) {
+    #[cfg(unix)]
+    if map::KEEP.swap(keep, Relaxed) && !keep {
+        map::empty();
+    }
+}
+
+/// Zeroes `values` and gives their whole pages back to the kernel, which
+/// hands out zeroed ones when they are next written: memory a buffer is
+/// done with until then. `values` must be private memory of this process
+/// (an `Aligned`, a `Vec`), never a file mapping.
+pub fn release(values: &mut [f32]) {
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE: usize = 4 << 10;
+        let start = values.as_ptr() as usize;
+        let end = start + std::mem::size_of_val(values);
+        let (first, last) = (start.next_multiple_of(PAGE), end / PAGE * PAGE);
+        if first < last {
+            let head = (first - start) / size_of::<f32>();
+            let tail = (last - start) / size_of::<f32>();
+            values[..head].fill(0.0);
+            values[tail..].fill(0.0);
+            // SAFETY: whole pages inside `values`, which this process owns
+            // privately; they read as zero afterwards.
+            let dropped = unsafe {
+                libc::madvise(
+                    first as *mut libc::c_void,
+                    last - first,
+                    libc::MADV_DONTNEED,
+                )
+            } == 0;
+            if !dropped {
+                fill_zero(&mut values[head..tail]);
+            }
+            return;
+        }
+    }
+    fill_zero(values);
+}
+
+/// Faults in every page of `values` that is not there yet, as zeroes,
+/// so the first writes to them do not; pages already there are left as
+/// they are, so a thread may write `values` meanwhile. Best effort: does
+/// nothing where the kernel cannot.
+pub fn populate(values: &[f32]) {
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE: usize = 4 << 10;
+        let start = values.as_ptr() as usize;
+        let end = start + std::mem::size_of_val(values);
+        let first = start / PAGE * PAGE;
+        if first < end {
+            // SAFETY: populating changes no page that is there, and a page
+            // that is not reads as zero either way.
+            unsafe {
+                libc::madvise(
+                    first as *mut libc::c_void,
+                    end.next_multiple_of(PAGE) - first,
+                    libc::MADV_POPULATE_WRITE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = values;
+}
+
+/// Zeroes a buffer, on every core when it is large.
+fn fill_zero(buffer: &mut [f32]) {
+    const PARALLEL_FLOATS: usize = PARALLEL_LINES * Line::FLOATS;
+    if buffer.len() < PARALLEL_FLOATS {
+        buffer.fill(0.0);
+    } else {
+        buffer
+            .par_chunks_mut(PARALLEL_FLOATS)
+            .for_each(|chunk| chunk.fill(0.0));
     }
 }
 
 /// Lines past which [`Aligned::zeros`] fills in parallel.
 const PARALLEL_LINES: usize = 1 << 16;
 
+impl Clone for Aligned {
+    fn clone(&self) -> Self {
+        Aligned::from_slice(self)
+    }
+}
+
 impl Drop for Aligned {
     fn drop(&mut self) {
-        give(std::mem::take(&mut self.lines));
+        match std::mem::replace(&mut self.store, Store::Lines(Vec::new())) {
+            Store::Lines(buffer) => give(buffer),
+            #[cfg(unix)]
+            Store::Mapped(mapping) => map::give(mapping),
+        }
     }
 }
 
@@ -231,14 +556,17 @@ impl Deref for Aligned {
 
     #[inline(always)]
     fn deref(&self) -> &[f32] {
-        &bytemuck::cast_slice(&self.lines)[..self.len]
+        // SAFETY: `ptr` is the start of a buffer of at least `len` floats
+        // that `store` owns and keeps in place.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl DerefMut for Aligned {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [f32] {
-        &mut bytemuck::cast_slice_mut(&mut self.lines)[..self.len]
+        // SAFETY: as for `deref`, and `&mut self` makes the borrow unique.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
@@ -318,17 +646,20 @@ mod tests {
         assert!(bytes <= POOL_BYTES, "the pool holds {bytes} bytes");
     }
 
-    // The byte budget is the process's, not each thread's.
+    // The mapped pool's byte budget is the process's, not each thread's.
+    #[cfg(unix)]
     #[test]
-    fn the_pool_is_bounded_across_threads() {
+    fn the_mapped_pool_is_bounded_across_threads() {
         let threads = 8;
         let ready = std::sync::Barrier::new(threads + 1);
         let done = std::sync::Barrier::new(threads + 1);
+        let budget = map::budget_for_tests();
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
-                    // Each offers a quarter of the budget, twice.
-                    let quarter = POOL_BYTES / 4 / size_of::<f32>();
+                    // Each offers a quarter of the budget, twice. Never
+                    // written, so never resident.
+                    let quarter = budget / 4 / size_of::<f32>();
                     let (a, b) = (Aligned::zeros(quarter), Aligned::zeros(quarter));
                     drop((a, b));
                     ready.wait();
@@ -336,10 +667,62 @@ mod tests {
                 });
             }
             ready.wait();
-            let pooled = POOLED.load(Relaxed);
-            assert!(pooled <= POOL_BYTES, "the pools hold {pooled} bytes");
+            let held = map::held();
+            assert!(held <= budget, "the pool holds {held} bytes");
             done.wait();
         });
+    }
+
+    // A large buffer comes back zeroed from the pool too, and one freed on
+    // another thread is the one handed out again.
+    #[cfg(unix)]
+    #[test]
+    fn a_recycled_mapping_comes_back_zeroed_on_any_thread() {
+        // A size no other test asks for, so the pool's answer is this one.
+        let len = (37 << 20) / size_of::<f32>() + 5;
+        let first = std::thread::spawn(move || {
+            let mut first = Aligned::zeros(len);
+            first.fill(7.0);
+            first.as_ptr() as usize
+        })
+        .join()
+        .unwrap();
+        let second = Aligned::zeros(len);
+        assert_eq!(second.as_ptr() as usize, first, "not recycled");
+        assert!(second.iter().all(|&v| v == 0.0), "kept its old contents");
+        assert_eq!(second.as_ptr() as usize % (2 << 20), 0, "huge-page aligned");
+    }
+
+    // A released range reads as zero, pages and the parts of pages at its
+    // ends alike, and nothing outside it changes.
+    #[test]
+    fn a_released_range_reads_as_zero() {
+        let len = (5 << 20) / size_of::<f32>();
+        let mut buffer = Aligned::zeros(len);
+        buffer.fill(3.0);
+        let (from, to) = (1000 + 3, len - 777);
+        release(&mut buffer[from..to]);
+        assert!(buffer[..from].iter().all(|&v| v == 3.0));
+        assert!(buffer[from..to].iter().all(|&v| v == 0.0));
+        assert!(buffer[to..].iter().all(|&v| v == 3.0));
+        let mut small = vec![2.0f32; 10];
+        release(&mut small[2..5]);
+        assert_eq!(small, [2.0, 2.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0, 2.0]);
+    }
+
+    // A buffer to overwrite has the length asked for, and a copy is equal.
+    #[test]
+    fn a_buffer_to_overwrite_is_the_length_asked_for() {
+        for len in [0usize, 1, 17, 1000, (2 << 20) / 4 + 3] {
+            let mut buffer = Aligned::to_overwrite(len);
+            assert_eq!(buffer.len(), len);
+            assert_eq!(buffer.as_ptr() as usize % 64, 0);
+            for (i, v) in buffer.iter_mut().enumerate() {
+                *v = i as f32;
+            }
+            let copy = buffer.clone();
+            assert_eq!(&copy[..], &buffer[..]);
+        }
     }
 
     #[test]

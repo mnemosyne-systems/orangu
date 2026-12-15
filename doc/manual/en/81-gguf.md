@@ -17,11 +17,23 @@ user-facing chapter is *Building a model*.
 | `wikipedia.rs` | Prose: which Wikimedia dump, and streaming article text out of it. |
 | `vocab.rs` | Byte-level BPE: training the merges, and encoding with them. |
 | `pack.rs` | Corpus text to a token stream on disk, and reading windows back. |
-| `model.rs` | The architecture: sizes, parameter layout, forward, backward. |
-| `train.rs` | AdamW, the schedule, the loop, and the checkpoint. |
+| `model4.rs` | The default architecture, `qwen4exp`: sizes, parameter layout, forward, backward. |
+| `model.rs` | The dense architecture, `qwen3`, the same way; and what both use: the processor's matrix products, attention, RMSNorm, and the activation cache with its memory reserve. |
+| `vector.rs` | Eight `f32` lanes with one recipe on every processor, so the elementwise loops round the same everywhere. |
+| `gemm.rs` | Matrix products over strided operands, through the `rten_gemm` library. |
+| `gpu.rs` | Finding the GPUs and their order, and the GPU matrix product measured against the processor's. |
+| `accel.rs` | Training's products on a GPU: the kernels, the staging buffers, the weights kept on the card, and whether the routed experts are divided with it. |
+| `npu.rs` | Training's products on a Rockchip NPU. |
+| `aligned.rs` | The cache-line-aligned `f32` buffer, and the pools that hand freed buffers out again. |
+| `train.rs` | AdamW, the schedule, the loop, the fold of a batch's gradients, and the checkpoint. |
+| `cotrain.rs` | A step's sequences spread over the gguf nodes of a `[workers]` channel. |
+| `stages.rs` | `ORANGU_GGUF_STAGES`: elapsed time by stage. |
 | `quant.rs` | Float encodings, block quantizations, and the per-tensor type rules. |
-| `write.rs` | The GGUF writer. |
-| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs` and `qwen35.rs` the architectures' tables, `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
+| `auto.rs`, `speed.rs`, `choose.rs`, `kl.rs`, `optimize.rs` | `-q auto`: what each type costs a tensor in error, what it costs in time on this machine, the choice between them, the KL divergence that checks it, and the order it all runs in. |
+| `write.rs` | The GGUF writer, shared with the library (`orangu::gguf_write`). |
+| `shards.rs` | Shard sets: model files split over several shards, and their metadata. |
+| `node.rs`, `jobs.rs`, `spread.rs` | `--worker`: a gguf node on a channel, the importance and perplexity chunks divided over the nodes, and quantization divided by rows. |
+| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs`, `gemma3.rs`, `qwen35.rs`, `qwen4.rs`, `bailing.rs` and `whisper.rs` the architectures' tables, `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
 | `inspect.rs` | `--dump`, `--hash` and `--compare`. |
 | `imatrix.rs` | Importance matrices for `--imatrix` and `--calibration`: both file formats, measuring one (`orangu::engine::calibrate`, which runs the model through the library's engine on the CPU while `orangu::engine::importance` records every block matmul's inputs), finding or downloading a repository's matrix, checking it against the planned tensors, and the `quantize.imatrix.*` keys. The weighted encoders are `encode_weighted` in `src/quantize.rs`, and the lattice types' in `src/quantize_lattice.rs`. |
 | `shell.rs` | The bash/zsh/fish/PowerShell completion scripts `-s` prints. |
@@ -65,49 +77,75 @@ directory gets `Root::generated` and no cap. The prose also lives *beside*
 offline path (which walks `corpus/` whole) cannot pick prose up under the
 wrong rules.
 
-## The architecture, and why this one
+## The two architectures
 
-`ARCHITECTURE` is `qwen3`: a dense block of grouped-query attention with
+A manifest's `architecture` picks one of two, and `Shape` in `main.rs`
+carries the choice until the model is built.
+
+**`qwen4exp`**, the default, is in `model4.rs`. Its residual is several
+streams wide, and every sub-layer sits between two hyper-connection steps:
+an in-mix that reads the streams into one vector, and an out-mix that adds
+the sub-layer's output back into each stream with a weight of its own.
+Between the two is either a token mixer or the feed-forward:
+
+- **The token mixer** is the gated delta rule in most blocks, and gated
+  full attention in every `interval`-th. The delta rule is a recurrence over
+  the tokens, computed a chunk of tokens at a time as matrix products from
+  the state before each chunk. The chunk changes the result only by
+  rounding, and `the_chunked_form_is_the_recurrence` holds it to the
+  token-by-token definition.
+- **The feed-forward** routes each token to a few experts beside a shared
+  one. A router that sends everything to the same experts trains only
+  those, so a load-balancing term is added to the objective; it is a
+  training knob and not part of the written model.
+
+**`qwen3`**, in `model.rs`, is a dense block of grouped-query attention with
 rotary positions, RMSNorm, and a SwiGLU feed-forward, plus a per-head
-RMSNorm on the queries and keys before the rotation.
-
-It is not the plainest option, and both of its departures from the plainest
-option are the reason it was chosen:
+RMSNorm on the queries and keys before the rotation. Two of its choices
+matter to a model trained from scratch:
 
 - **The query and key norms** hold attention logits in range through the
-  early steps of a from-scratch run, which is exactly when a model trained
-  without them diverges.
+  early steps, which is when a model trained without them diverges.
 - **Grouped-query attention** is what makes the declared context
   affordable. The KV cache is proportional to the number of *key/value*
-  heads, so eight instead of sixteen halves it.
+  heads, so half as many halves it.
 
-It is also on the inference side's fully-supported dense path, which means
-a file this tool writes is served without a conversion step and without a
-new code path to keep working. Note that the rotation pairing follows from
-the architecture name: everything but the original `llama` name is read
-back with the NeoX pairing (index `i` against `i + dim/2`), and `rope` in
-`model.rs` applies exactly that.
+The server runs both, with the same arithmetic, so a file this tool writes
+is served without a conversion step. For `qwen3` the rotation pairing
+follows from the architecture name: everything but the original `llama`
+name is read back with the NeoX pairing (index `i` against `i + dim/2`), and
+`rope` in `model.rs` applies exactly that.
 
 ## Forward and backward
 
 There is no autodiff framework here. Each operation's backward is written
-beside its forward in `model.rs`, and the whole network is one flat `f32`
-buffer (`Layout`) rather than a tree of tensors — so the gradient, and both
+beside its forward, in `model4.rs` and `model.rs`, and the whole network is
+one flat `f32` buffer (`Layout`) rather than a tree of tensors — so the gradient, and both
 of AdamW's moments, are arrays of exactly the same length, and none of them
 needs to know the architecture.
 
-**Activations are recomputed, not stored.** The forward pass keeps only
-each block's *input*, one `[tokens, hidden]` buffer per block; the backward
-pass re-runs `layer_forward` on that input to get the intermediates it
-needs. The cost is one extra forward pass. What it buys is an activation
-footprint that does not grow with the feed-forward width — with the width
-at four times the hidden size and three matrices through it, storing them
-would dominate everything else.
+**Activations are kept while memory allows, and recomputed otherwise.** The
+forward pass always keeps each block's *input*, and keeps a block's
+intermediates while the cache has room for them; for the other blocks the
+backward pass re-runs `layer_forward` on the input. Both give the same
+gradients bit for bit, so how much is kept decides only the speed.
 
-The attention backward goes further and recomputes the probabilities too,
-because the alternative is a `[heads, tokens, tokens]` array that grows
-with the *square* of the sequence length and would be the largest thing in
-the process.
+The room follows the machine. It starts at a quarter of the memory free at
+the start, and after each step moves by the step's lowest point of free
+memory: it grows by half of what was left above the reserve, or shrinks by
+what was missing. A step that went below the reserve, or kept fewer blocks
+to stay above it, prints an `activations kept up to` line. When free memory
+falls below half the reserve inside a step, the backward drops every
+intermediate it still holds and recomputes them.
+`ORANGU_GGUF_CACHE_MIB` and `ORANGU_GGUF_RESERVE_MIB`, under *Devices*, set
+the ceiling and the reserve.
+
+The probabilities of attention over every earlier position are never kept,
+only recomputed in the backward, because the alternative is a
+`[heads, tokens, tokens]` array that grows with the *square* of the sequence
+length and would be the largest thing in the process. Where `qwen4exp`'s
+indexer selects the positions a query reads, the probabilities over that
+selection are kept with the block's other intermediates.
 
 ### The test that matters
 
@@ -123,8 +161,8 @@ Two details of that test are deliberate:
 - The step is `1e-3`. A central difference has two error terms pulling in
   opposite directions: truncation, which falls with the square of the step,
   and the floating-point noise of subtracting two nearly equal losses,
-  which grows as the step shrinks. At `1e-2` the truncation term alone put
-  the embedding gradient 5% out.
+  which grows as the step shrinks. At `1e-2` the truncation term alone is
+  larger than the tolerance.
 - The tolerance is absolute *plus* relative. The norms' gradients are
   genuinely tiny, and for those the noise floor — `f32::EPSILON * loss /
   step` — is the whole budget.
@@ -169,24 +207,30 @@ multiset is subtracted and the new one added — doing it wholesale rather
 than per-occurrence is what keeps a repeated symbol (`aaa` merging `aa`)
 correct without a special case.
 
-## The matmul is load-bound, not bandwidth-bound
+## The matrix products
 
-Worth knowing before optimizing it, because the two want opposite things.
+Most of training's arithmetic is three products: the forward
+(`matmul`, `x · wᵀ`), the input's gradient (`matmul_add_dx`, `dy · w`) and
+the weight's gradient (`matmul_add_dw`, `dyᵀ · x`). A product goes to a GPU or
+an NPU when that is the better place for it (see *Devices*), and otherwise
+runs on the processor.
 
-The kernel issues two loads for every fused multiply-add — a vector of
-weights and a vector of activations — and the core retires two loads and
-two FMAs a cycle. The loads are the ceiling; half the arithmetic capacity
-sits idle. So `tile` holds each weight vector across four token rows, which
-makes it ten loads for eight FMAs instead of sixteen, with two accumulators
-per row to keep enough dependency chains in flight. Four rows is measured:
-eight rows has a better ratio still and falls off a cliff on wider shapes,
-where it runs out of registers and chains together.
+The forward packs the weights into panels two vectors wide
+(`forward_packed`). A register tile holds several token rows, and each step
+of the inner loop loads one panel line that all of its rows use. That
+matters because a plain dot product needs two loads for every fused
+multiply-add, which makes the loads its ceiling rather than the arithmetic.
+A task takes a block of tokens by a few panels, sized so the panels stay in
+the second-level cache while every tile passes over them. Products narrower
+than a panel run as dot products over a few token rows at a time (`tile`).
 
-The evidence that it is not bandwidth is in `bf16_versus_f32_matmul`: the
-weight matrix in `bf16` is half the bytes and takes the same time, and an
-8 MB weight matrix runs at the same rate as a 256 KB one. Narrowing
-anything to save memory traffic is solving a problem this kernel does not
-have.
+Attention and the delta rule work on pieces of larger buffers, with a stride
+between rows or columns. They go through `gemm::library`, which takes both
+operands as strided views and needs no copy first.
+
+`bf16_versus_f32_matmul`, an ignored test, times a product against one whose
+weights take half the bytes. Run it before narrowing anything to save memory
+traffic: it says whether the bytes are what a product waits for.
 
 ## Reductions run in a fixed order
 
@@ -199,24 +243,35 @@ whatever the work-stealing left behind.
 
 This is not fastidiousness. The gradient norm scales every gradient through
 the clip, so a difference in its last bits is a difference in the weights on
-the next step, and compounding by the one after: the same seed used to give
-a different model on the same machine. The norm backward's groups are a
+the next step, and compounding by the one after. The norm backward's groups are a
 fixed 32 rows for the same reason — a thread-count dependent split would
 make the answer depend on the thread count.
 
-The test that this holds is external: train ten steps and hash the written
-GGUF, at one thread and at sixteen.
+`the_same_seed_gives_the_same_weights_at_any_thread_count` trains a small
+dense model on one thread and on eight and compares the weights bit for bit.
+A model that small has only one partial in its gradient norm, so the check
+for that one is external: train a few steps and hash the written GGUF, at
+one thread and at many.
+
+**This holds on the processor, not across devices.** A GPU or an NPU rounds
+a product differently from the processor, and which of them takes a product
+or an expert can follow from measured times, which differ from run to run.
+Those differences start in the last bits and compound over the steps, so two
+runs of one seed on a machine with such a device can end with different
+weights. `ORANGU_GGUF_DEVICE=cpu` keeps every product on the processor
+when the answer has to be the same.
 
 ## The mixture rules
 
-`Q4_K_M` is not a file of `Q4_K` tensors, and `plan_tensor` in `quant.rs`
-is where that mixture is decided. Taking `Q4_K_M` as the example:
+`Q4_K_M` is not a file of `Q4_K` tensors. `plan_tensors` in `quant.rs`
+decides every tensor's type in file order, and its `mixture` holds the rules.
+Taking `Q4_K_M` on a dense model as the example:
 
 | Tensor | Type |
 |:---|:---|
-| any 1-D tensor (every norm) | `F32`, in every file type |
-| `output.weight` | `Q6_K`, in every quantized file type |
-| `token_embd.weight` | the file's base type |
+| any 1-D tensor and every norm | `F32`, in every file type |
+| `output.weight` | `Q6_K`; `Q5_K` in `IQ3_XXS` and the lattice types below it |
+| `token_embd.weight` | the file's base type, or the output's type when there is no separate `output.weight` |
 | `attn_v` / `ffn_down` in an outer block, or every third one between | `Q6_K` |
 | everything else | `Q4_K` |
 
@@ -226,30 +281,37 @@ extra bits there rather than spreading them evenly is what the M is; `_S`
 spends less and `_L` more, and `mixture` holds one arm per file type
 saying exactly where.
 
-`plan_tensor` takes a `Model { layers, gqa }` rather than a layer count
-alone, because two of the rules key off grouped-query attention: when there
-are four or more query heads per key/value head the value projection is
-small enough that carrying it above the base type is nearly free, and the
-mixtures take that trade.
+The rules need more than a tensor's name, so the planner is given a `Model`:
+the architecture, the layer and head counts, the number of experts, and
+whether an importance matrix is in use. Grouped-query attention is one
+reason: with four or more query heads to a key/value head the value
+projection is small enough that carrying it above the base type is nearly
+free, and several of the mixtures take that trade. Experts are another: they
+are not stored in layer order, so their layer comes from the name rather
+than from a running count.
 
 A block quantization needs its block to divide the row length, and a row
-that does not divide 256 cannot be a K-quant at all. `fit` demotes it —
-four bits and below to `IQ4_NL`, the one 32-wide type here; five and six to
-`F16`, because dropping them to four would give up the precision they were
-chosen for — and records what it demoted from, so the run *reports* the
-fallback rather than silently writing a different file than the name
-promises.
+that 256 does not divide cannot be a K-quant or a lattice type at all.
+`fallback` then picks the 32-wide type of about the same precision: a
+K-quant becomes one of the round-number types, a lattice type or `IQ4_XS`
+becomes `IQ4_NL`, and a row that 32 does not divide either becomes `F16`. The
+plan records what it replaced, so the run *reports* the fallback rather than
+silently writing a different file than the name promises.
 
 ### The types that are refused
 
-`Ftype::parse` distinguishes three kinds of no. A round-number
-quantization (`Q8_0` and its family) is refused because a K-quant of the
-same size is better. `IQ1_*`, `IQ2_*`, `IQ3_XXS`, `IQ3_S` and `Q2_K_S` are
-refused because at that width the codebook search needs an importance
-matrix to land anywhere useful, and nothing here measures one — writing
-them anyway produces a file that loads, serves, and answers badly, which
-is worse than not writing it. Everything else is refused as unknown, with
-the list of what is not.
+`Ftype::parse` has two kinds of no. A round-number quantization (`Q8_0` and
+its family) is refused as a file type, naming the K-quant to use instead.
+Everything else it does not know is refused as unknown, with the list of
+what it does.
+
+A third refusal depends on the run rather than the name. `IQ1_*`, `IQ2_*`,
+`IQ3_XXS` and `Q2_K_S` need an importance matrix: at that width the search
+only lands anywhere useful when it is told which weights matter, and a file
+written without one loads, serves, and answers badly. A manifest that asks
+for one of them without a `calibration` text is refused before training
+starts (`Ftype::needs_importance`). A conversion is refused by
+`imatrix::require`, which names the first tensor that has no importances.
 
 Quantizing an already-quantized file is refused rather than supported.
 Rounding twice is worse than rounding once from the original, and a tool
@@ -258,7 +320,7 @@ that quietly does the worse thing is a trap.
 ## Finding out where the time goes
 
 Two instruments, and they answer different questions. Using the wrong one
-is how a stage that costs a quarter of a training run stays invisible.
+is how an expensive stage stays invisible.
 
 ### `--flamegraph`: which code the CPUs are in
 
@@ -294,15 +356,13 @@ ORANGU_GGUF_STAGES=1 orangu-gguf manifest.json
 prints a table after the run: seconds in each stage of a training step,
 its share of the run, and how many times it was entered. Each stage is
 timed on the calling thread, around its parallel region rather than inside
-it, so what it reports is elapsed time — and the total comes back within a
-few percent of the run.
+it, so what it reports is elapsed time. When several of a batch's sequences
+run at once their stages overlap, and the shares add up to more than the
+run; `ORANGU_GGUF_SEQUENCES=1` runs them one at a time.
 
 **This is the one that finds a narrow stage.** A profiler counts where the
-CPUs are, so a stage running on one thread while fifteen sit idle costs a
-sixteenth of the samples it costs in seconds. Both of the largest wins in
-this tool's history were invisible to the flamegraph and obvious here: a
-kernel at 9.6% of samples and 24.7% of the clock, and a serial loop at
-half a percent of samples and 5.4% of the clock. Read the two together —
+CPUs are, so a stage running on one thread while the others sit idle takes
+few of the samples and much of the time. Read the two together —
 the profiler says which code, the table says whether it is slow because it
 is *slow* or slow because it is *narrow*.
 
@@ -313,9 +373,13 @@ the accelerators the machine has:
 
 - **A discrete graphics card** takes the large products, and the routed
   experts of a mixture-of-experts layer are divided between it and the
-  processor in proportion to the speed each side measures. At the end
-  of a run a line for the forward and one for the backward report their
-  calls, each side's rate and the card's share.
+  processor in proportion to the speed each side measures, or stay on the
+  processor alone where that measures faster. The forward and the backward
+  each choose for themselves: their first calls alternate between the two
+  ways, and a call now and then tries the other way again. At the end
+  of a run a line for the forward and one for the backward report how many
+  of their calls were divided, the rate of whole calls either way, each
+  side's rate and the card's share.
 - **An integrated GPU**, on a machine without a discrete card, takes the
   card's place when it runs a product faster than the processor does. The
   GPU has three kinds of product kernel: one stages its operands through
@@ -344,12 +408,17 @@ the accelerators the machine has:
 |---|---|
 | `ORANGU_GGUF_DEVICE=cpu` | Keep every product on the processor. |
 | `ORANGU_GGUF_DEVICE=integrated` | Pass over a discrete card, so the integrated GPU is the one probed and used. |
-| `ORANGU_GGUF_CARD_SHARE=0.4` | Give the card this fraction of the routed experts of every mixture-of-experts layer, instead of a share from the measured rates; `0` measures. |
+| `ORANGU_GGUF_CARD_SHARE=0.4` | Give the card this fraction of the routed experts of every mixture-of-experts layer, instead of measuring. `0` measures: a training run times these layers divided between the card and the processor and on the processor alone, uses the faster way for the forward and for the backward, and tries the other now and then. |
 | `ORANGU_GGUF_CARD_MIN_MFLOP` | Smallest product sent to the card, in MFLOP. |
 | `ORANGU_GGUF_CARD_RESIDENT_MIB` | Card memory for weights kept between products. |
+| `ORANGU_GGUF_CARD_SETS` | Sets of staging buffers the card's products share; a product waits while all are in use. Each set grows to the largest product it has carried. The default is 2. |
 | `ORANGU_GGUF_NPU_MIN_MFLOP` | Smallest product offered to the NPU, in MFLOP. |
 | `ORANGU_NPU_WEIGHTS_GB` | NPU memory for product buffers, in GiB. |
-| `ORANGU_GGUF_CACHE_MIB` | Memory for block intermediates kept from the forward pass for the backward, in MiB, shared by the sequences that run at once; blocks past it are recomputed. `0` recomputes every block. The default is a quarter of the memory free at the start. |
+| `ORANGU_GGUF_SEQUENCES` | How many of a batch's sequences run at once, each with a gradient buffer of its own; `0` sizes it from the memory available. |
+| `ORANGU_GGUF_CACHE_MIB` | The most memory for block intermediates kept from the forward pass for the backward, in MiB, shared by the sequences that run at once; blocks past it are recomputed. `0` recomputes every block. By default there is no ceiling: the cache starts at a quarter of the memory free at the start and follows what each step leaves above `ORANGU_GGUF_RESERVE_MIB`. |
+| `ORANGU_GGUF_RESERVE_MIB` | Memory left free for the rest of the machine, in MiB. A block's intermediates are kept only while the memory available stays above it after them; after each step the cache grows by half of what the step left above it, or shrinks by what it fell short. Below half of it within a step, the intermediates still held are dropped and recomputed. The default is an eighth of the machine's memory, and at least 4096. |
+| `ORANGU_GGUF_MAPPED_POOL_MIB` | Freed buffers of 2 MiB and more kept for reuse by any thread, in MiB. The default is half the machine's memory; while free memory is below `ORANGU_GGUF_RESERVE_MIB` the pool is emptied and keeps nothing. |
+| `ORANGU_GGUF_PREFAULT_BLOCKS` | How many blocks ahead of a sequence's backward pass its gradient memory is made ready, on a thread of its own; `0` leaves that to the backward pass. The default is 2. |
 
 ## The writer's invariant
 
@@ -363,30 +432,33 @@ is a bad thing to find out about later.
 
 ## The checkpoint
 
-`ORANGUCK`, a version, the step, the config, then the parameters and
-AdamW's two moments. It is written to a temporary file and renamed into
+`ORANGUCK`, which architecture it holds, the step, the config, then the
+parameters and AdamW's two moments. It is written to a temporary file and renamed into
 place, so an interrupted write cannot replace a complete checkpoint with
 half of one.
 
-Loading refuses a checkpoint whose config differs from the run's in any
-field. Resuming into a mismatched architecture would produce weights that
+Loading refuses a checkpoint of the other architecture, or one whose config
+differs from the run's in any field. Resuming into a mismatched architecture would produce weights that
 are numerically fine and completely meaningless.
 
 ## Extending it
 
-- **A new size**: add a `Size` to `SIZES` in `model.rs`. The hidden width
-  must be the head count times the head width, and the head count must
+- **A new size**: add a `Size` to `SIZES` in `model4.rs` or `model.rs`. For
+  `qwen3` the hidden width must be the head count times the head width, and the head count must
   divide by the key/value head count — `the_named_sizes_are_the_sizes_they_claim`
   checks both. `tiny` and `smoke` are not two names for the same idea:
   `tiny` is the shape the unit tests use, and `smoke` is the shape a
   change is *measured* on, which is why it has grouped attention and
   matrices past a last-level cache.
 - **A new weight format**: add an `Ftype` variant, its `file_type` number,
-  its per-tensor rule in `plan_tensor`, a block encoder, and its fallback
-  in `fit`. The round-trip test's tolerance should be set just above the
+  its per-tensor rules in `mixture`, a block encoder, and its fallback
+  in `fallback`. The round-trip test's tolerance should be set just above the
   error the encoder actually achieves, not loosely enough to hide a
   regression.
-- **A new architecture**: `Layout::new` and `layer_forward`/`layer_backward`
-  are the three places that would need to agree, plus the metadata keys in
-  `model_metadata`. The gradient test covers whatever `Layout` lists, so a
-  new tensor is checked the moment it exists.
+- **A new architecture**: a module with its `Config`, `Layout`,
+  `layer_forward` and `layer_backward`; the two traits the rest of the tool
+  sees it through, `Network` in `train.rs` for the loop and the checkpoint
+  and `Trained` in `main.rs` for the file and its metadata; and an arm in
+  `Shape`. Give it a finite-difference test over everything its `Layout`
+  lists, as both architectures have, so a new tensor is checked the moment
+  it exists.

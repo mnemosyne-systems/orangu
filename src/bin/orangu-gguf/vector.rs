@@ -71,21 +71,6 @@ mod lanes {
         unsafe { orangu::engine::tensor::exp_avx2(x) }
     }
     #[inline(always)]
-    pub fn sums8(v: [Inner; 8]) -> Inner {
-        unsafe {
-            let a = _mm256_hadd_ps(v[0], v[1]);
-            let b = _mm256_hadd_ps(v[2], v[3]);
-            let c = _mm256_hadd_ps(v[4], v[5]);
-            let d = _mm256_hadd_ps(v[6], v[7]);
-            let e = _mm256_hadd_ps(a, b);
-            let f = _mm256_hadd_ps(c, d);
-            _mm256_add_ps(
-                _mm256_permute2f128_ps(e, f, 0x20),
-                _mm256_permute2f128_ps(e, f, 0x31),
-            )
-        }
-    }
-    #[inline(always)]
     pub fn lanes(v: Inner) -> [f32; 8] {
         let mut out = [0f32; 8];
         unsafe { _mm256_storeu_ps(out.as_mut_ptr(), v) };
@@ -140,22 +125,6 @@ mod lanes {
     pub fn exp(x: Inner) -> Inner {
         use orangu::engine::tensor::exp_neon;
         unsafe { (exp_neon(x.0), exp_neon(x.1)) }
-    }
-    #[inline(always)]
-    pub fn sums8(v: [Inner; 8]) -> Inner {
-        unsafe {
-            let half = |a: &[Inner], hi: bool| {
-                let p = |x: &Inner| if hi { x.1 } else { x.0 };
-                vpaddq_f32(
-                    vpaddq_f32(p(&a[0]), p(&a[1])),
-                    vpaddq_f32(p(&a[2]), p(&a[3])),
-                )
-            };
-            (
-                vaddq_f32(half(&v[..4], false), half(&v[..4], true)),
-                vaddq_f32(half(&v[4..], false), half(&v[4..], true)),
-            )
-        }
     }
     #[inline(always)]
     pub fn lanes(v: Inner) -> [f32; 8] {
@@ -238,10 +207,6 @@ mod lanes {
         })
     }
     #[inline(always)]
-    pub fn sums8(v: [Inner; 8]) -> Inner {
-        v.map(|l| ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7])))
-    }
-    #[inline(always)]
     pub fn lanes(v: Inner) -> [f32; 8] {
         v
     }
@@ -295,12 +260,6 @@ impl V8 {
     pub fn sigmoid(self) -> V8 {
         let one = V8::splat(1.0);
         one / (one + (-self).exp())
-    }
-    /// Lane `j` is the sum of `v[j]`'s lanes, folded
-    /// `((0+1)+(2+3)) + ((4+5)+(6+7))`.
-    #[inline(always)]
-    pub fn sums8(v: [V8; 8]) -> V8 {
-        V8(lanes::sums8(v.map(|x| x.0)))
     }
     /// The lanes' sum, folded `((0+4)+(2+6)) + ((1+5)+(3+7))`.
     #[inline(always)]
@@ -508,20 +467,6 @@ mod tests {
                 (f64::from(s) - want).abs() <= 1e-4 * (1.0 + want.abs()),
                 "{n}"
             );
-        }
-    }
-
-    /// Eight vectors' sums, in the documented fold, on every machine.
-    #[test]
-    fn sums8_folds_in_one_order() {
-        let x = wave(64, 0.77);
-        let v: [V8; 8] = std::array::from_fn(|i| V8::load(&x[i * 8..]));
-        let mut got = [0f32; 8];
-        V8::sums8(v).store(&mut got);
-        for (j, g) in got.iter().enumerate() {
-            let l = &x[j * 8..j * 8 + 8];
-            let want = ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]));
-            assert_eq!(g.to_bits(), want.to_bits());
         }
     }
 

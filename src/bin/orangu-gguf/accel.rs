@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Bumped each time the optimizer changes the weights, so a copy kept on
 /// the card from before is written again before it is read.
@@ -59,6 +59,17 @@ fn resident_budget() -> u64 {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(2 << 30, |mib| mib << 20)
+}
+
+/// How many sets of staging buffers the card's calls share;
+/// `ORANGU_GGUF_CARD_SETS` moves it. Two: one computing while the next
+/// uploads.
+fn staging_sets() -> usize {
+    std::env::var("ORANGU_GGUF_CARD_SETS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(2)
 }
 
 const GEMM_WGSL: &str = r#"
@@ -353,6 +364,8 @@ struct Slot {
 /// the uniform and the staging buffer the result comes back through.
 #[derive(Default)]
 struct Buffers {
+    /// Where the operands are written, mapped between calls.
+    up: Option<Slot>,
     a: Option<Slot>,
     b: Option<Slot>,
     c: Option<Slot>,
@@ -371,9 +384,12 @@ pub struct Accel {
     /// Which runs a call `kernel` cannot: the faster of those that take
     /// any call.
     fallback: std::sync::atomic::AtomicUsize,
-    /// Free sets of buffers; a call takes one and gives it back, so calls
-    /// from several threads never share one.
-    free: Mutex<Vec<Buffers>>,
+    /// Sets of staging buffers; a call takes one and gives it back, so
+    /// calls from several threads never share one. At most `set_limit`
+    /// exist; a call that finds none free waits on `returned`.
+    sets: Mutex<Sets>,
+    returned: Condvar,
+    set_limit: usize,
     /// Weight matrices kept between calls, by where they lie in memory.
     kept: Mutex<HashMap<(usize, usize), Arc<Kept>>>,
     kept_bytes: AtomicU64,
@@ -391,6 +407,23 @@ fn slot(gpu: &wgpu::Device, slot: &mut Option<Slot>, size: u64, usage: wgpu::Buf
             size,
             usage,
             mapped_at_creation: false,
+        }),
+        size,
+    });
+}
+
+/// Grows `slot` to `size` as an upload buffer, made mapped for writing.
+fn upload_slot(gpu: &wgpu::Device, slot: &mut Option<Slot>, size: u64) {
+    if slot.as_ref().is_some_and(|s| s.size >= size) {
+        return;
+    }
+    let size = size.next_power_of_two().max(256);
+    *slot = Some(Slot {
+        buffer: gpu.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
         }),
         size,
     });
@@ -450,7 +483,9 @@ impl Accel {
             kernels,
             kernel: std::sync::atomic::AtomicUsize::new(0),
             fallback: std::sync::atomic::AtomicUsize::new(0),
-            free: Mutex::new(Vec::new()),
+            sets: Mutex::new(Sets::default()),
+            returned: Condvar::new(),
+            set_limit: staging_sets(),
             kept: Mutex::new(HashMap::new()),
             kept_bytes: AtomicU64::new(0),
             budget: resident_budget(),
@@ -595,14 +630,21 @@ impl Accel {
         if tall == 0 || n == 0 || c_len == 0 {
             return;
         }
-        let mut set = self
-            .free
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_default();
+        let mut lease = self.lease();
+        let set = lease
+            .set
+            .as_mut()
+            .expect("a lease holds its set until dropped");
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let c_bytes = (c_len * 4) as u64;
+        let kept = if keep_b { self.keep(b.data) } else { None };
+        let a_bytes = (a.data.len() * 4) as u64;
+        let b_bytes = if kept.is_none() {
+            (b.data.len() * 4) as u64
+        } else {
+            0
+        };
+        upload_slot(&self.gpu, &mut set.up, a_bytes + b_bytes);
         slot(&self.gpu, &mut set.a, (a.data.len() * 4) as u64, storage);
         slot(&self.gpu, &mut set.b, (b.data.len() * 4) as u64, storage);
         slot(
@@ -667,13 +709,24 @@ impl Accel {
             .write_buffer(dims, 0, bytemuck::cast_slice(&meta));
         self.queue
             .write_buffer(&sgroups.buffer, 0, bytemuck::cast_slice(&table));
-        self.queue
-            .write_buffer(&sa.buffer, 0, bytemuck::cast_slice(a.data));
-        let kept = if keep_b { self.keep(b.data) } else { None };
-        if kept.is_none() {
-            self.queue
-                .write_buffer(&sb.buffer, 0, bytemuck::cast_slice(b.data));
+        // The operands are written straight into the set's mapped upload
+        // buffer and copied across in the submission.
+        let sup = set.up.as_ref().expect("made above");
+        {
+            let mut view = sup
+                .buffer
+                .slice(..a_bytes + b_bytes)
+                .get_mapped_range_mut()
+                .expect("the upload buffer is mapped between calls");
+            let a_end = a_bytes as usize;
+            view.slice(..a_end)
+                .copy_from_slice(bytemuck::cast_slice(a.data));
+            if b_bytes > 0 {
+                view.slice(a_end..)
+                    .copy_from_slice(bytemuck::cast_slice(b.data));
+            }
         }
+        sup.buffer.unmap();
         let b_buffer = kept.as_ref().map_or(&sb.buffer, |k| &k.buffer);
         let mut kernel = &self.kernels[self.kernel.load(Ordering::Relaxed)];
         if kernel.aligned && !Self::aligned(a, b, n, parts) {
@@ -708,6 +761,10 @@ impl Accel {
         let mut encoder = self
             .gpu
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(&sup.buffer, 0, &sa.buffer, 0, a_bytes);
+        if b_bytes > 0 {
+            encoder.copy_buffer_to_buffer(&sup.buffer, a_bytes, &sb.buffer, 0, b_bytes);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: None,
@@ -725,6 +782,7 @@ impl Accel {
         self.queue.submit(Some(encoder.finish()));
         let slice = sback.buffer.slice(..c_bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
+        sup.buffer.slice(..).map_async(wgpu::MapMode::Write, |_| {});
         let _ = self.gpu.poll(wgpu::PollType::wait_indefinitely());
         {
             let view = slice
@@ -737,10 +795,60 @@ impl Accel {
             }
         }
         sback.buffer.unmap();
-        self.free
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(set);
+    }
+
+    /// A set of staging buffers, waiting while every one of the card's
+    /// sets is in use. The card runs one queue, so a set beyond the one
+    /// computing and the one uploading only adds memory: each set grows to
+    /// the largest product it has carried.
+    fn lease(&self) -> Lease<'_> {
+        let mut sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(set) = sets.free.pop() {
+                return Lease {
+                    accel: self,
+                    set: Some(set),
+                };
+            }
+            if sets.made < self.set_limit {
+                sets.made += 1;
+                return Lease {
+                    accel: self,
+                    set: Some(Buffers::default()),
+                };
+            }
+            sets = self.returned.wait(sets).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Staging buffer sets: those free to take, and how many exist.
+#[derive(Default)]
+struct Sets {
+    free: Vec<Buffers>,
+    made: usize,
+}
+
+/// One call's set of staging buffers, given back when the call ends. A
+/// call that panicked may leave its result buffer mapped, so its set is
+/// dropped rather than reused, and a new one may take its place.
+struct Lease<'a> {
+    accel: &'a Accel,
+    set: Option<Buffers>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let Some(set) = self.set.take() else { return };
+        let mut sets = self.accel.sets.lock().unwrap_or_else(|e| e.into_inner());
+        if std::thread::panicking() {
+            sets.made -= 1;
+            drop(set);
+        } else {
+            sets.free.push(set);
+        }
+        drop(sets);
+        self.accel.returned.notify_one();
     }
 }
 
@@ -963,22 +1071,128 @@ pub enum Split {
     ExpertsBackward,
 }
 
-/// What each kind of divided work has measured: rows a second on each side,
-/// rows a second over the whole call, and how many calls ran.
+/// Calls that alternate between divided and whole before either is chosen.
+const TRIAL_CALLS: u64 = 32;
+
+/// Once chosen, one call in this many runs the other way, so the choice
+/// follows the machine.
+const RETRY_CALLS: u64 = 32;
+
+/// How much of a tally each later call of its kind leaves.
+const TALLY_KEPT: f64 = 0.98;
+
+/// How much faster the way not in use must measure to be taken up: calls
+/// of the same kind vary with what runs beside them.
+const SWITCH_GAIN: f64 = 1.1;
+
+/// Rows and the seconds they took, older calls counting less.
+#[derive(Clone, Copy)]
+struct Tally {
+    rows: f64,
+    seconds: f64,
+}
+
+impl Tally {
+    const EMPTY: Tally = Tally {
+        rows: 0.0,
+        seconds: 0.0,
+    };
+
+    fn add(&mut self, rows: usize, seconds: f64) {
+        self.rows = self.rows * TALLY_KEPT + rows as f64;
+        self.seconds = self.seconds * TALLY_KEPT + seconds;
+    }
+
+    fn rate(&self) -> f64 {
+        if self.seconds > 0.0 {
+            self.rows / self.seconds
+        } else {
+            0.0
+        }
+    }
+}
+
+/// What each kind of work has measured: rows a second on each side of a
+/// divided call, whole calls divided and on the processor alone, and how
+/// many calls were planned and ran divided.
 #[derive(Clone, Copy)]
 struct Balance {
     card: f64,
     cpu: f64,
-    divided: f64,
+    divided: Tally,
+    alone: Tally,
+    /// The way in use, once the trial calls have chosen one.
+    divides: Option<bool>,
+    planned: u64,
     calls: u64,
+    divided_calls: u64,
 }
 
 const UNMEASURED: Balance = Balance {
     card: 0.0,
     cpu: 0.0,
-    divided: 0.0,
+    divided: Tally::EMPTY,
+    alone: Tally::EMPTY,
+    divides: None,
+    planned: 0,
     calls: 0,
+    divided_calls: 0,
 };
+
+impl Balance {
+    /// The card's share of a divided call: in proportion to the two sides'
+    /// measured rates, half until both have been measured, and never so
+    /// small that a side stops being measured.
+    fn share(&self) -> f64 {
+        if self.card <= 0.0 || self.cpu <= 0.0 {
+            return 0.5;
+        }
+        (self.card / (self.card + self.cpu)).clamp(0.02, 0.9)
+    }
+
+    /// Whether calls are divided: the faster way after the trial, and from
+    /// then on the other only when it measures clearly faster.
+    fn divides(&mut self) -> bool {
+        let (divided, alone) = (self.divided.rate(), self.alone.rate());
+        let now = match self.divides {
+            None => divided >= alone,
+            Some(true) => divided * SWITCH_GAIN >= alone,
+            Some(false) => divided > alone * SWITCH_GAIN,
+        };
+        self.divides = Some(now);
+        now
+    }
+
+    /// Whether the next call is divided: every other one at first, then
+    /// whichever way is faster, the other now and then.
+    fn plan(&mut self) -> bool {
+        let n = self.planned;
+        self.planned += 1;
+        if n < TRIAL_CALLS {
+            return n.is_multiple_of(2);
+        }
+        self.divides() != n.is_multiple_of(RETRY_CALLS)
+    }
+
+    fn measured(&mut self, card: (usize, f64), cpu: (usize, f64)) {
+        let (rows, seconds) = (card.0 + cpu.0, card.1.max(cpu.1));
+        if rows == 0 || seconds <= 0.0 {
+            return;
+        }
+        self.calls += 1;
+        if card.0 == 0 {
+            self.alone.add(rows, seconds);
+            return;
+        }
+        self.divided_calls += 1;
+        self.divided.add(rows, seconds);
+        for ((rows, seconds), rate) in [(card, &mut self.card), (cpu, &mut self.cpu)] {
+            if rows > 0 && seconds > 0.0 {
+                mix(rate, rows as f64 / seconds);
+            }
+        }
+    }
+}
 
 static BALANCE: Mutex<[Balance; 2]> = Mutex::new([UNMEASURED; 2]);
 
@@ -986,9 +1200,9 @@ fn balance() -> std::sync::MutexGuard<'static, [Balance; 2]> {
     BALANCE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The card's share of `split`'s rows: `ORANGU_GGUF_CARD_SHARE` when set,
-/// else in proportion to the two sides' measured rates, half until both
-/// have been measured, and never so small that a side stops being measured.
+/// The card's share of the next call's rows: `ORANGU_GGUF_CARD_SHARE` when
+/// set, else by the measured rates, or none where the processor alone has
+/// been measured faster. Asked once for each call.
 pub fn card_share(split: Split) -> f64 {
     static FIXED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     let fixed = *FIXED.get_or_init(|| {
@@ -1001,11 +1215,16 @@ pub fn card_share(split: Split) -> f64 {
     if let Some(share) = fixed {
         return share;
     }
-    let b = balance()[split as usize];
-    if b.card <= 0.0 || b.cpu <= 0.0 {
+    // A test that asks for the card gets it on every call.
+    #[cfg(test)]
+    if std::thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with(FORCE_CARD))
+    {
         return 0.5;
     }
-    (b.card / (b.card + b.cpu)).clamp(0.02, 0.9)
+    let b = &mut balance()[split as usize];
+    if b.plan() { b.share() } else { 0.0 }
 }
 
 fn mix(rate: &mut f64, now: f64) {
@@ -1016,24 +1235,15 @@ fn mix(rate: &mut f64, now: f64) {
     };
 }
 
-/// What one divided call measured on each side.
+/// What one call measured on each side: rows and seconds, no rows on the
+/// card's when the processor had them all.
 pub fn measured(split: Split, card: (usize, f64), cpu: (usize, f64)) {
-    let mut all = balance();
-    let b = &mut all[split as usize];
-    b.calls += 1;
-    for ((rows, seconds), rate) in [(card, &mut b.card), (cpu, &mut b.cpu)] {
-        if rows > 0 && seconds > 0.0 {
-            mix(rate, rows as f64 / seconds);
-        }
-    }
-    let seconds = card.1.max(cpu.1);
-    if seconds > 0.0 {
-        mix(&mut b.divided, (card.0 + cpu.0) as f64 / seconds);
-    }
+    balance()[split as usize].measured(card, cpu);
 }
 
-/// One line for each kind of divided work that ran: its calls, the rate
-/// of each side and of the whole call, and the card's share.
+/// One line for each kind of work that can be divided: its calls, how many
+/// were divided, the rate of whole calls either way, and the rates and the
+/// share behind a divided one.
 pub fn balance_report() -> String {
     let mut out = String::new();
     for (split, name) in [
@@ -1045,12 +1255,14 @@ pub fn balance_report() -> String {
             continue;
         }
         out.push_str(&format!(
-            "orangu-gguf: {name}: {} calls divided at {:.0} rows/s, the card at {:.0}, the processor at {:.0}, the card's share {:.0}%\n",
+            "orangu-gguf: {name}: {} of {} calls divided; {:.0} rows/s divided, {:.0} on the processor alone; in a divided call the card {:.0}, the processor {:.0}, the card's share {:.0}%\n",
+            b.divided_calls,
             b.calls,
-            b.divided,
+            b.divided.rate(),
+            b.alone.rate(),
             b.card,
             b.cpu,
-            100.0 * card_share(split)
+            100.0 * b.share()
         ));
     }
     out
@@ -1114,6 +1326,40 @@ fn for_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `calls` calls at fixed whole-call rates and returns how many
+    /// were divided.
+    fn run_calls(b: &mut Balance, calls: usize, divided: f64, alone: f64) -> usize {
+        let mut count = 0;
+        for _ in 0..calls {
+            if b.plan() {
+                count += 1;
+                b.measured((200, 1000.0 / divided), (800, 1000.0 / divided));
+            } else {
+                b.measured((0, 0.0), (1000, 1000.0 / alone));
+            }
+        }
+        count
+    }
+
+    /// Both ways are tried equally, the faster one is then used, and the
+    /// choice turns when the machine does.
+    #[test]
+    fn work_is_divided_only_where_that_is_faster() {
+        let trial = TRIAL_CALLS as usize;
+        let mut slow_card = UNMEASURED;
+        assert_eq!(run_calls(&mut slow_card, trial, 30.0, 50.0), trial / 2);
+        assert_eq!(run_calls(&mut slow_card, 320, 30.0, 50.0), 10);
+        let mut fast_card = UNMEASURED;
+        run_calls(&mut fast_card, trial, 80.0, 50.0);
+        assert_eq!(run_calls(&mut fast_card, 320, 80.0, 50.0), 310);
+        // The card gets faster: the calls now and then find out.
+        run_calls(&mut slow_card, 3200, 80.0, 50.0);
+        assert_eq!(run_calls(&mut slow_card, 320, 80.0, 50.0), 310);
+        // A small difference turns nothing.
+        run_calls(&mut slow_card, 3200, 48.0, 50.0);
+        assert_eq!(run_calls(&mut slow_card, 320, 48.0, 50.0), 310);
+    }
 
     #[test]
     fn gemm_wgsl_is_valid() {

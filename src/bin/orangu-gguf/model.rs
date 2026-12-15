@@ -30,18 +30,18 @@
 //! module's tests is not a nicety: it is the only thing standing between a
 //! subtly wrong derivative and a training run that quietly learns nothing.
 //!
-//! **Activations are recomputed, not stored.** The forward pass keeps only
-//! each block's *input* — one `[tokens, hidden]` buffer per block — and the
-//! backward pass re-runs a block's forward to get the intermediates it
-//! needs. That trades one extra forward pass for an activation footprint
-//! that does not grow with the feed-forward width, which is what makes a
-//! long sequence fit at all.
+//! **Activations are kept while memory allows, and recomputed otherwise.**
+//! The forward pass always keeps each block's *input* — one `[tokens,
+//! hidden]` buffer per block — and its intermediates while the cache has
+//! room ([`cache_limit`]); for the rest the backward pass re-runs the
+//! block's forward, which is what makes a long sequence fit at all.
 
 use crate::accel;
 use crate::aligned::Aligned;
 use crate::gemm;
 use crate::npu;
 use crate::stages::{Stage, time};
+use crate::vector;
 use rayon::prelude::*;
 use std::f32::consts::PI;
 use wide::f32x8;
@@ -469,11 +469,7 @@ impl Model {
         // Keeping a block's intermediates costs memory and saves the
         // recompute the backward would otherwise do. `keep` is only worth
         // paying when there is room, so it follows the budget.
-        let mut kept = Activations::new(if grads.is_some() {
-            activation_budget()
-        } else {
-            0
-        });
+        let mut kept = Activations::new(if grads.is_some() { cache_limit() } else { 0 });
         for l in 0..cfg.layers {
             inputs.push(x.clone());
             let cache = self.layer_forward(l, &x, t, kept.budget > 0);
@@ -954,8 +950,8 @@ impl Model {
         let cfg = &self.cfg;
         let o = self.layout.layers[l];
         let (h, qd, kvd) = (cfg.hidden, cfg.q_dim(), cfg.kv_dim());
-        let mut q = Aligned::zeros(t * qd);
-        let mut k = Aligned::zeros(t * kvd);
+        let mut q = Aligned::to_overwrite(t * qd);
+        let mut k = Aligned::to_overwrite(t * kvd);
         matmul(&mut q, &c.normed, self.tensor(o.wq, qd * h), t, h, qd);
         matmul(&mut k, &c.normed, self.tensor(o.wk, kvd * h), t, h, kvd);
         (q, k)
@@ -1078,13 +1074,10 @@ impl Activations {
     }
 }
 
-/// Bytes of block activations a training step may hold rather than
-/// recompute.
-///
-/// Zero restores the recompute-everything behaviour exactly. The default
-/// is a quarter of what the machine reports free at startup — enough to
-/// hold every block of the sizes this trains without being the reason a
-/// larger one runs out.
+/// The most bytes of block activations a training step may hold rather
+/// than recompute: `ORANGU_GGUF_CACHE_MIB`, or no ceiling, so that what the
+/// machine has to spare decides ([`cache_limit`]). Zero recomputes every
+/// block, exactly.
 pub fn activation_budget() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -1093,8 +1086,205 @@ pub fn activation_budget() -> usize {
         {
             return mib << 20;
         }
-        orangu::hardware::detect_cpu().available_memory_bytes as usize / 4
+        usize::MAX
     })
+}
+
+/// Whether [`activation_budget`] was set rather than left to the machine.
+pub fn activation_budget_set() -> bool {
+    activation_budget() != usize::MAX
+}
+
+/// Where [`cache_limit`] starts before any step has said what the machine
+/// has to spare: a quarter of what it had free at startup, which leaves
+/// room for everything else a step takes.
+fn first_limit() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| orangu::hardware::detect_cpu().available_memory_bytes as usize / 4)
+}
+
+/// Memory the machine keeps free while training: block intermediates are
+/// kept for the backward only while what the machine has available, less
+/// them, stays above it, and after a step whose low point fell below it the
+/// next keeps fewer ([`cache_limit`]); the rest are recomputed. Set with
+/// `ORANGU_GGUF_RESERVE_MIB`; the default is an eighth of the machine's
+/// memory, and at least 4 GiB.
+pub fn memory_reserve() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if let Ok(value) = std::env::var("ORANGU_GGUF_RESERVE_MIB")
+            && let Ok(mib) = value.parse::<usize>()
+        {
+            return mib << 20;
+        }
+        let total = orangu::hardware::detect_cpu().total_memory_bytes as usize;
+        (total / 8).max(4 << 30)
+    })
+}
+
+/// What the machine has available, as last read (at most every 100 ms),
+/// less what was taken against it since; the least it had during the
+/// step, sampled; and the limit on kept intermediates that the steps so far
+/// say leaves the machine its reserve.
+pub struct Available {
+    read: std::sync::Mutex<Option<(std::time::Instant, usize)>>,
+    taken: std::sync::atomic::AtomicUsize,
+    low: std::sync::atomic::AtomicUsize,
+    /// The most intermediates the step held at once.
+    peak: std::sync::atomic::AtomicUsize,
+    limit: std::sync::atomic::AtomicUsize,
+}
+
+static AVAILABLE: Available = Available::new();
+
+impl Available {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicUsize;
+        Available {
+            read: std::sync::Mutex::new(None),
+            taken: AtomicUsize::new(0),
+            low: AtomicUsize::new(usize::MAX),
+            peak: AtomicUsize::new(0),
+            limit: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Takes `bytes` when the machine keeps `reserve` above them, else
+    /// refuses; refreshes its reading when that is stale.
+    fn take(&self, bytes: usize, reserve: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        const FRESH: std::time::Duration = std::time::Duration::from_millis(100);
+        let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = read.is_none_or(|(at, _)| at.elapsed() >= FRESH);
+        if stale {
+            let Some(now) = crate::train::available_memory() else {
+                return true;
+            };
+            *read = Some((std::time::Instant::now(), now as usize));
+            self.taken.store(0, Relaxed);
+        }
+        let (_, available) = read.expect("read above");
+        if available.saturating_sub(self.taken.load(Relaxed)) < bytes + reserve {
+            return false;
+        }
+        self.taken.fetch_add(bytes, Relaxed);
+        true
+    }
+
+    /// A sampled reading of what the machine has available.
+    fn sample(&self, available: usize) {
+        self.low
+            .fetch_min(available, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The step holds `held` bytes of intermediates.
+    fn held(&self, held: usize) {
+        self.peak
+            .fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The limit now: `first` until a step has moved it, never past
+    /// `budget`.
+    fn limit(&self, budget: usize, first: usize) -> usize {
+        match self.limit.load(std::sync::atomic::Ordering::Relaxed) {
+            usize::MAX => first.min(budget),
+            limit => limit.min(budget),
+        }
+    }
+
+    /// A step has ended. One that went below `reserve` limits the next to
+    /// what it held, less the shortfall; one that stayed above raises the
+    /// limit by half its room over the reserve, up to `budget`. Whether
+    /// this step went below.
+    fn step_ended(&self, reserve: usize, budget: usize, first: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let low = self.low.swap(usize::MAX, Relaxed);
+        let peak = self.peak.swap(0, Relaxed);
+        if low == usize::MAX {
+            return false;
+        }
+        let limit = self.limit(budget, first);
+        let next = if low < reserve {
+            peak.min(limit).saturating_sub(reserve - low)
+        } else {
+            limit.saturating_add((low - reserve) / 2).min(budget)
+        };
+        self.limit.store(next, Relaxed);
+        low < reserve
+    }
+}
+
+/// Starts sampling what the machine has available, on a thread of its own,
+/// so a step's low point is seen wherever it falls.
+fn sample_memory() {
+    static SAMPLER: std::sync::Once = std::sync::Once::new();
+    SAMPLER.call_once(|| {
+        let _ = std::thread::Builder::new().name("memory".into()).spawn(|| {
+            while let Some(now) = crate::train::available_memory() {
+                let now = now as usize;
+                AVAILABLE.sample(now);
+                // Below the reserve, freed buffers go back to the machine at
+                // once, so a smaller cache shows up as free memory.
+                crate::aligned::keep_freed(now >= memory_reserve());
+                let pressed = now < memory_reserve() / 2;
+                if pressed && !PRESSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::aligned::give_back_pooled();
+                }
+                if !pressed {
+                    PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+    });
+}
+
+/// Whether the machine has less than half its [`memory_reserve`] left,
+/// as last sampled: a pass gives up the intermediates it still holds and
+/// recomputes them, and freed buffers kept for reuse go back.
+static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`PRESSED`].
+pub fn under_pressure() -> bool {
+    PRESSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `bytes` more of block intermediates leave the machine its
+/// [`memory_reserve`] now.
+pub fn room_for(bytes: usize) -> bool {
+    sample_memory();
+    let room = AVAILABLE.take(bytes, memory_reserve());
+    if !room {
+        REFUSED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    room
+}
+
+/// The limit on intermediates kept at once: from a quarter of what was free
+/// at startup, raised after each step by half of what it left over the
+/// reserve and lowered after one that went below it; never past
+/// [`activation_budget`].
+pub fn cache_limit() -> usize {
+    AVAILABLE.limit(activation_budget(), first_limit())
+}
+
+/// The process holds `held` bytes of intermediates.
+pub fn cache_held(held: usize) {
+    AVAILABLE.held(held);
+}
+
+/// A training step has ended (see [`Available::step_ended`]): whether it
+/// left the machine less than its reserve.
+pub fn step_ended() -> bool {
+    AVAILABLE.step_ended(memory_reserve(), activation_budget(), first_limit())
+}
+
+/// Bytes of block intermediates [`room_for`] refused.
+static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bytes [`room_for`] refused since this was last asked.
+pub fn refused_since() -> usize {
+    REFUSED.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn grad_slice(grads: &mut [f32], offset: usize, len: usize) -> &mut [f32] {
@@ -2259,6 +2449,7 @@ const LANES: usize = 8;
 const BLOCK: usize = 4 * LANES;
 
 #[inline]
+#[cfg(test)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     // Four vector accumulators, for the same reason the scalar version this
@@ -2376,6 +2567,7 @@ fn fma_into(y: &mut [f32], x: &[f32], a: f32) {
 }
 
 #[inline]
+#[cfg(test)]
 fn axpy(y: &mut [f32], x: &[f32], a: f32) {
     debug_assert_eq!(y.len(), x.len());
     for (o, &v) in y.iter_mut().zip(x.iter()) {
@@ -2444,8 +2636,8 @@ pub(crate) fn rmsnorm_forward(
     dim: usize,
     eps: f32,
 ) -> (Aligned, Aligned) {
-    let mut out = Aligned::zeros(rows * dim);
-    let mut scales = Aligned::zeros(rows);
+    let mut out = Aligned::to_overwrite(rows * dim);
+    let mut scales = Aligned::to_overwrite(rows);
     out.par_chunks_mut(dim)
         .zip(scales.par_iter_mut())
         .zip(x.par_chunks(dim))
@@ -2555,21 +2747,6 @@ pub(crate) fn rope(x: &mut [f32], heads: usize, head_dim: usize, base: f32, inve
         });
 }
 
-/// Queries that share one pass over the keys and values, inside a task.
-///
-/// Tunable so the two arms of that change can be interleaved in one binary;
-/// **one** is the query-at-a-time form it replaced.
-fn attn_queries() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| {
-        std::env::var("ORANGU_GGUF_ATTN_QUERIES")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|rows| *rows > 0)
-            .unwrap_or(8)
-    })
-}
-
 /// Query positions handled by one attention task.
 ///
 /// Attention parallelizes over heads *and* query positions, which is what
@@ -2583,12 +2760,18 @@ fn attn_queries() -> usize {
 const ATTN_CHUNK: usize = 64;
 
 /// Causal grouped-query attention. Returns the per-token context vectors.
+///
+/// A task is one head and [`ATTN_CHUNK`] queries, against every key up to
+/// its last query: the scores are one matrix product, the softmax runs
+/// along each row as far as its query reaches (the rest of the row is
+/// masked to zero), and the context is the probabilities times the values,
+/// a second product. The products' blocking follows their shape alone, so
+/// the result does not depend on the thread count.
 pub(crate) fn attention(q: &[f32], k: &[f32], v: &[f32], cfg: &Config, t: usize) -> Aligned {
     let (hd, heads, group) = (cfg.head_dim, cfg.heads, cfg.group());
-    let kvd = cfg.kv_dim();
+    let (qd, kvd) = (cfg.q_dim(), cfg.kv_dim());
     let scale = 1.0 / (hd as f32).sqrt();
-    let mut ctx = Aligned::zeros(t * cfg.q_dim());
-    let block = attn_queries();
+    let mut ctx = Aligned::to_overwrite(t * qd);
 
     let chunks = t.div_ceil(ATTN_CHUNK);
     let pieces: Vec<(usize, usize, Aligned)> = (0..heads * chunks)
@@ -2598,58 +2781,97 @@ pub(crate) fn attention(q: &[f32], k: &[f32], v: &[f32], cfg: &Config, t: usize)
             let chunk = task % chunks;
             let first = chunk * ATTN_CHUNK;
             let last = (first + ATTN_CHUNK).min(t);
+            let (rows, reach) = (last - first, last);
             let kv = head / group;
-            let mut out = Aligned::zeros((last - first) * hd);
-            let mut scores = Aligned::zeros(block * t);
-
-            let mut base = first;
-            while base < last {
-                let stop = (base + block).min(last);
-                let rows = stop - base;
-
-                // Key outermost. One query at a time re-reads every key and
-                // every value it attends to, which is `hd` floats of traffic
-                // for `hd` multiply-adds — half a flop per byte, and the
-                // most memory-bound arithmetic in the model. A key row read
-                // once and used by `rows` queries is that many times fewer
-                // bytes for the same work, and it is the same `dot` in the
-                // same order, so the answer does not move.
-                for s in 0..stop {
-                    let k_row = &k[s * kvd + kv * hd..s * kvd + (kv + 1) * hd];
-                    // Causal: only queries at or after this key see it, and
-                    // they are the tail of the block, so this is a bound
-                    // rather than a test inside the loop.
-                    for r in s.saturating_sub(base)..rows {
-                        let step = base + r;
-                        let at = step * heads * hd + head * hd;
-                        scores[r * t + s] = dot(&q[at..at + hd], k_row) * scale;
-                    }
-                }
-                for r in 0..rows {
-                    softmax(&mut scores[r * t..r * t + base + r + 1]);
-                }
-                // Values the same way round, and the accumulation into a
-                // query's output still walks the keys in ascending order.
-                for s in 0..stop {
-                    let v_row = &v[s * kvd + kv * hd..s * kvd + (kv + 1) * hd];
-                    for r in s.saturating_sub(base)..rows {
-                        let at = (base + r - first) * hd;
-                        axpy(&mut out[at..at + hd], v_row, scores[r * t + s]);
-                    }
-                }
-                base = stop;
+            let mut probs = Aligned::to_overwrite(rows * reach);
+            gemm::library(
+                &mut probs,
+                rows_of(q, first, qd, head * hd),
+                columns_of(k, 0, kvd, kv * hd),
+                rows,
+                reach,
+                hd,
+                false,
+            );
+            for (r, row) in probs.chunks_exact_mut(reach).enumerate() {
+                let seen = first + r + 1;
+                softmax_scaled(&mut row[..seen], scale);
+                row[seen..].fill(0.0);
             }
+            let mut out = Aligned::to_overwrite(rows * hd);
+            gemm::library(
+                &mut out,
+                gemm::View {
+                    data: &probs,
+                    row: reach,
+                    col: 1,
+                },
+                rows_of(v, 0, kvd, kv * hd),
+                rows,
+                hd,
+                reach,
+                false,
+            );
             (head, first, out)
         })
         .collect();
 
     for (head, first, piece) in &pieces {
         for (row, values) in piece.chunks_exact(hd).enumerate() {
-            let dst = (first + row) * heads * hd + head * hd;
+            let dst = (first + row) * qd + head * hd;
             ctx[dst..dst + hd].copy_from_slice(values);
         }
     }
     ctx
+}
+
+/// Rows `from..` of a `[positions, stride]` matrix, `hd` wide from column
+/// `column`: a head's queries, keys or values as a matrix of positions.
+fn rows_of(m: &[f32], from: usize, stride: usize, column: usize) -> gemm::View<'_> {
+    gemm::View {
+        data: &m[from * stride + column..],
+        row: stride,
+        col: 1,
+    }
+}
+
+/// [`rows_of`] transposed: one column per position.
+fn columns_of(m: &[f32], from: usize, stride: usize, column: usize) -> gemm::View<'_> {
+    gemm::View {
+        data: &m[from * stride + column..],
+        row: 1,
+        col: stride,
+    }
+}
+
+/// The softmax of `row` times `scale`, in place, and the two numbers it
+/// shifted and scaled by: the maximum of the scaled row and the reciprocal
+/// of the sum. [`softmax_rebuilt`] makes the same probabilities from them.
+fn softmax_scaled(row: &mut [f32], scale: f32) -> (f32, f32) {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) * scale;
+    let (scale8, max8) = (vector::V8::splat(scale), vector::V8::splat(max));
+    vector::update(row, [], |v, []| (v * scale8 - max8).exp());
+    let inv = 1.0 / vector::sum([&*row], |[v]| v);
+    let inv8 = vector::V8::splat(inv);
+    vector::update(row, [], |v, []| v * inv8);
+    (max, inv)
+}
+
+/// Probabilities from raw scores and a row's [`softmax_scaled`] numbers.
+fn softmax_rebuilt(row: &mut [f32], scale: f32, max: f32, inv: f32) {
+    let (scale8, max8, inv8) = (
+        vector::V8::splat(scale),
+        vector::V8::splat(max),
+        vector::V8::splat(inv),
+    );
+    vector::update(row, [], |v, []| (v * scale8 - max8).exp() * inv8);
+}
+
+/// `ds = p ∘ (dp − weighted) · scale` in place of `dp`, where `weighted`
+/// is the row's `Σ p ∘ dp`: the softmax's backward.
+fn softmax_backward(dp: &mut [f32], p: &[f32], weighted: f32, scale: f32) {
+    let (w8, scale8) = (vector::V8::splat(weighted), vector::V8::splat(scale));
+    vector::update(dp, [p], |d, [p]| p * (d - w8) * scale8);
 }
 
 /// Tasks [`attention_backward`] aims to split itself into.
@@ -2699,10 +2921,13 @@ const ATTN_BACKWARD_MIN: usize = 32;
 ///
 /// The price is the scores: the second pass rebuilds the ones it needs
 /// rather than keeping the first pass's. That is about a third more
-/// arithmetic in exchange for several times the width, and it buys back
-/// exact reproducibility — every sum here takes the same terms in the same
-/// order as the single-pass version did, so a model trained through this
-/// is byte for byte the model trained through that.
+/// arithmetic in exchange for several times the width.
+///
+/// Every step of both passes is a matrix product or a pass along rows, so
+/// the work runs in the product kernel's register tiles rather than as one
+/// dot product per query and key. The products' blocking follows their
+/// shape alone, and the chunks are fixed, so the result does not depend on
+/// the thread count.
 pub(crate) fn attention_backward(
     q: &[f32],
     k: &[f32],
@@ -2718,7 +2943,10 @@ pub(crate) fn attention_backward(
     let query_chunks = ATTN_BACKWARD_TASKS.div_ceil(heads).clamp(1, limit);
     let key_chunks = ATTN_BACKWARD_TASKS.div_ceil(cfg.kv_heads).clamp(1, limit);
 
-    // ---- Pass one: dq, and the row statistics pass two needs.
+    // ---- Pass one: dq, and the row statistics pass two needs. A chunk of
+    // one head's queries against every key up to its last: the scores, the
+    // softmax, `dp = d_ctx · vᵀ`, the softmax backward and `dq = ds · k`,
+    // each a product or a row-wise pass.
     let span = t.div_ceil(query_chunks);
     let rows: Vec<(usize, usize, Aligned, Aligned)> = (0..heads * query_chunks)
         .into_par_iter()
@@ -2728,83 +2956,72 @@ pub(crate) fn attention_backward(
             let first = (chunk * span).min(t);
             let last = (first + span).min(t);
             let kv = head / group;
-            let count = last - first;
-            let mut dq = Aligned::zeros(count * hd);
+            let (count, reach) = (last - first, last);
             // Three per position, interleaved so one buffer carries them:
             // the softmax maximum, one over its sum, and the weighted
             // derivative the softmax backward subtracts.
-            let mut stats = Aligned::zeros(count * 3);
-            // Per query in a block rather than per query: this pass reads
-            // every key *twice* — once for the score and once for the
-            // gradient it accumulates into `dq` — and every value once, and
-            // one query at a time pays all of that per query. A block shares
-            // each of those reads. The order of every sum is unchanged, so
-            // so is every float it produces.
-            let block = attn_queries();
-            let mut probs = Aligned::zeros(block * t);
-            let mut dscores = Aligned::zeros(block * t);
-            let mut weighted = vec![0f32; block];
-
-            let mut base = first;
-            while base < last {
-                let stop = (base + block).min(last);
-                let width = stop - base;
-
-                // Scores, key row outermost.
-                for s in 0..stop {
-                    let k_row = &k[s * kvd + kv * hd..s * kvd + (kv + 1) * hd];
-                    for r in s.saturating_sub(base)..width {
-                        let at = (base + r) * qd + head * hd;
-                        probs[r * t + s] = dot(&q[at..at + hd], k_row) * scale;
-                    }
-                }
-                for r in 0..width {
-                    let step = base + r;
-                    let (max, inv_sum) = softmax_stats(&mut probs[r * t..r * t + step + 1]);
-                    let out = (step - first) * 3;
-                    stats[out] = max;
-                    stats[out + 1] = inv_sum;
-                }
-
-                // The value gradient's dot product, value row outermost.
-                // `weighted` still accumulates over the keys in ascending
-                // order for each query, which is the order that matters.
-                weighted[..width].fill(0.0);
-                for s in 0..stop {
-                    let v_row = &v[s * kvd + kv * hd..s * kvd + (kv + 1) * hd];
-                    for r in s.saturating_sub(base)..width {
-                        let at = (base + r) * qd + head * hd;
-                        let dp = dot(&d_ctx[at..at + hd], v_row);
-                        dscores[r * t + s] = dp;
-                        weighted[r] += probs[r * t + s] * dp;
-                    }
-                }
-                for r in 0..width {
-                    stats[(base + r - first) * 3 + 2] = weighted[r];
-                }
-
-                // And the query gradient, key row outermost again.
-                for s in 0..stop {
-                    let k_row = &k[s * kvd + kv * hd..s * kvd + (kv + 1) * hd];
-                    for r in s.saturating_sub(base)..width {
-                        let g = probs[r * t + s] * (dscores[r * t + s] - weighted[r]) * scale;
-                        if g == 0.0 {
-                            continue;
-                        }
-                        let at = (base + r - first) * hd;
-                        axpy(&mut dq[at..at + hd], k_row, g);
-                    }
-                }
-                base = stop;
+            let mut stats = Aligned::to_overwrite(count * 3);
+            let mut dq = Aligned::to_overwrite(count * hd);
+            if count == 0 {
+                return (head, first, dq, stats);
             }
+            let mut probs = Aligned::to_overwrite(count * reach);
+            gemm::library(
+                &mut probs,
+                rows_of(q, first, qd, head * hd),
+                columns_of(k, 0, kvd, kv * hd),
+                count,
+                reach,
+                hd,
+                false,
+            );
+            for (r, row) in probs.chunks_exact_mut(reach).enumerate() {
+                let seen = first + r + 1;
+                let (max, inv) = softmax_scaled(&mut row[..seen], scale);
+                row[seen..].fill(0.0);
+                stats[r * 3] = max;
+                stats[r * 3 + 1] = inv;
+            }
+            let mut ds = Aligned::to_overwrite(count * reach);
+            gemm::library(
+                &mut ds,
+                rows_of(d_ctx, first, qd, head * hd),
+                columns_of(v, 0, kvd, kv * hd),
+                count,
+                reach,
+                hd,
+                false,
+            );
+            for (r, (d, p)) in ds
+                .chunks_exact_mut(reach)
+                .zip(probs.chunks_exact(reach))
+                .enumerate()
+            {
+                let weighted = vector::sum([d, p], |[d, p]| d * p);
+                stats[r * 3 + 2] = weighted;
+                softmax_backward(d, p, weighted, scale);
+            }
+            gemm::library(
+                &mut dq,
+                gemm::View {
+                    data: &ds,
+                    row: reach,
+                    col: 1,
+                },
+                rows_of(k, 0, kvd, kv * hd),
+                count,
+                hd,
+                reach,
+                false,
+            );
             (head, first, dq, stats)
         })
         .collect();
 
     // Query heads own their own gradient column, so this is a scatter with
     // no addition in it at all.
-    let mut d_q = Aligned::zeros(t * qd);
-    let mut stats = Aligned::zeros(heads * t * 3);
+    let mut d_q = Aligned::to_overwrite(t * qd);
+    let mut stats = Aligned::to_overwrite(heads * t * 3);
     for (head, first, dq, chunk_stats) in &rows {
         for (row, values) in dq.chunks_exact(hd).enumerate() {
             let at = (first + row) * qd + head * hd;
@@ -2814,7 +3031,11 @@ pub(crate) fn attention_backward(
         stats[at..at + chunk_stats.len()].copy_from_slice(chunk_stats);
     }
 
-    // ---- Pass two: dk and dv, by key.
+    // ---- Pass two: dk and dv, by key. A chunk of keys against every query
+    // at or after its first, one head of the group after another: the
+    // scores again, the probabilities rebuilt from pass one's numbers,
+    // `dv += pᵀ · d_ctx`, `dp = d_ctx · vᵀ`, the softmax backward and
+    // `dk += dsᵀ · q`. A key belongs to one chunk, so nothing is merged.
     let span = t.div_ceil(key_chunks);
     let pieces: Vec<(usize, usize, Aligned, Aligned)> = (0..cfg.kv_heads * key_chunks)
         .into_par_iter()
@@ -2823,50 +3044,73 @@ pub(crate) fn attention_backward(
             let chunk = task % key_chunks;
             let first = (chunk * span).min(t);
             let last = (first + span).min(t);
-            let count = last - first;
+            let (count, queries) = (last - first, t - first);
             let mut dk = Aligned::zeros(count * hd);
             let mut dv = Aligned::zeros(count * hd);
-            // One head at a time into its own buffer, then added in: the
-            // single-pass version summed a head's whole contribution before
-            // any of the next head's, and that is the order this keeps.
-            let mut head_k = Aligned::zeros(count * hd);
-            let mut head_v = Aligned::zeros(count * hd);
-
+            if count == 0 {
+                return (kv, first, dk, dv);
+            }
+            let mut probs = Aligned::to_overwrite(queries * count);
+            let mut ds = Aligned::to_overwrite(queries * count);
             for head in kv * group..(kv + 1) * group {
-                head_k.fill(0.0);
-                head_v.fill(0.0);
-                for step in first..t {
-                    let q_row = &q[step * qd + head * hd..step * qd + (head + 1) * hd];
-                    let d_row = &d_ctx[step * qd + head * hd..step * qd + (head + 1) * hd];
-                    let at = (head * t + step) * 3;
-                    let (max, inv_sum, weighted) = (stats[at], stats[at + 1], stats[at + 2]);
-                    // Causal: this query only reaches keys up to itself.
-                    let reach = (step + 1).min(last);
-                    for s in first..reach {
-                        let k_row = &k[s * kvd + kv * hd..s * kvd + (kv + 1) * hd];
-                        let v_row = &v[s * kvd + kv * hd..s * kvd + (kv + 1) * hd];
-                        let p = (dot(q_row, k_row) * scale - max).exp() * inv_sum;
-                        let dp = dot(d_row, v_row);
-                        let row = (s - first) * hd;
-                        axpy(&mut head_v[row..row + hd], d_row, p);
-                        let g = p * (dp - weighted) * scale;
-                        if g == 0.0 {
-                            continue;
-                        }
-                        axpy(&mut head_k[row..row + hd], q_row, g);
-                    }
+                gemm::library(
+                    &mut probs,
+                    rows_of(q, first, qd, head * hd),
+                    columns_of(k, first, kvd, kv * hd),
+                    queries,
+                    count,
+                    hd,
+                    false,
+                );
+                for (i, row) in probs.chunks_exact_mut(count).enumerate() {
+                    // Query `first + i` reaches keys up to itself.
+                    let seen = (i + 1).min(count);
+                    let at = (head * t + first + i) * 3;
+                    softmax_rebuilt(&mut row[..seen], scale, stats[at], stats[at + 1]);
+                    row[seen..].fill(0.0);
                 }
-                for i in 0..count * hd {
-                    dk[i] += head_k[i];
-                    dv[i] += head_v[i];
+                gemm::library(
+                    &mut dv,
+                    columns_of_rows(&probs, count),
+                    rows_of(d_ctx, first, qd, head * hd),
+                    count,
+                    hd,
+                    queries,
+                    true,
+                );
+                gemm::library(
+                    &mut ds,
+                    rows_of(d_ctx, first, qd, head * hd),
+                    columns_of(v, first, kvd, kv * hd),
+                    queries,
+                    count,
+                    hd,
+                    false,
+                );
+                for (i, (d, p)) in ds
+                    .chunks_exact_mut(count)
+                    .zip(probs.chunks_exact(count))
+                    .enumerate()
+                {
+                    let weighted = stats[(head * t + first + i) * 3 + 2];
+                    softmax_backward(d, p, weighted, scale);
                 }
+                gemm::library(
+                    &mut dk,
+                    columns_of_rows(&ds, count),
+                    rows_of(q, first, qd, head * hd),
+                    count,
+                    hd,
+                    queries,
+                    true,
+                );
             }
             (kv, first, dk, dv)
         })
         .collect();
 
-    let mut d_k = Aligned::zeros(t * kvd);
-    let mut d_v = Aligned::zeros(t * kvd);
+    let mut d_k = Aligned::to_overwrite(t * kvd);
+    let mut d_v = Aligned::to_overwrite(t * kvd);
     for (kv, first, dk, dv) in &pieces {
         for (row, (kvals, vvals)) in dk.chunks_exact(hd).zip(dv.chunks_exact(hd)).enumerate() {
             let at = (first + row) * kvd + kv * hd;
@@ -2877,17 +3121,23 @@ pub(crate) fn attention_backward(
     (d_q, d_k, d_v)
 }
 
+/// A row-major `[rows, width]` matrix seen transposed, `[width, rows]`.
+fn columns_of_rows(m: &[f32], width: usize) -> gemm::View<'_> {
+    gemm::View {
+        data: m,
+        row: 1,
+        col: width,
+    }
+}
+
+#[cfg(test)]
 fn softmax(values: &mut [f32]) {
     softmax_stats(values);
 }
 
-/// The softmax, returning the two numbers it shifted and scaled by.
-///
-/// [`attention_backward`] rebuilds individual probabilities from these
-/// rather than a whole row of scores, and it can only do that if what it
-/// rebuilds is the same float this produced — so the maximum and the
-/// *reciprocal* of the sum are what come back, and the multiply below is
-/// the one a caller has to repeat.
+/// The softmax, returning the two numbers it shifted and scaled by: the
+/// tests' reference attention's.
+#[cfg(test)]
 fn softmax_stats(values: &mut [f32]) -> (f32, f32) {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
@@ -3424,6 +3674,60 @@ mod tests {
 
     use super::*;
 
+    /// Intermediates are taken against one reading until it is stale, and
+    /// refused once they would eat into the reserve.
+    #[test]
+    fn the_reserve_refuses_what_would_eat_into_it() {
+        const MIB: usize = 1 << 20;
+        let available = Available::new();
+        *available.read.lock().unwrap() = Some((std::time::Instant::now(), 100 * MIB));
+        assert!(available.take(30 * MIB, 50 * MIB));
+        assert!(!available.take(30 * MIB, 50 * MIB), "70 left, 80 asked");
+        assert!(available.take(20 * MIB, 50 * MIB), "70 left, 70 asked");
+        assert!(!available.take(1, 50 * MIB));
+    }
+
+    /// A step that went below the reserve limits the next to what it held
+    /// less the shortfall; steps with room raise the limit back by half
+    /// that room, never past the budget.
+    #[test]
+    fn the_limit_follows_the_steps_low_point() {
+        const MIB: usize = 1 << 20;
+        let (reserve, budget, first) = (8 * MIB, 40 * MIB, 20 * MIB);
+        let available = Available::new();
+        assert_eq!(
+            available.limit(budget, first),
+            first,
+            "starts at the first limit"
+        );
+        available.held(18 * MIB);
+        available.sample(5 * MIB);
+        assert!(available.step_ended(reserve, budget, first));
+        assert_eq!(available.limit(budget, first), 15 * MIB, "held 18, 3 short");
+        available.sample(12 * MIB);
+        assert!(!available.step_ended(reserve, budget, first));
+        assert_eq!(
+            available.limit(budget, first),
+            17 * MIB,
+            "4 over: half of it"
+        );
+        available.sample(100 * MIB);
+        available.step_ended(reserve, budget, first);
+        assert_eq!(
+            available.limit(budget, first),
+            budget,
+            "never past the budget"
+        );
+        // A step with no reading changes nothing.
+        assert!(!available.step_ended(reserve, budget, first));
+        assert_eq!(available.limit(budget, first), budget);
+        // No budget: the room decides.
+        let open = Available::new();
+        open.sample(100 * MIB);
+        open.step_ended(reserve, usize::MAX, first);
+        assert_eq!(open.limit(usize::MAX, first), first + 46 * MIB);
+    }
+
     fn tiny() -> Config {
         Config {
             vocab: 11,
@@ -3800,10 +4104,61 @@ mod tests {
         let (rq, rk, rv) = attention_backward_single_pass(&q, &k, &v, &d_ctx, &cfg, t);
         for (name, got, want) in [("dq", &dq, &rq), ("dk", &dk, &rk), ("dv", &dv, &rv)] {
             assert_eq!(got.len(), want.len(), "{name} length");
-            for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "{name} at {i}: {a} vs {b}");
+            assert_close(name, got, want);
+        }
+    }
+
+    /// Every element within a rounding of the reference: the products sum
+    /// in their own order, so the floats move in the last places only.
+    fn assert_close(name: &str, got: &[f32], want: &[f32]) {
+        let largest = want.iter().fold(0f32, |m, w| m.max(w.abs()));
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 * largest + 1e-6 * b.abs(),
+                "{name} at {i}: {a} vs {b} (largest {largest})"
+            );
+        }
+    }
+
+    /// The forward against attention written out query by query: every
+    /// score a dot product, every row a softmax, every output a weighted
+    /// sum of values — over several chunks and the grouped heads.
+    #[test]
+    fn attention_is_the_query_by_query_definition() {
+        let cfg = Config::from_size(size_named("smoke").unwrap(), 8192, 8192);
+        let t = 3 * ATTN_CHUNK + 17;
+        let mut rng = Rng::new(5);
+        let q: Vec<f32> = (0..t * cfg.q_dim()).map(|_| rng.normal()).collect();
+        let k: Vec<f32> = (0..t * cfg.kv_dim()).map(|_| rng.normal()).collect();
+        let v: Vec<f32> = (0..t * cfg.kv_dim()).map(|_| rng.normal()).collect();
+        let (hd, qd, kvd) = (cfg.head_dim, cfg.q_dim(), cfg.kv_dim());
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut want = vec![0f32; t * qd];
+        for head in 0..cfg.heads {
+            let kv = head / cfg.group();
+            for step in 0..t {
+                let qrow = &q[step * qd + head * hd..][..hd];
+                let mut p: Vec<f64> = (0..=step)
+                    .map(|s| {
+                        let krow = &k[s * kvd + kv * hd..][..hd];
+                        qrow.iter()
+                            .zip(krow)
+                            .map(|(a, b)| (a * b) as f64)
+                            .sum::<f64>()
+                            * scale as f64
+                    })
+                    .collect();
+                let max = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                p.iter_mut().for_each(|x| *x = (*x - max).exp());
+                let sum: f64 = p.iter().sum();
+                for j in 0..hd {
+                    want[step * qd + head * hd + j] = (0..=step)
+                        .map(|s| p[s] / sum * v[s * kvd + kv * hd + j] as f64)
+                        .sum::<f64>() as f32;
+                }
             }
         }
+        assert_close("ctx", &attention(&q, &k, &v, &cfg, t), &want);
     }
 
     /// `dx[t, k] += dy[t, n] . w[n, k]`, written as its own definition:

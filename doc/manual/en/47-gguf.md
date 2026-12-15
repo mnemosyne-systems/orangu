@@ -48,9 +48,11 @@ orangu-gguf corpus.json
 
 The manifest is the whole command: the size, the context length, the weight
 format, the corpus and the schedule all live in it, and everything it does
-not mention takes a documented default. `smoke` trains in about an hour
-on a laptop CPU, needs about 6.5 GB of memory, and exists to prove the whole pipeline works on your machine
-before you commit a week to it; `tiny` is a smaller shape again, for when
+not mention takes a documented default. How long
+a run takes and how much memory it uses depend on the machine (see
+[Which size for what](#which-size-for-what)). `smoke` exists to
+prove the whole pipeline works on your machine before you commit a week to
+it; `tiny` is a smaller shape again, for when
 the question is only whether the tool runs at all. Then serve what came
 out:
 
@@ -468,7 +470,7 @@ The stages, in order:
 
 ```sh
 cd contrib/orangu-model
-./00-smoke.sh       # the whole pipeline, on 20 MB, in about an hour
+./00-smoke.sh       # the whole pipeline, on a small corpus
 ./10-bf16.sh        # the real run, entirely per corpus.json
 ./20-q6_k.sh
 ./30-q4_k_m.sh
@@ -713,7 +715,7 @@ SwiGLU feed-forward, and a per-head norm on the queries and keys.
 ### Which size for what
 
 The two small ones have different jobs. `tiny` answers "does this machine
-run the tool at all", and it answers it in a couple of minutes. `smoke`
+run the tool at all", and it answers it soonest. `smoke`
 answers "does this machine run the tool *properly*", because the things that
 go wrong quietly need a model shaped like a real one to go wrong in: it has
 fewer key/value heads than query heads, so grouped-query attention is
@@ -725,12 +727,23 @@ also routes each token to 4 of 16 experts, and its indexer selects at the
 sequence lengths it trains on.
 
 **These are real training runs, and they cost what training costs.**
-Everything runs on the CPU in 32-bit floating point. `tiny` is minutes and
-`smoke` is about an hour (and ~6.5 GB at `qwen4exp`);
-the three real sizes are days to weeks of continuous compute on a corpus
-large enough to be worth it, and they need memory to match — training holds
+The arithmetic is 32-bit floating point on every processor core, and the
+large matrix products are shared with a GPU when the machine has one that
+helps. How long a run takes depends on
+the machine, the number of steps, and the tokens in each (`batch` times
+`sequence_length`); fetching the corpus comes on top. The lines printed as
+training runs give the pace on yours. The real sizes take far longer than
+the two small ones on a corpus large enough to be worth it.
+
+They need memory to match. Training holds
 four numbers per parameter (the weight, its gradient, and the optimizer's
 two moments), so a 1B-parameter run needs roughly 16 GB before activations.
+Each sequence of the batch that runs at once adds up to one more gradient.
+Memory beyond that is used to keep activations, which makes a step faster,
+and an eighth of the machine's memory is left free for everything else. On a
+machine with little memory, `ORANGU_GGUF_CACHE_MIB=0`,
+`ORANGU_GGUF_SEQUENCES=1`, `ORANGU_GGUF_POOL_MIB=0` and
+`ORANGU_GGUF_MAPPED_POOL_MIB=0` use the least, for slower steps.
 `checkpoint_every` and `resume` exist because a run that long will be
 interrupted.
 

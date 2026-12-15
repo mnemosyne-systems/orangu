@@ -14,9 +14,9 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 #
-# Stage 0: prove the whole pipeline works here, in about an hour on a
-# laptop CPU. Training holds about 6.5 GB at its peak; on a machine or WSL
-# VM with 8 GB or less, pass `-ts tiny` (~1.5 GB, minutes).
+# Stage 0: prove the whole pipeline works here. How long it takes and how
+# much memory it uses depend on the machine; on a machine or WSL VM with
+# little memory, pass `-ts tiny`.
 #
 # `corpus-smoke.json` is a four-repository corpus of about 20 MB at the
 # `smoke` size — clone, tokenizer, packing, training, and a written GGUF
