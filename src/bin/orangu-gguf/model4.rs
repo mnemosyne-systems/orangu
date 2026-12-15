@@ -13,9 +13,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! The Qwen 4 (`qwen4exp`) architecture, forward and backward.
+//! The Qwen hybrids, `qwen4exp` and `qwen35moe`, forward and backward.
 //!
-//! The residual is `hc` streams wide. Every sub-layer is wrapped by a
+//! Both alternate gated full attention with the gated delta rule and feed
+//! every block through routed experts. They differ in the residual around
+//! those sub-layers, and in the delta rule's output gate ([`Arch`]).
+//!
+//! **`qwen35moe`** has one stream: each sub-layer reads its RMSNorm and is
+//! added back, and an output norm precedes the output projection. The delta
+//! rule's output gate is a SiLU.
+//!
+//! **`qwen4exp`**'s residual is `hc` streams wide. Every sub-layer is wrapped by a
 //! hyper-connection: an in-mix that reads the streams and hands the
 //! sub-layer one vector, and an out-mix that adds the sub-layer's output
 //! back into every stream with a weight of its own. A last in-mix, with no
@@ -39,13 +47,15 @@
 //! head's query has its output gate beside it, Q and K are normed per head
 //! and rotated over the first `rope_dim` of the head, and the attention
 //! output is multiplied by `sigmoid(gate)`. The others use the gated delta
-//! rule (see [`Model::delta_forward`]).
+//! rule (see [`Model::delta_forward`]). `qwen4exp` adds a sparse-attention
+//! indexer to every attention block and an n-gram hash embedding to one
+//! block, and its delta rule's output gate is a sigmoid.
 //!
 //! This is the arithmetic the engine runs (`engine::arch::qwen4exp`,
-//! `qwen_hybrid`), so a file trained here is served as it was trained.
-//! Everything is `f32` on the CPU, and each operation's backward is written
-//! beside its forward and held to finite differences, as the dense block's
-//! is ([`crate::model`]). A block's intermediates are kept for its backward
+//! `qwen35moe`, `qwen_hybrid`), so a file trained here is served as it was
+//! trained. Everything is `f32` on the CPU, and each operation's backward is
+//! written beside its forward and held to finite differences; the products,
+//! attention and norms both share are [`crate::model`]'s. A block's intermediates are kept for its backward
 //! while the process's activation budget has room, and recomputed from the
 //! block's input otherwise.
 
@@ -60,9 +70,48 @@ use crate::stages::{Stage, time};
 use crate::vector::{self, V8};
 use rayon::prelude::*;
 
+/// The architecture a model is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    /// Hyper-connected streams, an indexer on every attention block, and an
+    /// n-gram hash embedding.
+    Qwen4Exp,
+    /// One residual stream, each sub-layer behind an RMSNorm.
+    Qwen35Moe,
+}
+
+impl Arch {
+    pub const ALL: [Arch; 2] = [Arch::Qwen4Exp, Arch::Qwen35Moe];
+
+    /// `general.architecture`, and what a manifest calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::Qwen4Exp => "qwen4exp",
+            Arch::Qwen35Moe => "qwen35moe",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Arch> {
+        Arch::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    /// The checkpoint's version field.
+    pub fn kind(self) -> u32 {
+        match self {
+            Arch::Qwen4Exp => 2,
+            Arch::Qwen35Moe => 3,
+        }
+    }
+
+    pub fn of_kind(kind: u32) -> Option<Arch> {
+        Arch::ALL.into_iter().find(|a| a.kind() == kind)
+    }
+}
+
 /// Everything needed to build and train one model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub arch: Arch,
     pub vocab: usize,
     pub hidden: usize,
     /// The routed experts, how many each token uses, and their width.
@@ -78,9 +127,11 @@ pub struct Config {
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
-    /// `hyper_connection.count`: the residual's streams.
+    /// `hyper_connection.count`: the residual's streams; one for
+    /// `qwen35moe`.
     pub hc: usize,
-    /// `hyper_connection.low_rank`: the in-mix's inner width.
+    /// `hyper_connection.low_rank`: the in-mix's inner width; 0 for
+    /// `qwen35moe`, which has none.
     pub hc_rank: usize,
     pub context: usize,
     pub rope_base: f32,
@@ -103,7 +154,8 @@ pub struct Config {
     pub chunk: usize,
     /// The sparse-attention indexer: its heads, their width, how many
     /// positions a query attends past the incomplete block, and how many
-    /// positions one scored block covers (`attention.compress_ratios`).
+    /// positions one scored block covers (`attention.compress_ratios`). All
+    /// 0 for `qwen35moe`, which attends every earlier position.
     pub idx_heads: usize,
     pub idx_dim: usize,
     pub idx_top_k: usize,
@@ -148,18 +200,35 @@ impl Config {
     }
 
     /// The attention kernels' view of the shape.
-    fn attention(&self) -> model::Config {
-        model::Config {
-            vocab: self.vocab,
-            hidden: self.hidden,
-            ffn: self.expert_ffn,
-            layers: self.layers,
+    fn attention(&self) -> model::Heads {
+        model::Heads {
             heads: self.heads,
             kv_heads: self.kv_heads,
             head_dim: self.head_dim,
-            context: self.context,
-            rope_base: self.rope_base,
-            eps: self.eps,
+        }
+    }
+
+    /// The delta rule's output gate.
+    fn output_gate(&self) -> OutputGate {
+        match self.arch {
+            Arch::Qwen4Exp => OutputGate::Sigmoid,
+            Arch::Qwen35Moe => OutputGate::Silu,
+        }
+    }
+
+    /// The stages the in-mix and the out-mix are timed as, forward and
+    /// backward.
+    fn mix_stages(&self) -> [Stage; 2] {
+        match self.arch {
+            Arch::Qwen4Exp => [Stage::HcMix, Stage::HcMixBackward],
+            Arch::Qwen35Moe => [Stage::RmsNorm, Stage::RmsNormBackward],
+        }
+    }
+
+    fn combine_stages(&self) -> [Stage; 2] {
+        match self.arch {
+            Arch::Qwen4Exp => [Stage::HcCombine, Stage::HcCombineBackward],
+            Arch::Qwen35Moe => [Stage::Residual, Stage::ResidualBackward],
         }
     }
 
@@ -198,10 +267,11 @@ impl Size {
     }
 }
 
-/// The sizes a manifest names. Every `hidden`, expert width and shared
+/// The sizes a manifest names, of either architecture: `qwen35moe` takes
+/// the same widths, blocks and experts and has no streams or indexer. Every `hidden`, expert width and shared
 /// width is a multiple of 256, the K-quants' super-block. Each has three
-/// delta-rule blocks to one attention block, an indexer on every attention
-/// block, and the n-gram hash embedding on block 1.
+/// delta-rule blocks to one attention block; `qwen4exp` has an indexer on
+/// every attention block, and the n-gram hash embedding on block 1.
 ///
 /// `tiny` is the shape a first run on a machine wants. `smoke` is the one a
 /// change is measured on: grouped-query attention, value heads that share
@@ -284,10 +354,11 @@ const PLE_MULTIPLIERS: [u64; 3] = [
 const PLE_ROWS: [u64; 4] = [8191, 8209, 8219, 8221];
 
 impl Config {
-    /// The model of `size` over a vocabulary of `vocab` tokens, `eos` the
-    /// one that cuts the n-grams, attending `context` positions.
-    pub fn from_size(size: &Size, vocab: usize, eos: u32, context: usize) -> Self {
-        Config {
+    /// The `arch` model of `size` over a vocabulary of `vocab` tokens, `eos`
+    /// the one that cuts the n-grams, attending `context` positions.
+    pub fn from_size(arch: Arch, size: &Size, vocab: usize, eos: u32, context: usize) -> Self {
+        let cfg = Config {
+            arch,
             vocab,
             hidden: size.hidden,
             experts: size.experts,
@@ -325,6 +396,27 @@ impl Config {
                 sizes: PLE_ROWS.to_vec(),
                 eos,
             }),
+        };
+        match arch {
+            Arch::Qwen4Exp => cfg,
+            Arch::Qwen35Moe => cfg.single_stream(),
+        }
+    }
+
+    /// This model as `qwen35moe`: the same blocks on one plain residual,
+    /// without the indexer and the n-gram embedding.
+    fn single_stream(self) -> Self {
+        Config {
+            arch: Arch::Qwen35Moe,
+            hc: 1,
+            hc_rank: 0,
+            idx_heads: 0,
+            idx_dim: 0,
+            idx_top_k: 0,
+            ratio: 0,
+            idx_coef: 0.0,
+            ple: None,
+            ..self
         }
     }
 }
@@ -336,8 +428,10 @@ fn put(out: &mut impl std::io::Write, v: u64) -> anyhow::Result<()> {
 
 impl crate::train::Network for Model {
     type Config = Config;
-    const KIND: u32 = 2;
 
+    fn kind(cfg: &Config) -> u32 {
+        cfg.arch.kind()
+    }
     fn config(&self) -> &Config {
         &self.cfg
     }
@@ -431,8 +525,10 @@ impl crate::train::Network for Model {
         }
         Ok(())
     }
-    fn read_config(input: &mut impl std::io::Read) -> anyhow::Result<Config> {
+    fn read_config(kind: u32, input: &mut impl std::io::Read) -> anyhow::Result<Config> {
         use crate::train::{read_bytes, read_u64};
+        let arch = Arch::of_kind(kind)
+            .ok_or_else(|| anyhow::anyhow!("no model of kind {kind} is trained here"))?;
         let mut u = [0usize; 24];
         for v in u.iter_mut() {
             *v = read_u64(input)? as usize;
@@ -469,6 +565,7 @@ impl crate::train::Network for Model {
             }
         };
         Ok(Config {
+            arch,
             vocab: u[0],
             hidden: u[1],
             experts: u[2],
@@ -505,10 +602,18 @@ impl crate::train::Network for Model {
 /// One parameter tensor's place in the flat buffer, and its GGUF shape.
 pub use model::TensorSpec;
 
-/// A hyper-connection mixer's parameter offsets.
+/// What stands between the residual and a sub-layer: a norm over the
+/// streams, and the hyper-connection's mix of them when there is one.
 #[derive(Debug, Clone, Copy)]
 pub struct MixerOffsets {
     pub norm: usize,
+    /// `None` for a plain residual: the sub-layer reads the norm.
+    pub streams: Option<StreamOffsets>,
+}
+
+/// A hyper-connection mixer's projections.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamOffsets {
     pub down: usize,
     pub up: usize,
     /// `None` on the final collapse, which writes nothing back.
@@ -525,12 +630,17 @@ pub struct FullOffsets {
     pub wo: usize,
     pub q_norm: usize,
     pub k_norm: usize,
-    /// The indexer's projections, `[idx_heads · idx_dim, hidden]` and
-    /// `[idx_dim, hidden]`, and their norms.
-    pub idx_q: usize,
-    pub idx_k: usize,
-    pub idx_q_norm: usize,
-    pub idx_k_norm: usize,
+    pub indexer: Option<IndexerOffsets>,
+}
+
+/// The sparse-attention indexer's projections, `[idx_heads · idx_dim,
+/// hidden]` and `[idx_dim, hidden]`, and their norms.
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerOffsets {
+    pub q: usize,
+    pub k: usize,
+    pub q_norm: usize,
+    pub k_norm: usize,
 }
 
 /// A delta-rule block's token mixer.
@@ -562,8 +672,8 @@ pub enum TokenMixer {
 /// One block's parameter offsets.
 #[derive(Debug, Clone, Copy)]
 pub struct LayerOffsets {
-    pub hc_attn: MixerOffsets,
-    pub hc_ffn: MixerOffsets,
+    pub attn_mix: MixerOffsets,
+    pub ffn_mix: MixerOffsets,
     pub mixer: TokenMixer,
     pub moe: MoeOffsets,
     /// The n-gram hash embedding's own tensors, on its block.
@@ -711,15 +821,36 @@ impl Builder {
         offset
     }
 
-    /// A mixer's tensors: `{prefix}_norm`, `_down`, `_up` and, unless it is
-    /// the final collapse, `_inject`.
-    fn mixer(&mut self, cfg: &Config, prefix: &str, inject: bool) -> MixerOffsets {
+    /// The tensors in front of a sub-layer, or of the output projection
+    /// when `inject` is false. `plain` names a plain residual's norm; a
+    /// hyper-connection's are `{prefix}_norm`, `_down`, `_up` and
+    /// `_inject`.
+    fn mixer(
+        &mut self,
+        cfg: &Config,
+        block: &str,
+        prefix: &str,
+        plain: &str,
+        inject: bool,
+    ) -> MixerOffsets {
         let (w, r) = (cfg.wide(), cfg.hc_rank);
-        MixerOffsets {
-            norm: self.push(format!("{prefix}_norm.weight"), vec![w]),
-            down: self.push(format!("{prefix}_down.weight"), vec![w, r]),
-            up: self.push(format!("{prefix}_up.weight"), vec![r, w]),
-            inject: inject.then(|| self.push(format!("{prefix}_inject.weight"), vec![w, cfg.hc])),
+        match cfg.arch {
+            Arch::Qwen35Moe => MixerOffsets {
+                norm: self.push(format!("{block}{plain}.weight"), vec![w]),
+                streams: None,
+            },
+            Arch::Qwen4Exp => {
+                let mut p =
+                    |part: &str, dims| self.push(format!("{block}{prefix}_{part}.weight"), dims);
+                MixerOffsets {
+                    norm: p("norm", vec![w]),
+                    streams: Some(StreamOffsets {
+                        down: p("down", vec![w, r]),
+                        up: p("up", vec![r, w]),
+                        inject: inject.then(|| p("inject", vec![w, cfg.hc])),
+                    }),
+                }
+            }
         }
     }
 }
@@ -736,8 +867,9 @@ impl Layout {
         let tok_embd = b.push("token_embd.weight".into(), vec![h, cfg.vocab]);
         let mut layers = Vec::with_capacity(cfg.layers);
         for l in 0..cfg.layers {
-            let hc_attn = b.mixer(cfg, &format!("blk.{l}.hc_attn"), true);
-            let hc_ffn = b.mixer(cfg, &format!("blk.{l}.hc_ffn"), true);
+            let block = format!("blk.{l}.");
+            let attn_mix = b.mixer(cfg, &block, "hc_attn", "attn_norm", true);
+            let ffn_mix = b.mixer(cfg, &block, "hc_ffn", "post_attention_norm", true);
             let mut p = |suffix: &str, dims: Vec<usize>| b.push(format!("blk.{l}.{suffix}"), dims);
             let mixer = if cfg.is_full(l) {
                 TokenMixer::Full(FullOffsets {
@@ -747,13 +879,18 @@ impl Layout {
                     wo: p("attn_output.weight", vec![q, h]),
                     q_norm: p("attn_q_norm.weight", vec![cfg.head_dim]),
                     k_norm: p("attn_k_norm.weight", vec![cfg.head_dim]),
-                    idx_q: p(
-                        "indexer.q_proj.weight",
-                        vec![h, cfg.idx_heads * cfg.idx_dim],
-                    ),
-                    idx_k: p("indexer.k_proj.weight", vec![h, cfg.idx_dim]),
-                    idx_q_norm: p("indexer.q_norm.weight", vec![cfg.idx_dim]),
-                    idx_k_norm: p("indexer.k_norm.weight", vec![cfg.idx_dim]),
+                    indexer: match cfg.arch {
+                        Arch::Qwen35Moe => None,
+                        Arch::Qwen4Exp => Some(IndexerOffsets {
+                            q: p(
+                                "indexer.q_proj.weight",
+                                vec![h, cfg.idx_heads * cfg.idx_dim],
+                            ),
+                            k: p("indexer.k_proj.weight", vec![h, cfg.idx_dim]),
+                            q_norm: p("indexer.q_norm.weight", vec![cfg.idx_dim]),
+                            k_norm: p("indexer.k_norm.weight", vec![cfg.idx_dim]),
+                        }),
+                    },
                 })
             } else {
                 TokenMixer::Linear(LinearOffsets {
@@ -769,8 +906,8 @@ impl Layout {
                 })
             };
             layers.push(LayerOffsets {
-                hc_attn,
-                hc_ffn,
+                attn_mix,
+                ffn_mix,
                 mixer,
                 moe: MoeOffsets {
                     router: p("ffn_gate_inp.weight", vec![h, ne]),
@@ -795,7 +932,7 @@ impl Layout {
                 }),
             });
         }
-        let head = b.mixer(cfg, "output_hc", false);
+        let head = b.mixer(cfg, "", "output_hc", "output_norm", false);
         let output = b.push("output.weight".into(), vec![h, cfg.vocab]);
         let ple_table = cfg.ple.as_ref().map(|p| {
             b.push(
@@ -850,6 +987,32 @@ fn rope_partial(
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// What the delta rule's output gate makes of its projection: the engine's
+/// `OutputGate`.
+#[derive(Clone, Copy, PartialEq)]
+enum OutputGate {
+    Silu,
+    Sigmoid,
+}
+
+impl OutputGate {
+    fn value(self, z: f32) -> f32 {
+        match self {
+            OutputGate::Silu => silu(z),
+            OutputGate::Sigmoid => sigmoid(z),
+        }
+    }
+
+    /// The gradient `d` of the gate's value, carried to `z`.
+    fn through(self, d: f32, z: f32) -> f32 {
+        let s = sigmoid(z);
+        match self {
+            OutputGate::Silu => d * s * (1.0 + z * (1.0 - s)),
+            OutputGate::Sigmoid => d * s * (1.0 - s),
+        }
+    }
 }
 
 /// Columns of a norm's gain gradient summed by one task.
@@ -924,7 +1087,7 @@ struct DeltaCache {
     o_rms: Aligned,
     o_normed: Aligned,
     z: Aligned,
-    /// `[t, value_dim]` — `o_normed ⊙ sigmoid(z)`, what `ssm_out` reads.
+    /// `[t, value_dim]` — `o_normed ⊙ gate(z)`, what `ssm_out` reads.
     y: Aligned,
     /// Per value head, its state before each chunk, `[chunks, dim, dim]`.
     checkpoints: Vec<Aligned>,
@@ -1305,9 +1468,21 @@ impl Model {
     }
 
     /// The in-mix of `m` over `x` (`[t, wide]`): the one vector the
-    /// sub-layer reads, and the intermediates.
+    /// sub-layer reads, and the intermediates. For a plain residual that
+    /// vector is the RMSNorm of `x`.
     fn mix(&self, m: MixerOffsets, x: &[f32], t: usize) -> (Aligned, MixCache) {
         let cfg = &self.cfg;
+        let Some(o) = m.streams else {
+            let gamma = self.tensor(m.norm, cfg.hidden);
+            let (out, scales) = model::rmsnorm_forward(x, gamma, t, cfg.hidden, cfg.eps);
+            return (
+                out,
+                MixCache {
+                    scales,
+                    ..Default::default()
+                },
+            );
+        };
         let (h, hc, w, r) = (cfg.hidden, cfg.hc, cfg.wide(), cfg.hc_rank);
         let gamma = self.tensor(m.norm, w);
         let mut normed = Aligned::to_overwrite(t * w);
@@ -1326,7 +1501,7 @@ impl Model {
                 vector::map(out, [xs, g], |[v, g]| v * s * g);
             });
         let mut pre = Aligned::to_overwrite(t * r);
-        matmul(&mut pre, &normed, self.tensor(m.down, r * w), t, w, r);
+        matmul(&mut pre, &normed, self.tensor(o.down, r * w), t, w, r);
         let inv = 1.0 / hc as f32;
         let iv = V8::splat(inv);
         let mut low = Aligned::to_overwrite(t * r);
@@ -1337,7 +1512,7 @@ impl Model {
                 vector::map(low, [pre], |[p]| p * p.sigmoid());
             });
         let mut gate = Aligned::to_overwrite(t * w);
-        matmul(&mut gate, &low, self.tensor(m.up, w * r), t, r, w);
+        matmul(&mut gate, &low, self.tensor(o.up, w * r), t, r, w);
         gate.par_chunks_mut(w)
             .for_each(|row| vector::update(row, [], |v, []| v.sigmoid()));
         let mut out = Aligned::zeros(t * h);
@@ -1353,7 +1528,7 @@ impl Model {
             }
         });
         let mut inject = Aligned::zeros(0);
-        if let Some(inj) = m.inject {
+        if let Some(inj) = o.inject {
             inject = Aligned::to_overwrite(t * hc);
             matmul(&mut inject, &normed, self.tensor(inj, hc * w), t, w, hc);
         }
@@ -1386,6 +1561,20 @@ impl Model {
         t: usize,
     ) {
         let cfg = &self.cfg;
+        let Some(o) = m.streams else {
+            let h = cfg.hidden;
+            model::rmsnorm_backward(
+                dx,
+                grad_slice(grads, m.norm, h),
+                d_out,
+                x,
+                self.tensor(m.norm, h),
+                &c.scales,
+                t,
+                h,
+            );
+            return;
+        };
         let (h, hc, w, r) = (cfg.hidden, cfg.hc, cfg.wide(), cfg.hc_rank);
         let iv = V8::splat(1.0 / hc as f32);
         let one = V8::splat(1.0);
@@ -1411,9 +1600,9 @@ impl Model {
                 }
             });
         // gate = sigmoid(low · up).
-        matmul_add_dw(grad_slice(grads, m.up, w * r), &d_gate_pre, &c.low, t, r, w);
+        matmul_add_dw(grad_slice(grads, o.up, w * r), &d_gate_pre, &c.low, t, r, w);
         let mut d_low = Aligned::zeros(t * r);
-        matmul_add_dx(&mut d_low, &d_gate_pre, self.tensor(m.up, w * r), t, r, w);
+        matmul_add_dx(&mut d_low, &d_gate_pre, self.tensor(o.up, w * r), t, r, w);
         // low = silu(pre), pre = (normed · down) / hc.
         let mut d_pre = Aligned::to_overwrite(t * r);
         d_pre
@@ -1425,9 +1614,9 @@ impl Model {
                     dl * s * (one + p * (one - s)) * iv
                 });
             });
-        matmul_add_dw(grad_slice(grads, m.down, r * w), &d_pre, &c.normed, t, w, r);
-        matmul_add_dx(&mut d_normed, &d_pre, self.tensor(m.down, r * w), t, w, r);
-        if let (Some(inj), Some(d_inj)) = (m.inject, d_inject) {
+        matmul_add_dw(grad_slice(grads, o.down, r * w), &d_pre, &c.normed, t, w, r);
+        matmul_add_dx(&mut d_normed, &d_pre, self.tensor(o.down, r * w), t, w, r);
+        if let (Some(inj), Some(d_inj)) = (o.inject, d_inject) {
             matmul_add_dw(grad_slice(grads, inj, hc * w), d_inj, &c.normed, t, w, hc);
             matmul_add_dx(&mut d_normed, d_inj, self.tensor(inj, hc * w), t, w, hc);
         }
@@ -1482,10 +1671,16 @@ impl Model {
 
     /// The out-mix: `x` (`[t, wide]`) with `sub` (`[t, hidden]`) added into
     /// every stream with weight `2·sigmoid(inject / hc)`, written into a new
-    /// buffer in one pass.
+    /// buffer in one pass. A plain residual adds `sub` as it is.
     fn combined(&self, x: &[f32], sub: &[f32], inject: &[f32]) -> Aligned {
         let (h, hc, w) = (self.cfg.hidden, self.cfg.hc, self.cfg.wide());
         let mut out = Aligned::to_overwrite(x.len());
+        if self.cfg.arch == Arch::Qwen35Moe {
+            out.par_chunks_mut(h)
+                .zip(x.par_chunks(h).zip(sub.par_chunks(h)))
+                .for_each(|(row, (x, sub))| vector::map(row, [x, sub], |[o, v]| o + v));
+            return out;
+        }
         out.par_chunks_mut(w)
             .zip(x.par_chunks(w))
             .enumerate()
@@ -1505,7 +1700,7 @@ impl Model {
 
     /// The out-mix's backward: the gradients of the sub-layer's output and
     /// of the raw out-mix weights. The streams' own gradient passes through
-    /// unchanged.
+    /// unchanged, and is the sub-layer's own for a plain residual.
     fn combine_backward(
         &self,
         dx: &[f32],
@@ -1513,6 +1708,9 @@ impl Model {
         inject: &[f32],
         t: usize,
     ) -> (Aligned, Aligned) {
+        if self.cfg.arch == Arch::Qwen35Moe {
+            return (Aligned::from_slice(dx), Aligned::zeros(0));
+        }
         let (h, hc, w) = (self.cfg.hidden, self.cfg.hc, self.cfg.wide());
         let mut d_sub = Aligned::zeros(t * h);
         let mut d_inject = Aligned::to_overwrite(t * hc);
@@ -1576,9 +1774,12 @@ impl Model {
             cfg.rope_base,
             false,
         );
-        let (selection, idx_loss, indexer) = time(Stage::Indexer, || {
-            self.indexer_forward(o, x, &q_rope, &k_rope, t)
-        });
+        let (selection, idx_loss, indexer) = match o.indexer {
+            Some(io) => time(Stage::Indexer, || {
+                self.indexer_forward(io, x, &q_rope, &k_rope, t)
+            }),
+            None => Default::default(),
+        };
         let (ctx, sel_probs) = match &selection {
             None => (attention(&q_rope, &k_rope, &v, &shape, t), Vec::new()),
             Some(sel) => {
@@ -1650,9 +1851,11 @@ impl Model {
                 (cfg.heads, cfg.kv_heads, hd),
             ),
         };
-        time(Stage::IndexerBackward, || {
-            self.indexer_backward(o, x, &c.indexer, grads, t)
-        });
+        if let Some(io) = o.indexer {
+            time(Stage::IndexerBackward, || {
+                self.indexer_backward(io, x, &c.indexer, grads, t)
+            });
+        }
         rope_partial(&mut d_q, cfg.heads, hd, cfg.rope_dim, cfg.rope_base, true);
         rope_partial(
             &mut d_k,
@@ -1718,7 +1921,7 @@ impl Model {
     /// student.
     fn indexer_forward(
         &self,
-        o: FullOffsets,
+        o: IndexerOffsets,
         x: &[f32],
         q_rope: &[f32],
         k_rope: &[f32],
@@ -1727,7 +1930,7 @@ impl Model {
         let cfg = &self.cfg;
         let (h, d, nh, r) = (cfg.hidden, cfg.idx_dim, cfg.idx_heads, cfg.ratio);
         let mut keys = Aligned::to_overwrite(t * d);
-        matmul(&mut keys, x, self.tensor(o.idx_k, d * h), t, h, d);
+        matmul(&mut keys, x, self.tensor(o.k, d * h), t, h, d);
         let n_blocks = t / r;
         let mut pooled = Aligned::zeros(n_blocks * d);
         for b in 0..n_blocks {
@@ -1738,7 +1941,7 @@ impl Model {
             }
         }
         let (mut blocks, pooled_rms) =
-            model::rmsnorm_forward(&pooled, self.tensor(o.idx_k_norm, d), n_blocks, d, cfg.eps);
+            model::rmsnorm_forward(&pooled, self.tensor(o.k_norm, d), n_blocks, d, cfg.eps);
         for b in 0..n_blocks {
             rope_at(
                 &mut blocks[b * d..(b + 1) * d],
@@ -1750,16 +1953,9 @@ impl Model {
             );
         }
         let mut q_raw = Aligned::zeros(t * nh * d);
-        matmul(
-            &mut q_raw,
-            x,
-            self.tensor(o.idx_q, nh * d * h),
-            t,
-            h,
-            nh * d,
-        );
+        matmul(&mut q_raw, x, self.tensor(o.q, nh * d * h), t, h, nh * d);
         let (mut queries, q_rms) =
-            model::rmsnorm_forward(&q_raw, self.tensor(o.idx_q_norm, d), t * nh, d, cfg.eps);
+            model::rmsnorm_forward(&q_raw, self.tensor(o.q_norm, d), t * nh, d, cfg.eps);
         queries
             .par_chunks_mut(nh * d)
             .enumerate()
@@ -1870,7 +2066,7 @@ impl Model {
     /// The indexer loss's gradient, into the indexer's own weights.
     fn indexer_backward(
         &self,
-        o: FullOffsets,
+        o: IndexerOffsets,
         x: &[f32],
         c: &IndexerCache,
         grads: &mut [f32],
@@ -1934,16 +2130,16 @@ impl Model {
         let mut d_q_raw = Aligned::zeros(t * nh * d);
         model::rmsnorm_backward(
             &mut d_q_raw,
-            grad_slice(grads, o.idx_q_norm, d),
+            grad_slice(grads, o.q_norm, d),
             &d_queries,
             &c.q_raw,
-            self.tensor(o.idx_q_norm, d),
+            self.tensor(o.q_norm, d),
             &c.q_rms,
             t * nh,
             d,
         );
         matmul_add_dw(
-            grad_slice(grads, o.idx_q, nh * d * h),
+            grad_slice(grads, o.q, nh * d * h),
             &d_q_raw,
             x,
             t,
@@ -1963,10 +2159,10 @@ impl Model {
         let mut d_pooled = Aligned::zeros(n_blocks * d);
         model::rmsnorm_backward(
             &mut d_pooled,
-            grad_slice(grads, o.idx_k_norm, d),
+            grad_slice(grads, o.k_norm, d),
             &d_blocks,
             &c.pooled,
-            self.tensor(o.idx_k_norm, d),
+            self.tensor(o.k_norm, d),
             &c.pooled_rms,
             n_blocks,
             d,
@@ -1979,7 +2175,7 @@ impl Model {
                 }
             }
         }
-        matmul_add_dw(grad_slice(grads, o.idx_k, d * h), &d_keys, x, t, h, d);
+        matmul_add_dw(grad_slice(grads, o.k, d * h), &d_keys, x, t, h, d);
     }
 
     /// The n-gram hash embedding added into the streams `x` (`[t, wide]`):
@@ -2201,7 +2397,7 @@ impl Model {
     /// beta    = sigmoid(x · beta);  decay = exp(softplus(x · alpha + dt) · A)
     /// per value head, its state S [dim, dim] from zero:
     ///     S ← decay·S;  d ← beta·(v − kᵀS);  S ← S + k dᵀ;  o ← qᵀS
-    /// out     = (rmsnorm(o) per head · norm) ⊙ sigmoid(x · gate) · out
+    /// out     = (rmsnorm(o) per head · norm) ⊙ gate(x · gate) · out
     /// ```
     ///
     /// with `A = −exp(A_log)`, and value head `h` reading key head
@@ -2315,12 +2511,13 @@ impl Model {
         // The gated norm, per head, and the output projection.
         let (o_normed, o_rms) =
             model::rmsnorm_forward(&o_all, self.tensor(o.norm, dim), t * nv, dim, cfg.eps);
+        let gate = cfg.output_gate();
         let mut y = Aligned::to_overwrite(t * vd);
         y.par_chunks_mut(vd)
             .zip(o_normed.par_chunks(vd).zip(z.par_chunks(vd)))
             .for_each(|(y, (o_normed, z))| {
                 for ((yv, &n), &zv) in y.iter_mut().zip(o_normed).zip(z) {
-                    *yv = n * sigmoid(zv);
+                    *yv = n * gate.value(zv);
                 }
             });
         let mut out = Aligned::to_overwrite(t * h);
@@ -2370,6 +2567,7 @@ impl Model {
         let mut d_y = Aligned::zeros(t * vd);
         matmul_add_dx(&mut d_y, d_out, self.tensor(o.out, h * vd), t, vd, h);
         let mut d_normed = Aligned::to_overwrite(t * vd);
+        let gate = cfg.output_gate();
         let mut d_z = Aligned::to_overwrite(t * vd);
         d_normed
             .par_chunks_mut(vd)
@@ -2378,9 +2576,9 @@ impl Model {
             .for_each(|(i, (d_normed, d_z))| {
                 for e in 0..vd {
                     let at = i * vd + e;
-                    let s = sigmoid(c.z[at]);
+                    let s = gate.value(c.z[at]);
                     d_normed[e] = d_y[at] * s;
-                    d_z[e] = d_y[at] * c.o_normed[at] * s * (1.0 - s);
+                    d_z[e] = gate.through(d_y[at] * c.o_normed[at], c.z[at]);
                 }
             });
         let mut d_o = Aligned::zeros(t * vd);
@@ -3341,13 +3539,14 @@ impl Model {
     /// One block's forward, over the streams `x`.
     fn layer_forward(&self, l: usize, x: &[f32], tokens: &[u32], t: usize) -> LayerCache {
         let o = self.layout.layers[l];
+        let ([mix, _], [combine, _]) = (self.cfg.mix_stages(), self.cfg.combine_stages());
         // The n-gram embedding first, on its block.
         let ple = match (self.cfg.ple.as_ref(), o.ple) {
             (Some(p), Some(po)) => Some(time(Stage::Ple, || self.ple_forward(p, po, x, tokens))),
             _ => None,
         };
         let x: &[f32] = ple.as_ref().map_or(x, |c| &c.out);
-        let (attn_in, attn_mix) = time(Stage::HcMix, || self.mix(o.hc_attn, x, t));
+        let (attn_in, attn_mix) = time(mix, || self.mix(o.attn_mix, x, t));
         let (attn_out, mixer) = match o.mixer {
             TokenMixer::Full(f) => {
                 let (out, c) = time(Stage::FullAttention, || self.attn_forward(f, &attn_in, t));
@@ -3358,14 +3557,10 @@ impl Model {
                 (out, MixerCache::Linear(c))
             }
         };
-        let mid = time(Stage::HcCombine, || {
-            self.combined(x, &attn_out, &attn_mix.inject)
-        });
-        let (ffn_in, ffn_mix) = time(Stage::HcMix, || self.mix(o.hc_ffn, &mid, t));
+        let mid = time(combine, || self.combined(x, &attn_out, &attn_mix.inject));
+        let (ffn_in, ffn_mix) = time(mix, || self.mix(o.ffn_mix, &mid, t));
         let (ffn_out, moe) = time(Stage::Moe, || self.moe_forward(o.moe, &ffn_in, t));
-        let out = time(Stage::HcCombine, || {
-            self.combined(&mid, &ffn_out, &ffn_mix.inject)
-        });
+        let out = time(combine, || self.combined(&mid, &ffn_out, &ffn_mix.inject));
         LayerCache {
             ple,
             attn_mix,
@@ -3396,6 +3591,7 @@ impl Model {
     ) -> Aligned {
         let h = self.cfg.hidden;
         let o = self.layout.layers[l];
+        let ([_, mix], [_, combine]) = (self.cfg.mix_stages(), self.cfg.combine_stages());
         // The forward's own intermediates when they were kept, else the
         // same arithmetic again.
         let rebuilt;
@@ -3409,7 +3605,7 @@ impl Model {
         let x_in: &[f32] = c.ple.as_ref().map_or(x, |p| &p.out);
 
         // The feed-forward's out-mix and the feed-forward.
-        let (d_ffn_out, d_ffn_inject) = time(Stage::HcCombineBackward, || {
+        let (d_ffn_out, d_ffn_inject) = time(combine, || {
             self.combine_backward(dout, &c.ffn_out, &c.ffn_mix.inject, t)
         });
         let mut d_mid = Aligned::from_slice(dout);
@@ -3425,9 +3621,9 @@ impl Model {
                 t,
             )
         });
-        time(Stage::HcMixBackward, || {
+        time(mix, || {
             self.mix_backward(
-                o.hc_ffn,
+                o.ffn_mix,
                 &c.mid,
                 &c.ffn_mix,
                 &d_ffn_in,
@@ -3439,7 +3635,7 @@ impl Model {
         });
 
         // The token mixer's out-mix and the token mixer.
-        let (d_attn_out, d_attn_inject) = time(Stage::HcCombineBackward, || {
+        let (d_attn_out, d_attn_inject) = time(combine, || {
             self.combine_backward(&d_mid, &c.attn_out, &c.attn_mix.inject, t)
         });
         let mut dx = d_mid;
@@ -3457,9 +3653,9 @@ impl Model {
             }
             _ => unreachable!("a block's cache is of its own kind"),
         }
-        time(Stage::HcMixBackward, || {
+        time(mix, || {
             self.mix_backward(
-                o.hc_attn,
+                o.attn_mix,
                 x_in,
                 &c.attn_mix,
                 &d_attn_in,
@@ -3509,16 +3705,17 @@ impl Model {
         logits.to_vec()
     }
 
-    /// The architecture's metadata, as the engine reads it (`qwen4exp.*`).
+    /// The architecture's metadata, as the engine reads it (`qwen4exp.*` or
+    /// `qwen35moe.*`).
     pub fn file_metadata(&self) -> Vec<(String, orangu::gguf::GgufValue)> {
         use orangu::gguf::GgufValue as V;
         let cfg = &self.cfg;
-        let key = |k: &str| format!("qwen4exp.{k}");
+        let key = |k: &str| format!("{}.{k}", cfg.arch.name());
         let u = |v: usize| V::U32(v as u32);
         let mut m = vec![
             (
                 "general.architecture".to_string(),
-                V::String("qwen4exp".into()),
+                V::String(cfg.arch.name().into()),
             ),
             (key("block_count"), u(cfg.layers)),
             (key("context_length"), u(cfg.context)),
@@ -3550,20 +3747,24 @@ impl Model {
             (key("ssm.inner_size"), u(cfg.value_dim())),
             (key("full_attention_interval"), u(cfg.interval)),
             (key("rope.dimension_count"), u(cfg.rope_dim)),
-            (key("hyper_connection.count"), u(cfg.hc)),
-            (key("hyper_connection.low_rank"), u(cfg.hc_rank)),
-            (key("attention.indexer.head_count"), u(cfg.idx_heads)),
-            (key("attention.indexer.key_length"), u(cfg.idx_dim)),
-            (key("attention.indexer.top_k"), u(cfg.idx_top_k)),
-            (
-                key("attention.compress_ratios"),
-                V::Array(
-                    (0..cfg.layers)
-                        .map(|l| V::I32(if cfg.is_full(l) { cfg.ratio as i32 } else { 0 }))
-                        .collect(),
-                ),
-            ),
         ];
+        if cfg.arch == Arch::Qwen4Exp {
+            m.extend([
+                (key("hyper_connection.count"), u(cfg.hc)),
+                (key("hyper_connection.low_rank"), u(cfg.hc_rank)),
+                (key("attention.indexer.head_count"), u(cfg.idx_heads)),
+                (key("attention.indexer.key_length"), u(cfg.idx_dim)),
+                (key("attention.indexer.top_k"), u(cfg.idx_top_k)),
+                (
+                    key("attention.compress_ratios"),
+                    V::Array(
+                        (0..cfg.layers)
+                            .map(|l| V::I32(if cfg.is_full(l) { cfg.ratio as i32 } else { 0 }))
+                            .collect(),
+                    ),
+                ),
+            ]);
+        }
         if let Some(p) = &cfg.ple {
             let u64s = |v: &[u64]| V::Array(v.iter().map(|&x| V::U64(x)).collect());
             m.extend([
@@ -3636,6 +3837,7 @@ impl Model {
     ) -> Loss {
         let cfg = &self.cfg;
         let (t, h, hc, w) = (tokens.len(), cfg.hidden, cfg.hc, cfg.wide());
+        let [mix, mix_backward] = cfg.mix_stages();
         let embd = self.tensor(self.layout.tok_embd, cfg.vocab * h);
         // The streams start as `hc` copies of the token's embedding.
         let mut x = Aligned::zeros(t * w);
@@ -3661,7 +3863,7 @@ impl Model {
             x = std::mem::take(&mut c.out);
             kept.push(if grads.is_some() { Kept::new(c) } else { None });
         }
-        let (collapsed, head_mix) = time(Stage::HcMix, || self.mix(self.layout.head, &x, t));
+        let (collapsed, head_mix) = time(mix, || self.mix(self.layout.head, &x, t));
         let out_w = self.tensor(self.layout.output, cfg.vocab * h);
         let want = grads.is_some();
         let (logits, loss) = time(Stage::OutputHead, || {
@@ -3707,7 +3909,7 @@ impl Model {
             d_collapsed
         });
         let mut dx = Aligned::zeros(t * w);
-        time(Stage::HcMixBackward, || {
+        time(mix_backward, || {
             self.mix_backward(
                 self.layout.head,
                 &x,
@@ -4808,8 +5010,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`tiny`] as either architecture.
+    pub(crate) fn tiny_of(arch: Arch) -> Config {
+        match arch {
+            Arch::Qwen4Exp => tiny(),
+            Arch::Qwen35Moe => tiny().single_stream(),
+        }
+    }
+
     pub(crate) fn tiny() -> Config {
         Config {
+            arch: Arch::Qwen4Exp,
             vocab: 11,
             hidden: 8,
             experts: 4,
@@ -4853,48 +5064,50 @@ pub(crate) mod tests {
     /// Every tensor's largest gradient against a central difference.
     #[test]
     fn gradients_match_finite_differences() {
-        let mut model = Model::new(tiny(), 7);
-        // Every matrix at one moderate scale, the out-mix weights off zero:
-        // at initialization some paths are products of several small
-        // projections, too faint for a finite difference to see.
-        let mut rng = Rng::new(3);
-        for spec in model.layout.specs.clone() {
-            if spec.dims.len() == 2 {
-                for v in &mut model.params[spec.offset..spec.offset + spec.len()] {
-                    *v = rng.normal() * 0.5;
+        for arch in Arch::ALL {
+            let mut model = Model::new(tiny_of(arch), 7);
+            // Every matrix at one moderate scale, the out-mix weights off zero:
+            // at initialization some paths are products of several small
+            // projections, too faint for a finite difference to see.
+            let mut rng = Rng::new(3);
+            for spec in model.layout.specs.clone() {
+                if spec.dims.len() == 2 {
+                    for v in &mut model.params[spec.offset..spec.offset + spec.len()] {
+                        *v = rng.normal() * 0.5;
+                    }
                 }
             }
-        }
-        let tokens: Vec<u32> = vec![1, 5, 2, 9, 4, 4, 7, 3];
-        let targets: Vec<u32> = vec![5, 2, 9, 4, 4, 7, 3, 1];
-        let mut grads = Aligned::zeros(model.layout.total);
-        model.forward_backward(&tokens, &targets, Some(&mut grads));
-        for spec in model.layout.specs.clone() {
-            let (at, analytic) = (spec.offset..spec.offset + spec.len())
-                .map(|i| (i, grads[i]))
-                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-                .unwrap();
-            assert!(
-                analytic.abs() > 1e-6,
-                "{} is not connected to the loss",
-                spec.name
-            );
-            let eps = 1e-3f32;
-            let original = model.params[at];
-            model.params[at] = original + eps;
-            let up = along(&spec.name, model.forward_backward(&tokens, &targets, None));
-            model.params[at] = original - eps;
-            let down = along(&spec.name, model.forward_backward(&tokens, &targets, None));
-            model.params[at] = original;
-            let numeric = (up - down) / (2.0 * eps);
-            let noise = f32::EPSILON * up.abs().max(1.0) / eps;
-            let difference = (numeric - analytic).abs();
-            assert!(
-                difference <= noise + 1e-2 * analytic.abs(),
-                "{}[{}]: analytic {analytic}, numeric {numeric}",
-                spec.name,
-                at - spec.offset
-            );
+            let tokens: Vec<u32> = vec![1, 5, 2, 9, 4, 4, 7, 3];
+            let targets: Vec<u32> = vec![5, 2, 9, 4, 4, 7, 3, 1];
+            let mut grads = Aligned::zeros(model.layout.total);
+            model.forward_backward(&tokens, &targets, Some(&mut grads));
+            for spec in model.layout.specs.clone() {
+                let (at, analytic) = (spec.offset..spec.offset + spec.len())
+                    .map(|i| (i, grads[i]))
+                    .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .unwrap();
+                assert!(
+                    analytic.abs() > 1e-6,
+                    "{} is not connected to the loss",
+                    spec.name
+                );
+                let eps = 1e-3f32;
+                let original = model.params[at];
+                model.params[at] = original + eps;
+                let up = along(&spec.name, model.forward_backward(&tokens, &targets, None));
+                model.params[at] = original - eps;
+                let down = along(&spec.name, model.forward_backward(&tokens, &targets, None));
+                model.params[at] = original;
+                let numeric = (up - down) / (2.0 * eps);
+                let noise = f32::EPSILON * up.abs().max(1.0) / eps;
+                let difference = (numeric - analytic).abs();
+                assert!(
+                    difference <= noise + 1e-2 * analytic.abs(),
+                    "{}[{}]: analytic {analytic}, numeric {numeric}",
+                    spec.name,
+                    at - spec.offset
+                );
+            }
         }
     }
 
@@ -4956,49 +5169,51 @@ pub(crate) mod tests {
     /// included — gives the processor's loss and gradients, to rounding.
     #[test]
     fn the_card_trains_what_the_processor_trains() {
-        if accel::card().is_none() {
-            println!("no card; skipping");
-            return;
-        }
-        let model = Model::new(
-            Config {
-                experts_used: 4,
-                ..tiny()
-            },
-            17,
-        );
-        let vocab = model.cfg.vocab as u32;
-        let tokens: Vec<u32> = (0..40).map(|i| (i * 7) % vocab).collect();
-        let targets: Vec<u32> = tokens.iter().map(|t| (t + 1) % vocab).collect();
-        let on = |name: &'static str| {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(4)
-                .thread_name(move |i| format!("{name}-{i}"))
-                .build()
-                .unwrap();
-            pool.install(|| {
-                let mut g = Aligned::zeros(model.layout.total);
-                let loss = model.forward_backward(&tokens, &targets, Some(&mut g));
-                (loss.objective(), g.to_vec())
-            })
-        };
-        let (cpu_loss, cpu) = on(accel::FORCE_CPU);
-        let (card_loss, card) = on(accel::FORCE_CARD);
-        assert!(
-            (cpu_loss - card_loss).abs() <= 1e-4 * cpu_loss.abs(),
-            "{cpu_loss} vs {card_loss}"
-        );
-        let scale = cpu.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        for spec in &model.layout.specs {
-            for at in spec.offset..spec.offset + spec.len() {
-                assert!(
-                    (cpu[at] - card[at]).abs() <= 1e-3 * scale,
-                    "{}[{}]: processor {}, card {}",
-                    spec.name,
-                    at - spec.offset,
-                    cpu[at],
-                    card[at]
-                );
+        for arch in Arch::ALL {
+            if accel::card().is_none() {
+                println!("no card; skipping");
+                return;
+            }
+            let model = Model::new(
+                Config {
+                    experts_used: 4,
+                    ..tiny_of(arch)
+                },
+                17,
+            );
+            let vocab = model.cfg.vocab as u32;
+            let tokens: Vec<u32> = (0..40).map(|i| (i * 7) % vocab).collect();
+            let targets: Vec<u32> = tokens.iter().map(|t| (t + 1) % vocab).collect();
+            let on = |name: &'static str| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .thread_name(move |i| format!("{name}-{i}"))
+                    .build()
+                    .unwrap();
+                pool.install(|| {
+                    let mut g = Aligned::zeros(model.layout.total);
+                    let loss = model.forward_backward(&tokens, &targets, Some(&mut g));
+                    (loss.objective(), g.to_vec())
+                })
+            };
+            let (cpu_loss, cpu) = on(accel::FORCE_CPU);
+            let (card_loss, card) = on(accel::FORCE_CARD);
+            assert!(
+                (cpu_loss - card_loss).abs() <= 1e-4 * cpu_loss.abs(),
+                "{cpu_loss} vs {card_loss}"
+            );
+            let scale = cpu.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for spec in &model.layout.specs {
+                for at in spec.offset..spec.offset + spec.len() {
+                    assert!(
+                        (cpu[at] - card[at]).abs() <= 1e-3 * scale,
+                        "{}[{}]: processor {}, card {}",
+                        spec.name,
+                        at - spec.offset,
+                        cpu[at],
+                        card[at]
+                    );
+                }
             }
         }
     }
@@ -5007,65 +5222,69 @@ pub(crate) mod tests {
     /// for bit.
     #[test]
     fn kept_intermediates_change_nothing() {
-        use std::sync::atomic::Ordering::Relaxed;
-        let tokens: Vec<u32> = vec![1, 5, 2, 9, 4, 4, 7, 3, 2, 8];
-        let targets: Vec<u32> = vec![5, 2, 9, 4, 4, 7, 3, 2, 8, 1];
-        let model = Model::new(tiny(), 11);
-        let grads = || {
-            let mut g = Aligned::zeros(model.layout.total);
-            let loss = model
-                .forward_backward(&tokens, &targets, Some(&mut g))
-                .objective();
-            (loss, g.to_vec())
-        };
-        let kept = grads();
-        // A budget already spent keeps nothing.
-        KEPT_BYTES.fetch_add(usize::MAX / 2, Relaxed);
-        let recomputed = grads();
-        KEPT_BYTES.fetch_sub(usize::MAX / 2, Relaxed);
-        assert_eq!(kept, recomputed);
+        for arch in Arch::ALL {
+            use std::sync::atomic::Ordering::Relaxed;
+            let tokens: Vec<u32> = vec![1, 5, 2, 9, 4, 4, 7, 3, 2, 8];
+            let targets: Vec<u32> = vec![5, 2, 9, 4, 4, 7, 3, 2, 8, 1];
+            let model = Model::new(tiny_of(arch), 11);
+            let grads = || {
+                let mut g = Aligned::zeros(model.layout.total);
+                let loss = model
+                    .forward_backward(&tokens, &targets, Some(&mut g))
+                    .objective();
+                (loss, g.to_vec())
+            };
+            let kept = grads();
+            // A budget already spent keeps nothing.
+            KEPT_BYTES.fetch_add(usize::MAX / 2, Relaxed);
+            let recomputed = grads();
+            KEPT_BYTES.fetch_sub(usize::MAX / 2, Relaxed);
+            assert_eq!(kept, recomputed);
+        }
     }
 
     /// Every element of the delta rule's own parameters against a central
     /// difference, not just each tensor's largest.
     #[test]
     fn every_delta_rule_parameter_has_its_gradient() {
-        // Every token uses every expert: a finite difference must not move
-        // a token from one expert to another, which is a jump, not a slope.
-        let cfg = Config {
-            experts_used: 4,
-            ..tiny()
-        };
-        let mut model = Model::new(cfg, 9);
-        let tokens: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
-        let targets: Vec<u32> = vec![1, 4, 1, 5, 9, 2, 6, 5];
-        let mut grads = Aligned::zeros(model.layout.total);
-        model.forward_backward(&tokens, &targets, Some(&mut grads));
-        for spec in model.layout.specs.clone() {
-            let n = spec.name.as_str();
-            if !(n.ends_with("ssm_a_log")
-                || n.ends_with("ssm_dt.bias")
-                || n.ends_with("ssm_conv1d.weight")
-                || n.ends_with("ssm_norm.weight"))
-            {
-                continue;
-            }
-            for at in spec.offset..spec.offset + spec.len() {
-                let eps = 1e-3f32;
-                let original = model.params[at];
-                model.params[at] = original + eps;
-                let up = along(&spec.name, model.forward_backward(&tokens, &targets, None));
-                model.params[at] = original - eps;
-                let down = along(&spec.name, model.forward_backward(&tokens, &targets, None));
-                model.params[at] = original;
-                let numeric = (up - down) / (2.0 * eps);
-                let noise = f32::EPSILON * up.abs().max(1.0) / eps;
-                assert!(
-                    (numeric - grads[at]).abs() <= noise + 1e-2 * grads[at].abs(),
-                    "{n}[{}]: analytic {}, numeric {numeric}",
-                    at - spec.offset,
-                    grads[at]
-                );
+        for arch in Arch::ALL {
+            // Every token uses every expert: a finite difference must not move
+            // a token from one expert to another, which is a jump, not a slope.
+            let cfg = Config {
+                experts_used: 4,
+                ..tiny_of(arch)
+            };
+            let mut model = Model::new(cfg, 9);
+            let tokens: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
+            let targets: Vec<u32> = vec![1, 4, 1, 5, 9, 2, 6, 5];
+            let mut grads = Aligned::zeros(model.layout.total);
+            model.forward_backward(&tokens, &targets, Some(&mut grads));
+            for spec in model.layout.specs.clone() {
+                let n = spec.name.as_str();
+                if !(n.ends_with("ssm_a_log")
+                    || n.ends_with("ssm_dt.bias")
+                    || n.ends_with("ssm_conv1d.weight")
+                    || n.ends_with("ssm_norm.weight"))
+                {
+                    continue;
+                }
+                for at in spec.offset..spec.offset + spec.len() {
+                    let eps = 1e-3f32;
+                    let original = model.params[at];
+                    model.params[at] = original + eps;
+                    let up = along(&spec.name, model.forward_backward(&tokens, &targets, None));
+                    model.params[at] = original - eps;
+                    let down = along(&spec.name, model.forward_backward(&tokens, &targets, None));
+                    model.params[at] = original;
+                    let numeric = (up - down) / (2.0 * eps);
+                    let noise = f32::EPSILON * up.abs().max(1.0) / eps;
+                    assert!(
+                        (numeric - grads[at]).abs() <= noise + 1e-2 * grads[at].abs(),
+                        "{n}[{}]: analytic {}, numeric {numeric}",
+                        at - spec.offset,
+                        grads[at]
+                    );
+                }
             }
         }
     }
@@ -5257,37 +5476,39 @@ pub(crate) mod tests {
     /// every expert, so a difference cannot move a token between experts.
     #[test]
     fn every_routing_parameter_has_its_gradient() {
-        let cfg = Config {
-            experts_used: 4,
-            aux_coef: 0.5,
-            ..tiny()
-        };
-        let mut model = Model::new(cfg, 13);
-        let tokens: Vec<u32> = vec![2, 7, 1, 8, 2, 8, 1, 8];
-        let targets: Vec<u32> = vec![7, 1, 8, 2, 8, 1, 8, 2];
-        let mut grads = Aligned::zeros(model.layout.total);
-        model.forward_backward(&tokens, &targets, Some(&mut grads));
-        for spec in model.layout.specs.clone() {
-            let n = spec.name.as_str();
-            if !(n.contains("ffn_gate_inp") || n.contains("_exps") || n.contains("_shexp")) {
-                continue;
-            }
-            for at in (spec.offset..spec.offset + spec.len()).step_by(7) {
-                let eps = 1e-3f32;
-                let original = model.params[at];
-                model.params[at] = original + eps;
-                let up = along(&spec.name, model.forward_backward(&tokens, &targets, None));
-                model.params[at] = original - eps;
-                let down = along(&spec.name, model.forward_backward(&tokens, &targets, None));
-                model.params[at] = original;
-                let numeric = (up - down) / (2.0 * eps);
-                let noise = f32::EPSILON * up.abs().max(1.0) / eps;
-                assert!(
-                    (numeric - grads[at]).abs() <= noise + 1e-2 * grads[at].abs(),
-                    "{n}[{}]: analytic {}, numeric {numeric}",
-                    at - spec.offset,
-                    grads[at]
-                );
+        for arch in Arch::ALL {
+            let cfg = Config {
+                experts_used: 4,
+                aux_coef: 0.5,
+                ..tiny_of(arch)
+            };
+            let mut model = Model::new(cfg, 13);
+            let tokens: Vec<u32> = vec![2, 7, 1, 8, 2, 8, 1, 8];
+            let targets: Vec<u32> = vec![7, 1, 8, 2, 8, 1, 8, 2];
+            let mut grads = Aligned::zeros(model.layout.total);
+            model.forward_backward(&tokens, &targets, Some(&mut grads));
+            for spec in model.layout.specs.clone() {
+                let n = spec.name.as_str();
+                if !(n.contains("ffn_gate_inp") || n.contains("_exps") || n.contains("_shexp")) {
+                    continue;
+                }
+                for at in (spec.offset..spec.offset + spec.len()).step_by(7) {
+                    let eps = 1e-3f32;
+                    let original = model.params[at];
+                    model.params[at] = original + eps;
+                    let up = along(&spec.name, model.forward_backward(&tokens, &targets, None));
+                    model.params[at] = original - eps;
+                    let down = along(&spec.name, model.forward_backward(&tokens, &targets, None));
+                    model.params[at] = original;
+                    let numeric = (up - down) / (2.0 * eps);
+                    let noise = f32::EPSILON * up.abs().max(1.0) / eps;
+                    assert!(
+                        (numeric - grads[at]).abs() <= noise + 1e-2 * grads[at].abs(),
+                        "{n}[{}]: analytic {}, numeric {numeric}",
+                        at - spec.offset,
+                        grads[at]
+                    );
+                }
             }
         }
     }
@@ -5543,102 +5764,194 @@ pub(crate) mod tests {
     /// indexer choosing what attention reads.
     #[test]
     fn the_engine_serves_what_was_trained() {
-        for top_k in [8, 2] {
-            let mut model = Model::new(
-                Config {
-                    idx_top_k: top_k,
-                    ..tiny()
-                },
-                41,
-            );
-            let tokens: Vec<u32> = vec![1, 2, 3, 1, 2, 3, 10, 4, 5, 6];
-            let targets: Vec<u32> = tokens[1..].iter().copied().chain([1]).collect();
-            for _ in 0..30 {
-                let mut grads = Aligned::zeros(model.layout.total);
-                model.forward_backward(&tokens, &targets, Some(&mut grads));
-                for (p, g) in model.params.iter_mut().zip(grads.iter()) {
-                    *p -= 0.3 * g;
+        for arch in Arch::ALL {
+            for top_k in [8, 2] {
+                let mut model = Model::new(
+                    Config {
+                        idx_top_k: top_k,
+                        ..tiny_of(arch)
+                    },
+                    41,
+                );
+                let tokens: Vec<u32> = vec![1, 2, 3, 1, 2, 3, 10, 4, 5, 6];
+                let targets: Vec<u32> = tokens[1..].iter().copied().chain([1]).collect();
+                for _ in 0..30 {
+                    let mut grads = Aligned::zeros(model.layout.total);
+                    model.forward_backward(&tokens, &targets, Some(&mut grads));
+                    for (p, g) in model.params.iter_mut().zip(grads.iter()) {
+                        *p -= 0.3 * g;
+                    }
                 }
-            }
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("q4.gguf");
-            write_f32(&model, &path);
-            let loaded = orangu::engine::loader::LoadedModel::open(&path).unwrap();
-            let backend: std::sync::Arc<dyn orangu::engine::backend::Backend> =
-                std::sync::Arc::new(orangu::engine::backend::CpuBackend);
-            let served = orangu::engine::build::model(&loaded, &backend).unwrap();
-            let mut cache = served.new_kv_cache(64);
-            let theirs = served
-                .forward_all_logits(&mut cache, &tokens, 0, 0)
-                .unwrap();
-            let ours = model.logits(&tokens);
-            let v = model.cfg.vocab;
-            assert_eq!(theirs.len(), tokens.len());
-            assert!(theirs.iter().all(|r| r.len() == v));
-            // Not a model that answers the same whatever it was trained to.
-            let fresh = Model::new(
-                Config {
-                    idx_top_k: top_k,
-                    ..tiny()
-                },
-                41,
-            )
-            .logits(&tokens);
-            assert!(fresh.iter().zip(&ours).any(|(a, b)| (a - b).abs() > 1e-2));
-            for (i, row) in theirs.iter().enumerate() {
-                for (j, (&a, &b)) in row.iter().zip(&ours[i * v..(i + 1) * v]).enumerate() {
-                    assert!(
-                        (a - b).abs() < 1e-3 * (1.0 + b.abs()),
-                        "top_k {top_k}, position {i}, logit {j}: engine {a}, trainer {b}"
-                    );
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("q4.gguf");
+                write_f32(&model, &path);
+                let loaded = orangu::engine::loader::LoadedModel::open(&path).unwrap();
+                let backend: std::sync::Arc<dyn orangu::engine::backend::Backend> =
+                    std::sync::Arc::new(orangu::engine::backend::CpuBackend);
+                let served = orangu::engine::build::model(&loaded, &backend).unwrap();
+                let mut cache = served.new_kv_cache(64);
+                let theirs = served
+                    .forward_all_logits(&mut cache, &tokens, 0, 0)
+                    .unwrap();
+                let ours = model.logits(&tokens);
+                let v = model.cfg.vocab;
+                assert_eq!(theirs.len(), tokens.len());
+                assert!(theirs.iter().all(|r| r.len() == v));
+                // Not a model that answers the same whatever it was trained to.
+                let fresh = Model::new(
+                    Config {
+                        idx_top_k: top_k,
+                        ..tiny_of(arch)
+                    },
+                    41,
+                )
+                .logits(&tokens);
+                assert!(fresh.iter().zip(&ours).any(|(a, b)| (a - b).abs() > 1e-2));
+                for (i, row) in theirs.iter().enumerate() {
+                    for (j, (&a, &b)) in row.iter().zip(&ours[i * v..(i + 1) * v]).enumerate() {
+                        assert!(
+                            (a - b).abs() < 1e-3 * (1.0 + b.abs()),
+                            "{} top_k {top_k}, position {i}, logit {j}: engine {a}, trainer {b}",
+                            arch.name()
+                        );
+                    }
                 }
             }
         }
     }
 
     /// A checkpoint gives back the model it was written from, the n-gram
-    /// hash included, and a dense model's loader refuses it by name.
+    /// hash included, and is refused by name by a run of another
+    /// architecture.
     #[test]
     fn a_checkpoint_round_trips() {
+        use crate::train::{Optimizer, load, peek, save};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint.bin");
-        let cfg = tiny();
-        let model = Model::new(cfg.clone(), 9);
-        let optimizer = crate::train::Optimizer::new(model.layout.total);
-        crate::train::save(&path, &model, &optimizer, 3).unwrap();
-        assert_eq!(crate::train::peek(&path).unwrap(), 3);
-        let (back, _, step) = crate::train::load::<Model>(&path, &cfg).unwrap();
-        assert_eq!(step, 3);
-        assert_eq!(back.cfg, cfg);
-        assert_eq!(&back.params[..], &model.params[..]);
-        let dense = crate::model::Config {
-            vocab: 1,
-            hidden: 1,
-            ffn: 1,
-            layers: 1,
-            heads: 1,
-            kv_heads: 1,
-            head_dim: 1,
-            context: 1,
-            rope_base: 1.0,
-            eps: 1.0,
-        };
-        let err = crate::train::load::<crate::model::Model>(&path, &dense)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("qwen4exp"), "{err}");
+        let refusal = |cfg: &Config| load::<Model>(&path, cfg).err().unwrap().to_string();
+        for (arch, other) in [
+            (Arch::Qwen4Exp, Arch::Qwen35Moe),
+            (Arch::Qwen35Moe, Arch::Qwen4Exp),
+        ] {
+            let cfg = tiny_of(arch);
+            let model = Model::new(cfg.clone(), 9);
+            let optimizer = Optimizer::new(model.layout.total);
+            save(&path, &model, &optimizer, 3).unwrap();
+            assert_eq!(peek(&path).unwrap(), 3);
+            let (back, _, step) = load::<Model>(&path, &cfg).unwrap();
+            assert_eq!(step, 3);
+            assert_eq!(back.cfg, cfg);
+            assert_eq!(&back.params[..], &model.params[..]);
+            let err = refusal(&tiny_of(other));
+            assert!(
+                err.contains(&format!("holds a {} model", arch.name()))
+                    && err.contains(&format!("trains a {} one", other.name())),
+                "{err}"
+            );
+        }
+        // A kind that is not trained here is refused by its name.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let err = refusal(&tiny());
+        assert!(err.contains("holds a qwen3 model"), "{err}");
+    }
+
+    /// The tensors of a `qwen35moe` file are the ones its reader asks for:
+    /// the norms of a plain residual, and none of the streams', the
+    /// indexer's or the n-gram embedding's.
+    #[test]
+    fn a_single_stream_model_has_its_own_tensors() {
+        let model = Model::new(tiny_of(Arch::Qwen35Moe), 1);
+        let names: Vec<String> = model.file_specs().into_iter().map(|(n, _)| n).collect();
+        for name in [
+            "output_norm.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.post_attention_norm.weight",
+            "blk.1.attn_norm.weight",
+            "blk.1.post_attention_norm.weight",
+        ] {
+            assert!(names.iter().any(|n| n == name), "missing {name}");
+        }
+        for part in ["hc_", "output_hc", "indexer.", "ple_", "per_layer"] {
+            assert!(!names.iter().any(|n| n.contains(part)), "{part}: {names:?}");
+        }
+        for (key, _) in model.file_metadata() {
+            assert!(
+                key == "general.architecture" || key.starts_with("qwen35moe."),
+                "{key}"
+            );
+            for part in [
+                "hyper_connection",
+                "indexer",
+                "compress",
+                "ple",
+                "per_layer",
+            ] {
+                assert!(!key.contains(part), "{key}");
+            }
+        }
+    }
+
+    /// Every parameter is in exactly one tensor.
+    #[test]
+    fn the_layout_covers_every_parameter_exactly_once() {
+        for arch in Arch::ALL {
+            let layout = Layout::new(&tiny_of(arch));
+            let mut at = 0;
+            for spec in &layout.specs {
+                assert_eq!(spec.offset, at, "{}", spec.name);
+                at += spec.len();
+            }
+            assert_eq!(at, layout.total);
+        }
+    }
+
+    /// A later token changes no earlier position's logits.
+    #[test]
+    fn a_position_reads_no_later_token() {
+        for arch in Arch::ALL {
+            let model = Model::new(tiny_of(arch), 3);
+            let a: Vec<u32> = vec![1, 2, 3, 4, 5, 6];
+            let mut b = a.clone();
+            b[4] = 9;
+            let (la, lb) = (model.logits(&a), model.logits(&b));
+            let at = 4 * model.cfg.vocab;
+            assert_eq!(la[..at], lb[..at]);
+            assert_ne!(la[at..], lb[at..]);
+        }
+    }
+
+    /// An untrained model's loss is the uniform distribution's, within the
+    /// slack its initialization leaves.
+    #[test]
+    fn an_untrained_model_starts_near_uniform_loss() {
+        for arch in Arch::ALL {
+            let model = Model::new(tiny_of(arch), 11);
+            let tokens: Vec<u32> = (0..16).map(|i| (i * 7 % 11) as u32).collect();
+            let targets: Vec<u32> = (0..16).map(|i| ((i + 1) * 7 % 11) as u32).collect();
+            let loss = model.forward_backward(&tokens, &targets, None).ce;
+            let uniform = (model.cfg.vocab as f32).ln();
+            assert!((loss - uniform).abs() < 0.5, "{loss} against {uniform}");
+        }
     }
 
     /// Every size builds, and is the size its name says.
     #[test]
     fn the_sizes_are_what_they_say() {
-        for size in SIZES {
-            let cfg = Config::from_size(size, 32768, 0, 8192);
-            let p = cfg.parameters();
-            println!("{}: {p}", size.key);
-            if size.key == "1b" {
-                assert!((0.7e9..1.5e9).contains(&(p as f64)), "1b is {p}");
+        for arch in Arch::ALL {
+            for size in SIZES {
+                let cfg = Config::from_size(arch, size, 32768, 0, 8192);
+                let p = cfg.parameters();
+                println!("{} {}: {p}", arch.name(), size.key);
+                if size.key == "1b" {
+                    assert!((0.7e9..1.5e9).contains(&(p as f64)), "1b is {p}");
+                }
+                assert_eq!(cfg.heads % cfg.kv_heads, 0, "{}", size.key);
+                // A row length 256 does not divide cannot be a K-quant.
+                for width in [cfg.hidden, cfg.expert_ffn, cfg.shared_ffn] {
+                    assert_eq!(width % 256, 0, "{}: {width}", size.key);
+                }
             }
         }
     }
@@ -5658,18 +5971,20 @@ pub(crate) mod tests {
     /// Training lowers the loss on a repeating sequence.
     #[test]
     fn a_tiny_model_learns_a_repeating_sequence() {
-        let mut model = Model::new(tiny(), 5);
-        let tokens: Vec<u32> = (0..16).map(|i| (i % 4) as u32 + 1).collect();
-        let targets: Vec<u32> = tokens[1..].iter().copied().chain([1]).collect();
-        let first = model.forward_backward(&tokens, &targets, None).ce;
-        for _ in 0..200 {
-            let mut grads = Aligned::zeros(model.layout.total);
-            model.forward_backward(&tokens, &targets, Some(&mut grads));
-            for (p, g) in model.params.iter_mut().zip(grads.iter()) {
-                *p -= 0.5 * g;
+        for arch in Arch::ALL {
+            let mut model = Model::new(tiny_of(arch), 5);
+            let tokens: Vec<u32> = (0..16).map(|i| (i % 4) as u32 + 1).collect();
+            let targets: Vec<u32> = tokens[1..].iter().copied().chain([1]).collect();
+            let first = model.forward_backward(&tokens, &targets, None).ce;
+            for _ in 0..200 {
+                let mut grads = Aligned::zeros(model.layout.total);
+                model.forward_backward(&tokens, &targets, Some(&mut grads));
+                for (p, g) in model.params.iter_mut().zip(grads.iter()) {
+                    *p -= 0.5 * g;
+                }
             }
+            let last = model.forward_backward(&tokens, &targets, None).ce;
+            assert!(last < first * 0.5, "loss {first} -> {last}");
         }
-        let last = model.forward_backward(&tokens, &targets, None).ce;
-        assert!(last < first * 0.5, "loss {first} -> {last}");
     }
 }

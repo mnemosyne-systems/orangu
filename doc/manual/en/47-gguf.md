@@ -146,7 +146,7 @@ every other field has a default:
 }
 ```
 
-That trains a 2B model at a 256k context and writes it as BF16. The full
+That trains a 1B model at a 256k context and writes it as BF16. The full
 form says everything out loud:
 
 ```json
@@ -190,8 +190,8 @@ outcome than a parse failure.
 
 | Field | Default | Meaning |
 |:---|:---|:---|
-| `architecture` | `qwen4exp` | `qwen4exp` or `qwen3`; see [Sizes](#sizes) |
-| `training_size` | `1b` | One of the architecture's sizes: `tiny`, `smoke`, `1b`, and for `qwen3` also `0.5b` and `2b` |
+| `architecture` | `qwen4exp` | `qwen4exp` or `qwen35moe`; see [Sizes](#sizes) |
+| `training_size` | `1b` | `tiny`, `smoke` or `1b`, for either architecture |
 | `context_size` | `256k` | The context length the model declares. Accepts `8192`, `8k`, `1M` |
 | `quantization` | `bf16` | The weight format written |
 | `calibration` | *(none)* | A text the trained model reads before it is written, measuring the importance matrix the weights are fitted to; required by the formats below three bits |
@@ -520,6 +520,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | Option | What it does |
 |:---|:---|
 | `-m`, `--model` | Convert this file, listed model, checkpoint directory or Hugging Face repository instead of training |
+| `-a`, `--architecture` | Override the manifest's architecture for this run: `qwen4exp` or `qwen35moe` |
 | `-ts`, `--training-size` | Override the manifest's size for this run |
 | `-q`, `--quantization` | Override the weight format written |
 | `-cs`, `--context-size` | Override the declared context length |
@@ -546,10 +547,11 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--perplexity TEXT` | Print the perplexity of the `-m` model over the text, divided over the channel's gguf nodes when there are any |
 | `-s`, `--shell-completions` | Print the shell completion script and exit |
 
-The four overrides exist for the one-off — trying `smoke` before committing
+The five overrides exist for the one-off — trying `smoke` before committing
 to `1b`, or writing a second quantization of a model you already have.
 Anything you want to keep belongs in the manifest, where the next run will
-still find it. `-ts` and `-cs` are two letters behind a single dash, which
+still find it. The file name carries the size but not the architecture, so give
+`-a` runs of one manifest an `-o` of their own. `-ts` and `-cs` are two letters behind a single dash, which
 most tools read as two separate short flags; they are accepted here anyway,
 in both the `-ts 1b` and `-ts=1b` spellings, alongside the long forms.
 
@@ -661,8 +663,8 @@ orangu-gguf --compare SmolLM2-360M-Instruct-F16 bartowski/SmolLM2-360M-Instruct-
 
 ## Sizes
 
-Each architecture has its own sizes; all share one vocabulary, so a
-tokenizer trained once carries across them. The parameter counts are for the
+Both architectures come in the same three sizes; all share one vocabulary,
+so a tokenizer trained once carries across them. The parameter counts are for the
 default 32,768-token vocabulary; a smaller one takes two tensors down with
 it, which is most of what `tiny` is.
 
@@ -692,25 +694,28 @@ one attention block, with routed experts in every feed-forward:
 
 | Size | Hidden | Streams | Blocks | Heads | KV heads | Experts (used) | Expert width | Parameters |
 |:---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `tiny` | 256 | 2 | 4 | 4 | 2 | 8 (2) | 256 | ~15M |
-| `smoke` | 768 | 2 | 8 | 6 | 2 | 16 (4) | 512 | ~0.21B |
+| `tiny` | 256 | 2 | 4 | 4 | 2 | 8 (2) | 256 | ~28M |
+| `smoke` | 768 | 2 | 8 | 6 | 2 | 16 (4) | 512 | ~0.25B |
 | `1b` | 1024 | 4 | 16 | 8 | 2 | 32 (4) | 512 | ~1.07B |
 
 A token passes through only the experts it is routed to, so the parameters
 it uses are a fraction of the count: about a third at `1b`.
 
-### `qwen3`
+### `qwen35moe`
 
-A dense decoder: grouped-query attention with rotary positions, RMSNorm, a
-SwiGLU feed-forward, and a per-head norm on the queries and keys.
+The same hybrid on an ordinary residual: attention and the gated delta rule
+in the same three-to-one pattern, and the same routed experts in every
+feed-forward. Each sub-layer reads an RMSNorm of the one residual stream
+and is added back to it, and an output norm precedes the output projection.
+It has no hyper-connections, no sparse-attention indexer and no n-gram hash
+embedding, so an attention block always reads every earlier position. The
+delta rule's output gate is a SiLU, where `qwen4exp`'s is a sigmoid.
 
-| Size | Hidden | Feed-forward | Blocks | Heads | KV heads | Parameters |
-|:---|---:|---:|---:|---:|---:|---:|
-| `tiny` | 256 | 768 | 4 | 4 | 4 | ~20M |
-| `smoke` | 768 | 2048 | 8 | 6 | 2 | ~100M |
-| `0.5b` | 1280 | 3584 | 24 | 10 | 5 | ~0.53B |
-| `1b` | 1536 | 5632 | 28 | 12 | 6 | ~1.0B |
-| `2b` | 2048 | 8192 | 30 | 16 | 8 | ~2.0B |
+| Size | Hidden | Blocks | Heads | KV heads | Experts (used) | Expert width | Parameters |
+|:---|---:|---:|---:|---:|---:|---:|---:|
+| `tiny` | 256 | 4 | 4 | 2 | 8 (2) | 256 | ~25M |
+| `smoke` | 768 | 8 | 6 | 2 | 16 (4) | 512 | ~0.23B |
+| `1b` | 1024 | 16 | 8 | 2 | 32 (4) | 512 | ~1.04B |
 
 ### Which size for what
 
@@ -722,9 +727,9 @@ fewer key/value heads than query heads, so grouped-query attention is
 actually grouped; three query heads to a key/value head, so the group is not
 a power of two and an index that works by alignment stops working; eight
 blocks; and matrices larger than a last-level cache, which is what makes a
-measurement taken on it mean anything at the sizes below. At `qwen4exp` it
-also routes each token to 4 of 16 experts, and its indexer selects at the
-sequence lengths it trains on.
+measurement taken on it mean anything at the sizes below. It
+also routes each token to 4 of 16 experts, and `qwen4exp`'s indexer selects
+at the sequence lengths it trains on.
 
 **These are real training runs, and they cost what training costs.**
 The arithmetic is 32-bit floating point on every processor core, and the
@@ -1229,7 +1234,7 @@ CPU.
 
 ## What comes out
 
-A GGUF file of the manifest's architecture, `qwen4exp` or `qwen3`, which
+A GGUF file of the manifest's architecture, `qwen4exp` or `qwen35moe`, which
 `orangu-server` serves. A `qwen4exp` file carries the hash constants of its
 n-gram embedding among its keys, so the server hashes exactly as training
 did.

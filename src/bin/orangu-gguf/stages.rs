@@ -49,20 +49,9 @@ use std::time::Instant;
 pub enum Stage {
     Embed,
     RmsNorm,
-    MatmulQkv,
-    Rope,
-    Attention,
-    MatmulAttnOut,
-    MatmulSwiglu,
-    MatmulFfnDown,
-    Logits,
-    CrossEntropy,
-    SwigluBackward,
-    AttentionBackward,
     RmsNormBackward,
-    MatmulDx,
-    MatmulDw,
-    QkPreNorm,
+    Residual,
+    ResidualBackward,
     EmbedBackward,
     GradientZero,
     GradientNorm,
@@ -90,20 +79,9 @@ impl Stage {
     pub const ALL: &'static [Stage] = &[
         Stage::Embed,
         Stage::RmsNorm,
-        Stage::MatmulQkv,
-        Stage::Rope,
-        Stage::Attention,
-        Stage::MatmulAttnOut,
-        Stage::MatmulSwiglu,
-        Stage::MatmulFfnDown,
-        Stage::Logits,
-        Stage::CrossEntropy,
-        Stage::SwigluBackward,
-        Stage::AttentionBackward,
         Stage::RmsNormBackward,
-        Stage::MatmulDx,
-        Stage::MatmulDw,
-        Stage::QkPreNorm,
+        Stage::Residual,
+        Stage::ResidualBackward,
         Stage::EmbedBackward,
         Stage::GradientZero,
         Stage::GradientNorm,
@@ -131,20 +109,9 @@ impl Stage {
         match self {
             Stage::Embed => "embed",
             Stage::RmsNorm => "rmsnorm",
-            Stage::MatmulQkv => "matmul qkv",
-            Stage::Rope => "rope",
-            Stage::Attention => "attention",
-            Stage::MatmulAttnOut => "matmul attn_out",
-            Stage::MatmulSwiglu => "matmul swiglu",
-            Stage::MatmulFfnDown => "matmul ffn_down",
-            Stage::Logits => "logits",
-            Stage::CrossEntropy => "cross entropy",
-            Stage::SwigluBackward => "swiglu backward",
-            Stage::AttentionBackward => "attention backward",
             Stage::RmsNormBackward => "rmsnorm backward",
-            Stage::MatmulDx => "matmul dx",
-            Stage::MatmulDw => "matmul dw",
-            Stage::QkPreNorm => "qk pre-norm",
+            Stage::Residual => "residual",
+            Stage::ResidualBackward => "residual backward",
             Stage::EmbedBackward => "embed backward",
             Stage::GradientZero => "gradient zero",
             Stage::GradientNorm => "gradient norm",
@@ -170,7 +137,7 @@ impl Stage {
     }
 }
 
-const COUNT: usize = 37;
+const COUNT: usize = 26;
 
 static NANOS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];

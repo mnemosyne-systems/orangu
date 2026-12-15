@@ -80,7 +80,7 @@ mod wikipedia;
 mod write;
 
 use manifest::Manifest;
-use model::{Config, Model};
+use model4::{Arch, Config, Model};
 use quant::Ftype;
 
 /// The help text, with the two-letter short options in the column they
@@ -95,6 +95,7 @@ Arguments:
 
 Options:
   -m,  --model <PATH>          Convert this GGUF file, checkpoint directory or HF repo instead of training
+  -a,  --architecture <ARCH>   Architecture trained, overriding the manifest: qwen4exp or qwen35moe
   -ts, --training-size <SIZE>  Training size for this run, overriding the manifest
   -q,  --quantization <QUANT>  Weight format written, overriding the manifest
   -cs, --context-size <N>      Context length the model declares, overriding the manifest
@@ -158,6 +159,10 @@ struct Args {
     /// Convert this GGUF file, checkpoint directory or HF repo instead of training.
     #[arg(short = 'm', long, value_name = "PATH")]
     model: Option<PathBuf>,
+
+    /// Architecture trained, overriding the manifest: `qwen4exp` or `qwen35moe`.
+    #[arg(short = 'a', long, value_name = "ARCH", conflicts_with = "model")]
+    architecture: Option<String>,
 
     /// Training size for this run, overriding the manifest.
     #[arg(long = "training-size", value_name = "SIZE")]
@@ -833,23 +838,29 @@ fn finish_profile(recorder: Option<profile::Recorder>) {
     }
 }
 
-fn build(args: &Args, manifest_path: &Path) -> Result<()> {
-    let started = Instant::now();
-    let mut manifest = Manifest::load(manifest_path)?;
-    // The three overrides, applied onto the manifest rather than carried
-    // beside it, so everything downstream reads one description of the run.
-    if let Some(size) = &args.training_size {
-        manifest.training_size = size.clone();
-    }
-    if let Some(quantization) = &args.quantization {
-        manifest.quantization = quantization.clone();
-    }
-    if let Some(context) = &args.context_size {
-        manifest.context_size = context.clone();
+/// The command line's overrides, applied onto the manifest rather than
+/// carried beside it, so everything downstream reads one description of the
+/// run.
+fn override_manifest(manifest: &mut Manifest, args: &Args) {
+    for (field, given) in [
+        (&mut manifest.architecture, &args.architecture),
+        (&mut manifest.training_size, &args.training_size),
+        (&mut manifest.quantization, &args.quantization),
+        (&mut manifest.context_size, &args.context_size),
+    ] {
+        if let Some(value) = given {
+            field.clone_from(value);
+        }
     }
     if let Some(output) = &args.output {
         manifest.output = Some(output.clone());
     }
+}
+
+fn build(args: &Args, manifest_path: &Path) -> Result<()> {
+    let started = Instant::now();
+    let mut manifest = Manifest::load(manifest_path)?;
+    override_manifest(&mut manifest, args);
 
     let ftype = Ftype::parse(&manifest.quantization)?;
     // Refused here rather than at the end: the matrix is measured on the
@@ -862,7 +873,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             ftype.name()
         );
     }
-    let shape = Shape::named(&manifest.architecture, &manifest.training_size)?;
+    let (arch, size) = shape_named(&manifest.architecture, &manifest.training_size)?;
     let context = parse_context(&manifest.context_size)?;
 
     let work = match &manifest.work_dir {
@@ -894,8 +905,8 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
     println!("work        {}", work.display());
     println!(
         "model       {} {}, context {context}",
-        shape.key(),
-        shape.architecture()
+        size.key,
+        arch.name()
     );
     println!("output      {}", ftype.name());
     // The devices this machine offers, in the order this tool would use
@@ -918,7 +929,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
     // manifest with no steps left to run profiles corpus preparation and one
     // with steps profiles training — which is how the two are told apart
     // without a second flag that could disagree with the manifest.
-    let recorder = start_profile(args, shape.key())?;
+    let recorder = start_profile(args, size.key)?;
     let outcome = (|| -> Result<()> {
         // The channel is searched for nodes to share the steps while the
         // corpus, the tokenizer and the model are made ready.
@@ -1069,7 +1080,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             steps,
             batch: manifest.batch,
             sequence,
-            peak_lr: manifest.learning_rate.unwrap_or_else(|| shape.peak_lr()),
+            peak_lr: manifest.learning_rate.unwrap_or_else(|| size.peak_lr()),
             warmup: (steps / 20).clamp(1, 2000),
             weight_decay: 0.1,
             grad_clip: 1.0,
@@ -1082,7 +1093,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             PathBuf::from(format!(
                 "{}-{}-{}.gguf",
                 manifest.name,
-                shape.key(),
+                size.key,
                 ftype.name()
             ))
         });
@@ -1095,20 +1106,15 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             vocabulary: &vocabulary,
             options: &options,
             ftype,
-            size: shape.key(),
+            size: size.key,
             wikipedia_source: wikipedia_source.as_deref(),
             output: &output,
         };
         stages::phase("corpus, tokenizer and tokens ready");
-        let written = match shape {
-            Shape::Dense(size) => {
-                train_and_write::<Model>(&run, Config::from_size(size, vocabulary.len(), context))?
-            }
-            Shape::Hybrid(size) => train_and_write::<model4::Model>(
-                &run,
-                model4::Config::from_size(size, vocabulary.len(), vocabulary.eos, context),
-            )?,
-        };
+        let written = train_and_write(
+            &run,
+            Config::from_size(arch, size, vocabulary.len(), vocabulary.eos, context),
+        )?;
         println!(
             "\nwrote {} ({}) in {}",
             output.display(),
@@ -1121,135 +1127,22 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
     outcome
 }
 
-/// The architecture a manifest names, at one of its sizes.
-#[derive(Clone, Copy)]
-enum Shape {
-    Dense(&'static model::Size),
-    Hybrid(&'static model4::Size),
-}
-
-impl Shape {
-    fn named(architecture: &str, size: &str) -> Result<Self> {
-        let unknown = |keys: Vec<&str>| {
-            anyhow::anyhow!(
-                "unknown {architecture} training size {size:?} — one of: {}",
-                keys.join(", ")
-            )
-        };
-        match architecture {
-            "qwen4exp" => model4::size_named(size)
-                .map(Shape::Hybrid)
-                .ok_or_else(|| unknown(model4::SIZES.iter().map(|s| s.key).collect())),
-            "qwen3" => model::size_named(size)
-                .map(Shape::Dense)
-                .ok_or_else(|| unknown(model::SIZES.iter().map(|s| s.key).collect())),
-            other => bail!("unknown architecture {other:?} — one of: qwen4exp, qwen3"),
-        }
-    }
-
-    fn key(&self) -> &'static str {
-        match self {
-            Shape::Dense(s) => s.key,
-            Shape::Hybrid(s) => s.key,
-        }
-    }
-
-    fn peak_lr(&self) -> f32 {
-        match self {
-            Shape::Dense(s) => s.peak_lr(),
-            Shape::Hybrid(s) => s.peak_lr(),
-        }
-    }
-
-    fn architecture(&self) -> &'static str {
-        match self {
-            Shape::Dense(_) => <Model as Trained>::ARCHITECTURE,
-            Shape::Hybrid(_) => <model4::Model as Trained>::ARCHITECTURE,
-        }
-    }
-}
-
-/// A trainable model as a file carries it.
-trait Trained: train::Network {
-    const ARCHITECTURE: &'static str;
-    fn create(cfg: Self::Config, seed: u64) -> Self;
-    /// Whether the backward keeps activations within
-    /// [`model::activation_budget`].
-    const CACHES_ACTIVATIONS: bool;
-    /// Every tensor's name and GGUF shape, in file order.
-    fn file_specs(&self) -> Vec<(String, Vec<u64>)>;
-    fn file_values(&self, name: &str) -> Option<Vec<f32>>;
-    /// The `<architecture>.*` keys.
-    fn architecture_metadata(&self) -> Vec<(String, GgufValue)>;
-}
-
-impl Trained for Model {
-    const ARCHITECTURE: &'static str = "qwen3";
-    const CACHES_ACTIVATIONS: bool = true;
-
-    fn create(cfg: Config, seed: u64) -> Self {
-        Model::new(cfg, seed)
-    }
-    fn file_specs(&self) -> Vec<(String, Vec<u64>)> {
-        self.layout
-            .specs
-            .iter()
-            .map(|s| (s.name.clone(), s.dims.clone()))
-            .collect()
-    }
-    fn file_values(&self, name: &str) -> Option<Vec<f32>> {
-        let s = self.layout.specs.iter().find(|s| s.name == name)?;
-        Some(self.params[s.offset..s.offset + s.len()].to_vec())
-    }
-    fn architecture_metadata(&self) -> Vec<(String, GgufValue)> {
-        let cfg = &self.cfg;
-        let arch = Self::ARCHITECTURE;
-        let mut out = Vec::new();
-        for (suffix, value) in [
-            ("context_length", cfg.context as u32),
-            ("embedding_length", cfg.hidden as u32),
-            ("block_count", cfg.layers as u32),
-            ("feed_forward_length", cfg.ffn as u32),
-            ("attention.head_count", cfg.heads as u32),
-            ("attention.head_count_kv", cfg.kv_heads as u32),
-            ("attention.key_length", cfg.head_dim as u32),
-            ("attention.value_length", cfg.head_dim as u32),
-            ("rope.dimension_count", cfg.head_dim as u32),
-            ("vocab_size", cfg.vocab as u32),
-        ] {
-            out.push((format!("{arch}.{suffix}"), GgufValue::U32(value)));
-        }
-        out.push((
-            format!("{arch}.attention.layer_norm_rms_epsilon"),
-            GgufValue::F32(cfg.eps),
-        ));
-        out.push((
-            format!("{arch}.rope.freq_base"),
-            GgufValue::F32(cfg.rope_base),
-        ));
-        out
-    }
-}
-
-impl Trained for model4::Model {
-    const ARCHITECTURE: &'static str = "qwen4exp";
-    const CACHES_ACTIVATIONS: bool = false;
-
-    fn create(cfg: model4::Config, seed: u64) -> Self {
-        model4::Model::new(cfg, seed)
-    }
-    fn file_specs(&self) -> Vec<(String, Vec<u64>)> {
-        model4::Model::file_specs(self)
-    }
-    fn file_values(&self, name: &str) -> Option<Vec<f32>> {
-        model4::Model::file_values(self, name)
-    }
-    fn architecture_metadata(&self) -> Vec<(String, GgufValue)> {
-        self.file_metadata()
-            .into_iter()
-            .filter(|(k, _)| k != "general.architecture")
-            .collect()
-    }
+/// The architecture a manifest names, and its size.
+fn shape_named(architecture: &str, size: &str) -> Result<(Arch, &'static model4::Size)> {
+    let arch = Arch::named(architecture).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown architecture {architecture:?} — one of: {}",
+            Arch::ALL.map(Arch::name).join(", ")
+        )
+    })?;
+    let size = model4::size_named(size).ok_or_else(|| {
+        let keys: Vec<&str> = model4::SIZES.iter().map(|s| s.key).collect();
+        anyhow::anyhow!(
+            "unknown {architecture} training size {size:?} — one of: {}",
+            keys.join(", ")
+        )
+    })?;
+    Ok((arch, size))
 }
 
 /// What one build's training and export read.
@@ -1269,7 +1162,7 @@ struct Run<'a> {
 
 /// Trains a model of `cfg` — from its checkpoint when the manifest resumes
 /// — and writes it out: the bytes written.
-fn train_and_write<N: Trained>(run: &Run, cfg: N::Config) -> Result<u64> {
+fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
     let (manifest, options) = (run.manifest, run.options);
     let steps = options.steps;
     if manifest.export_only && !run.checkpoint.exists() {
@@ -1280,7 +1173,7 @@ fn train_and_write<N: Trained>(run: &Run, cfg: N::Config) -> Result<u64> {
     }
     let (mut network, mut optimizer, start_step) =
         if (manifest.resume || manifest.export_only) && run.checkpoint.exists() {
-            let (network, optimizer, step) = train::load::<N>(run.checkpoint, &cfg)?;
+            let (network, optimizer, step) = train::load::<Model>(run.checkpoint, &cfg)?;
             println!("resuming from step {step}");
             (network, optimizer, step)
         } else {
@@ -1301,13 +1194,13 @@ fn train_and_write<N: Trained>(run: &Run, cfg: N::Config) -> Result<u64> {
                 }
                 println!("replacing the finished checkpoint at step {reached}");
             }
-            let network = N::create(cfg, manifest.seed);
+            let network = Model::new(cfg, manifest.seed);
             stages::phase("model initialized");
-            let optimizer = train::Optimizer::new(N::parameters(network.config()));
+            let optimizer = train::Optimizer::new(network.cfg.parameters());
             stages::phase("optimizer state allocated");
             (network, optimizer, 0)
         };
-    let parameters = N::parameters(network.config());
+    let parameters = network.cfg.parameters();
 
     if manifest.export_only {
         println!("\nexporting {parameters} parameters as they stand\n");
@@ -1319,23 +1212,21 @@ fn train_and_write<N: Trained>(run: &Run, cfg: N::Config) -> Result<u64> {
         // What the backward will keep rather than recompute. Printed
         // because it is the one setting that trades memory for time, and a
         // run that quietly took a gigabyte should say so.
-        if N::CACHES_ACTIVATIONS {
-            let budget = model::activation_budget();
-            let reserve = bytes(model::memory_reserve() as u64);
-            if budget == 0 {
-                println!("activations recomputed (ORANGU_GGUF_CACHE_MIB=0)");
-            } else if model::activation_budget_set() {
-                println!(
-                    "activations cached up to {}, from {}, leaving {reserve} free",
-                    bytes(budget as u64),
-                    bytes(model::cache_limit() as u64)
-                );
-            } else {
-                println!(
-                    "activations cached as memory allows, from {}, leaving {reserve} free",
-                    bytes(model::cache_limit() as u64)
-                );
-            }
+        let budget = model::activation_budget();
+        let reserve = bytes(model::memory_reserve() as u64);
+        if budget == 0 {
+            println!("activations recomputed (ORANGU_GGUF_CACHE_MIB=0)");
+        } else if model::activation_budget_set() {
+            println!(
+                "activations cached up to {}, from {}, leaving {reserve} free",
+                bytes(budget as u64),
+                bytes(model::cache_limit() as u64)
+            );
+        } else {
+            println!(
+                "activations cached as memory allows, from {}, leaving {reserve} free",
+                bytes(model::cache_limit() as u64)
+            );
         }
         println!();
         train::run(
@@ -1355,13 +1246,13 @@ fn train_and_write<N: Trained>(run: &Run, cfg: N::Config) -> Result<u64> {
     let metadata = |ftype| {
         let mut out = model_metadata(
             manifest,
-            N::ARCHITECTURE,
+            network.cfg.arch.name(),
             parameters,
             ftype,
             run.size,
             run.wikipedia_source,
         );
-        out.extend(network.architecture_metadata());
+        out.extend(architecture_metadata(&network));
         out
     };
     std::thread::scope(|scope| {
@@ -1421,10 +1312,17 @@ fn train_and_write<N: Trained>(run: &Run, cfg: N::Config) -> Result<u64> {
     })
 }
 
+/// The `<architecture>.*` keys of a trained model.
+fn architecture_metadata(network: &Model) -> Vec<(String, GgufValue)> {
+    let mut keys = network.file_metadata();
+    keys.retain(|(k, _)| k != "general.architecture");
+    keys
+}
+
 /// Writes a trained model out at `ftype`.
-fn export<N: Trained>(
+fn export(
     path: &Path,
-    network: &N,
+    network: &Model,
     vocabulary: &vocab::Vocab,
     mut metadata: Vec<(String, GgufValue)>,
     ftype: Ftype,
@@ -2198,6 +2096,7 @@ mod tests {
             ["orangu-gguf", "m.json"].iter().map(OsString::from),
         ));
         assert_eq!(args.manifest.as_deref(), Some(Path::new("m.json")));
+        assert!(args.architecture.is_none());
         assert!(args.training_size.is_none());
         assert!(args.quantization.is_none());
         assert!(args.context_size.is_none());
@@ -2209,6 +2108,41 @@ mod tests {
         assert_eq!(manifest.training_size, "1b");
         assert_eq!(parse_context(&manifest.context_size).unwrap(), 262_144);
         assert_eq!(Ftype::parse(&manifest.quantization).unwrap(), Ftype::Bf16);
+    }
+
+    /// `-a` picks the architecture over the manifest's, and has no meaning
+    /// when a model is converted rather than trained.
+    #[test]
+    fn the_architecture_is_taken_from_the_command_line() {
+        for given in [
+            ["m.json", "-a", "qwen35moe"].as_slice(),
+            &["m.json", "--architecture", "qwen35moe"],
+            &["m.json", "--architecture=qwen35moe"],
+        ] {
+            let args = Args::parse_from(normalize(
+                std::iter::once("orangu-gguf")
+                    .chain(given.iter().copied())
+                    .map(OsString::from),
+            ));
+            let mut manifest =
+                Manifest::parse(r#"{"repositories": [{"url": "u", "license": "MIT"}]}"#).unwrap();
+            assert_eq!(manifest.architecture, "qwen4exp");
+            override_manifest(&mut manifest, &args);
+            let (arch, size) =
+                shape_named(&manifest.architecture, &manifest.training_size).unwrap();
+            assert_eq!((arch, size.key), (Arch::Qwen35Moe, "1b"), "{given:?}");
+        }
+        assert!(Args::try_parse_from(["orangu-gguf", "-m", "a.gguf", "-a", "qwen35moe"]).is_err());
+    }
+
+    /// The completion scripts offer every architecture there is.
+    #[test]
+    fn every_architecture_is_offered_by_every_completion_script() {
+        for script in [shell::BASH, shell::ZSH, shell::FISH, shell::POWERSHELL] {
+            for arch in Arch::ALL {
+                assert!(script.contains(arch.name()), "{}", arch.name());
+            }
+        }
     }
 
     #[test]
@@ -2288,32 +2222,65 @@ mod tests {
             r#"{"name":"n","license":"Apache-2.0","repositories":[{"url":"u","license":"MIT"}]}"#,
         )
         .unwrap();
-        let network = Model::new(
-            Config::from_size(model::size_named("tiny").unwrap(), 300, 262_144),
-            1,
-        );
-        let mut metadata = model_metadata(&manifest, "qwen3", 0, Ftype::Bf16, "tiny", None);
-        metadata.extend(network.architecture_metadata());
-        let keys: Vec<&str> = metadata.iter().map(|(k, _)| k.as_str()).collect();
-        for required in [
-            "general.architecture",
-            "general.file_type",
-            "general.license",
-            "qwen3.context_length",
-            "qwen3.embedding_length",
-            "qwen3.block_count",
-            "qwen3.attention.head_count",
-            "qwen3.attention.head_count_kv",
-            "qwen3.attention.key_length",
-            "qwen3.attention.layer_norm_rms_epsilon",
-            "qwen3.rope.freq_base",
-            "qwen3.vocab_size",
-            "orangu.training.repositories",
-        ] {
-            assert!(
-                keys.contains(&required),
-                "{required} is missing from {keys:?}"
-            );
+        for arch in Arch::ALL {
+            let network = Model::new(model4::tests::tiny_of(arch), 1);
+            let mut metadata = model_metadata(&manifest, arch.name(), 0, Ftype::Bf16, "tiny", None);
+            metadata.extend(architecture_metadata(&network));
+            let keys: Vec<&str> = metadata.iter().map(|(k, _)| k.as_str()).collect();
+            for required in [
+                "general.architecture",
+                "general.file_type",
+                "general.license",
+                "orangu.training.repositories",
+            ] {
+                assert_eq!(
+                    keys.iter().filter(|k| **k == required).count(),
+                    1,
+                    "{required} in {keys:?}"
+                );
+            }
+            for suffix in [
+                "context_length",
+                "embedding_length",
+                "block_count",
+                "attention.head_count",
+                "attention.head_count_kv",
+                "attention.key_length",
+                "attention.layer_norm_rms_epsilon",
+                "rope.freq_base",
+                "rope.dimension_count",
+                "vocab_size",
+                "expert_count",
+                "expert_used_count",
+                "full_attention_interval",
+                "ssm.conv_kernel",
+                "ssm.state_size",
+                "ssm.group_count",
+                "ssm.time_step_rank",
+            ] {
+                let required = format!("{}.{suffix}", arch.name());
+                assert!(
+                    keys.contains(&required.as_str()),
+                    "{required} is missing from {keys:?}"
+                );
+            }
         }
+    }
+
+    /// The trainer takes the two hybrids and names them when it refuses
+    /// another.
+    #[test]
+    fn a_manifest_names_one_of_the_two_architectures() {
+        for arch in Arch::ALL {
+            let (got, size) = shape_named(arch.name(), "smoke").unwrap();
+            assert_eq!((got, size.key), (arch, "smoke"));
+        }
+        let err = shape_named("qwen3", "tiny").unwrap_err().to_string();
+        assert!(
+            err.contains("qwen3") && err.contains("qwen4exp, qwen35moe"),
+            "{err}"
+        );
+        let err = shape_named("qwen35moe", "2b").unwrap_err().to_string();
+        assert!(err.contains("tiny, smoke, 1b"), "{err}");
     }
 }

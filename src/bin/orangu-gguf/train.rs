@@ -47,7 +47,7 @@ use std::{
 };
 
 use crate::aligned::Aligned;
-use crate::model::{Config, Layout, Model, Rng, TensorSpec};
+use crate::model::{Rng, TensorSpec};
 use crate::pack::Tokens;
 
 /// The share of the token stream held back for validation.
@@ -973,9 +973,8 @@ pub fn validate<N: Network>(model: &N, tokens: &Tokens, start: usize, options: &
 /// shape as a checkpoint carries it.
 pub trait Network: Sized + Sync {
     type Config: Clone + PartialEq + std::fmt::Debug;
-    /// The checkpoint's version field: which model it holds.
-    const KIND: u32;
-
+    /// The checkpoint's version field: which model `cfg` describes.
+    fn kind(cfg: &Self::Config) -> u32;
     fn config(&self) -> &Self::Config;
     fn specs(&self) -> &[TensorSpec];
     fn params(&self) -> &[f32];
@@ -1010,52 +1009,15 @@ pub trait Network: Sized + Sync {
     /// A model of `cfg` holding `params`.
     fn assemble(cfg: Self::Config, params: Aligned) -> Self;
     fn write_config(out: &mut impl Write, cfg: &Self::Config) -> Result<()>;
-    fn read_config(input: &mut impl Read) -> Result<Self::Config>;
-}
-
-impl Network for Model {
-    type Config = Config;
-    const KIND: u32 = 1;
-
-    fn config(&self) -> &Config {
-        &self.cfg
-    }
-    fn specs(&self) -> &[TensorSpec] {
-        &self.layout.specs
-    }
-    fn params(&self) -> &[f32] {
-        &self.params
-    }
-    fn parts(&mut self) -> (&mut [f32], &[TensorSpec]) {
-        (&mut self.params, &self.layout.specs)
-    }
-    fn pass(&self, inputs: &[u32], targets: &[u32], grads: Option<&mut [f32]>) -> f32 {
-        self.forward_backward(inputs, targets, grads)
-    }
-    fn parameters(cfg: &Config) -> usize {
-        cfg.parameters()
-    }
-    fn assemble(cfg: Config, params: Aligned) -> Self {
-        Model {
-            layout: Layout::new(&cfg),
-            cfg,
-            params,
-        }
-    }
-    fn write_config(out: &mut impl Write, cfg: &Config) -> Result<()> {
-        write_config(out, cfg)
-    }
-    fn read_config(input: &mut impl Read) -> Result<Config> {
-        read_config(input)
-    }
+    /// The shape [`Network::write_config`] wrote for a model of `kind`.
+    fn read_config(kind: u32, input: &mut impl Read) -> Result<Self::Config>;
 }
 
 /// The name of the model a checkpoint's version field says it holds.
 fn kind_name(kind: u32) -> &'static str {
     match kind {
         1 => "qwen3",
-        2 => "qwen4exp",
-        _ => "unknown",
+        _ => crate::model4::Arch::of_kind(kind).map_or("unknown", |a| a.name()),
     }
 }
 
@@ -1071,7 +1033,7 @@ pub fn save<N: Network>(path: &Path, model: &N, optimizer: &Optimizer, step: u64
             .with_context(|| format!("creating {}", temporary.display()))?;
         let mut out = BufWriter::with_capacity(4 << 20, file);
         out.write_all(CHECKPOINT_MAGIC)?;
-        out.write_all(&N::KIND.to_le_bytes())?;
+        out.write_all(&N::kind(model.config()).to_le_bytes())?;
         out.write_all(&step.to_le_bytes())?;
         N::write_config(&mut out, model.config())?;
         write_floats(&mut out, model.params())?;
@@ -1120,16 +1082,17 @@ pub fn load<N: Network>(path: &Path, expected: &N::Config) -> Result<(N, Optimiz
     let mut input = BufReader::with_capacity(4 << 20, file);
 
     let (kind, step) = read_header(&mut input, path)?;
-    if kind != N::KIND {
+    let wanted = N::kind(expected);
+    if kind != wanted {
         bail!(
             "{} holds a {} model, and this run trains a {} one — delete it or change the \
              manifest back",
             path.display(),
             kind_name(kind),
-            kind_name(N::KIND)
+            kind_name(wanted)
         );
     }
-    let cfg = N::read_config(&mut input)?;
+    let cfg = N::read_config(kind, &mut input)?;
     if cfg != *expected {
         bail!(
             "{} holds a different model than this run asks for — delete it or change the options back\n  checkpoint: {cfg:?}\n  requested:  {expected:?}",
@@ -1152,43 +1115,6 @@ pub fn load<N: Network>(path: &Path, expected: &N::Config) -> Result<(N, Optimiz
         ..Optimizer::new(0)
     };
     Ok((model, optimizer, step))
-}
-
-fn write_config(out: &mut impl Write, cfg: &Config) -> Result<()> {
-    for value in [
-        cfg.vocab,
-        cfg.hidden,
-        cfg.ffn,
-        cfg.layers,
-        cfg.heads,
-        cfg.kv_heads,
-        cfg.head_dim,
-        cfg.context,
-    ] {
-        out.write_all(&(value as u64).to_le_bytes())?;
-    }
-    out.write_all(&cfg.rope_base.to_le_bytes())?;
-    out.write_all(&cfg.eps.to_le_bytes())?;
-    Ok(())
-}
-
-fn read_config(input: &mut impl Read) -> Result<Config> {
-    let mut values = [0usize; 8];
-    for value in values.iter_mut() {
-        *value = read_u64(input)? as usize;
-    }
-    Ok(Config {
-        vocab: values[0],
-        hidden: values[1],
-        ffn: values[2],
-        layers: values[3],
-        heads: values[4],
-        kv_heads: values[5],
-        head_dim: values[6],
-        context: values[7],
-        rope_base: f32::from_le_bytes(read_bytes(input)?),
-        eps: f32::from_le_bytes(read_bytes(input)?),
-    })
 }
 
 fn write_floats(out: &mut impl Write, values: &[f32]) -> Result<()> {
@@ -1273,6 +1199,7 @@ pub fn format_rate(tokens_per_second: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model4::{Arch, Model, tests::tiny_of};
 
     /// A step's gradient and losses are the same, to the bit, whether its
     /// sequences run one at a time or several at once.
@@ -1413,21 +1340,6 @@ mod tests {
         }
     }
 
-    fn tiny_config(vocab: usize) -> Config {
-        Config {
-            vocab,
-            hidden: 32,
-            ffn: 64,
-            layers: 2,
-            heads: 4,
-            kv_heads: 2,
-            head_dim: 8,
-            context: 64,
-            rope_base: 10000.0,
-            eps: 1e-5,
-        }
-    }
-
     #[test]
     fn the_schedule_warms_up_then_decays_to_a_floor() {
         let options = options(1000);
@@ -1454,16 +1366,15 @@ mod tests {
     /// amplifies it.
     #[test]
     fn the_same_seed_gives_the_same_weights_at_any_thread_count() {
-        fn train_a_little() -> Vec<f32> {
-            let cfg = tiny_config(23);
-            let mut model = Model::new(cfg, 5);
+        fn train_a_little(arch: Arch) -> Vec<f32> {
+            let mut model = Model::new(tiny_of(arch), 5);
             let mut optimizer = Optimizer::new(model.layout.total);
             let options = options(12);
-            let tokens: Vec<u32> = (0..257).map(|i| (i * 7 % 23) as u32).collect();
+            let tokens: Vec<u32> = (0..129).map(|i| (i * 7 % 11) as u32).collect();
             let mut grads = Aligned::zeros(model.layout.total);
             for step in 0..options.steps {
                 grads.fill(0.0);
-                model.forward_backward(&tokens[..256], &tokens[1..], Some(&mut grads));
+                model.forward_backward(&tokens[..128], &tokens[1..], Some(&mut grads));
                 let norm = Optimizer::gradient_norm(&grads);
                 let clip = if norm > 1.0 { 1.0 / norm } else { 1.0 };
                 optimizer.apply(
@@ -1478,67 +1389,71 @@ mod tests {
             model.params.to_vec()
         }
 
-        let at = |threads: usize| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap()
-                .install(train_a_little)
-        };
-        let first = at(1);
-        let second = at(8);
-        let differing = first
-            .iter()
-            .zip(second.iter())
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        assert_eq!(
-            differing,
-            0,
-            "{differing} of {} weights differ",
-            first.len()
-        );
+        for arch in Arch::ALL {
+            let at = |threads: usize| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(|| train_a_little(arch))
+            };
+            let (first, second) = (at(1), at(8));
+            let differing = first
+                .iter()
+                .zip(second.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                differing,
+                0,
+                "{}: {differing} of {} weights differ",
+                arch.name(),
+                first.len()
+            );
+        }
     }
 
     #[test]
     fn training_drives_the_loss_down() {
-        let cfg = tiny_config(23);
-        let mut model = Model::new(cfg, 5);
-        let mut optimizer = Optimizer::new(model.layout.total);
-        let options = options(120);
+        for arch in Arch::ALL {
+            let mut model = Model::new(tiny_of(arch), 5);
+            let mut optimizer = Optimizer::new(model.layout.total);
+            let options = options(400);
 
-        let tokens: Vec<u32> = (0..33).map(|i| (i * 5 % 23) as u32).collect();
-        let inputs = &tokens[..32];
-        let targets = &tokens[1..];
+            let tokens: Vec<u32> = (0..33).map(|i| (i * 5 % 11) as u32).collect();
+            let inputs = &tokens[..32];
+            let targets = &tokens[1..];
 
-        let mut grads = Aligned::zeros(model.layout.total);
-        let start = model.forward_backward(inputs, targets, None);
-        for step in 0..options.steps {
-            grads.fill(0.0);
-            model.forward_backward(inputs, targets, Some(&mut grads));
-            let norm = Optimizer::gradient_norm(&grads);
-            let clip = if norm > 1.0 { 1.0 / norm } else { 1.0 };
-            optimizer.apply(
-                &mut model.params,
-                &grads,
-                &model.layout.specs,
-                learning_rate(step, &options),
-                options.weight_decay,
-                clip,
+            let mut grads = Aligned::zeros(model.layout.total);
+            let start = model.pass(inputs, targets, None);
+            for step in 0..options.steps {
+                grads.fill(0.0);
+                model.forward_backward(inputs, targets, Some(&mut grads));
+                let norm = Optimizer::gradient_norm(&grads);
+                let clip = if norm > 1.0 { 1.0 / norm } else { 1.0 };
+                optimizer.apply(
+                    &mut model.params,
+                    &grads,
+                    &model.layout.specs,
+                    learning_rate(step, &options),
+                    options.weight_decay,
+                    clip,
+                );
+            }
+            let end = model.pass(inputs, targets, None);
+            assert!(
+                start > 2.0 && end < 0.5,
+                "{}: loss went from {start} to {end}; it should start near ln(11) = 2.4 and end near zero",
+                arch.name()
             );
         }
-        let end = model.forward_backward(inputs, targets, None);
-        assert!(
-            start > 2.5 && end < 0.5,
-            "loss went from {start} to {end}; it should start near ln(23) = 3.1 and end near zero"
-        );
     }
 
     #[test]
     fn a_checkpoint_round_trips_and_refuses_a_different_shape() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint.bin");
-        let cfg = tiny_config(23);
+        let cfg = tiny_of(Arch::Qwen35Moe);
         let mut model = Model::new(cfg.clone(), 2);
         let mut optimizer = Optimizer::new(model.layout.total);
 
@@ -1574,11 +1489,11 @@ mod tests {
     /// Weight decay must leave the norms alone.
     #[test]
     fn decay_touches_matrices_only() {
-        let cfg = tiny_config(23);
+        let cfg = tiny_of(Arch::Qwen35Moe);
         let mut model = Model::new(cfg, 4);
         let mut optimizer = Optimizer::new(model.layout.total);
-        let norm_offset = model.layout.layers[0].attn_norm;
-        let matrix_offset = model.layout.layers[0].wq;
+        let norm_offset = model.layout.layers[0].attn_mix.norm;
+        let matrix_offset = model.layout.layers[0].moe.router;
         model.params[norm_offset] = 1.0;
         model.params[matrix_offset] = 1.0;
 
@@ -1599,7 +1514,7 @@ mod tests {
     fn peeking_reads_the_step_without_the_weights() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint.bin");
-        let cfg = tiny_config(23);
+        let cfg = tiny_of(Arch::Qwen35Moe);
         let model = Model::new(cfg.clone(), 3);
         let optimizer = Optimizer::new(model.layout.total);
         save(&path, &model, &optimizer, 7).unwrap();

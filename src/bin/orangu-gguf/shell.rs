@@ -64,6 +64,10 @@ _orangu_gguf() {
             COMPREPLY=( $(compgen -W "$(_orangu_gguf_quantizations)" -- "$cur") )
             return 0
             ;;
+        -a|--architecture)
+            COMPREPLY=( $(compgen -W "qwen4exp qwen35moe" -- "$cur") )
+            return 0
+            ;;
         --flamegraph-call-graph)
             COMPREPLY=( $(compgen -W "fp dwarf" -- "$cur") )
             return 0
@@ -75,7 +79,7 @@ _orangu_gguf() {
 
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
-            "-m --model -ts --training-size -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --tensor-type \
+            "-m --model -a --architecture -ts --training-size -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --tensor-type \
              --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
@@ -108,6 +112,7 @@ _orangu_gguf_quantizations() {
 _orangu_gguf() {
     _arguments \
         '(-m --model)'{-m,--model}'[Convert this GGUF file, checkpoint directory or HF repo instead of training]:model:_files -g "*.gguf"' \
+        '(-a --architecture)'{-a,--architecture}'[Architecture trained, overriding the manifest]:architecture:(qwen4exp qwen35moe)' \
         '(-ts --training-size)'{-ts,--training-size}'[Training size for this run, overriding the manifest]:size:' \
         '(-q --quantization)'{-q,--quantization}'[Weight format written, overriding the manifest]:quantization:_orangu_gguf_quantizations' \
         '(-cs --context-size)'{-cs,--context-size}'[Context length the model declares, overriding the manifest]:n:' \
@@ -165,6 +170,7 @@ end
 # The positional MANIFEST: a JSON or YAML file.
 complete -c orangu-gguf -n '__fish_is_first_arg' -k -a '(__fish_complete_suffix .json; __fish_complete_suffix .yaml; __fish_complete_suffix .yml)'
 complete -c orangu-gguf -s m -l model              -r -k -a '(__fish_complete_suffix .gguf)' -d 'Convert this GGUF file, checkpoint directory or HF repo instead of training'
+complete -c orangu-gguf -s a -l architecture       -x -a 'qwen4exp qwen35moe' -d 'Architecture trained, overriding the manifest'
 complete -c orangu-gguf -o ts -l training-size     -x -d 'Training size for this run, overriding the manifest'
 complete -c orangu-gguf -s q -l quantization       -x -a '(__orangu_gguf_quantizations)' -d 'Weight format written, overriding the manifest'
 complete -c orangu-gguf -o cs -l context-size      -x -d 'Context length the model declares, overriding the manifest'
@@ -223,6 +229,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
 
     $flags = @(
         @('-m', '--model', 'Convert this GGUF file, checkpoint directory or HF repo instead of training'),
+        @('-a', '--architecture', 'Architecture trained, overriding the manifest'),
         @('-ts', '--training-size', 'Training size for this run, overriding the manifest'),
         @('-q', '--quantization', 'Weight format written, overriding the manifest'),
         @('-cs', '--context-size', 'Context length the model declares, overriding the manifest'),
@@ -276,6 +283,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         # A path (the manifest, a model, an output): PowerShell's own completion takes over.
         { $_ -in '-m', '--model', '-o', '--output', '--imatrix', '--calibration', '--imatrix-out', '--flamegraph', '--dump', '--hash', '--compare', '--merge', '--config', '--perplexity' } { return }
         { $_ -in '-q', '--quantization' } { return Offer (Quantizations) }
+        { $_ -in '-a', '--architecture' } { return Offer @('qwen4exp', 'qwen35moe') }
         '--flamegraph-call-graph' { return Offer @('fp', 'dwarf') }
         { $_ -in '-ts', '--training-size', '-cs', '--context-size', '--flamegraph-freq' } { return }
     }

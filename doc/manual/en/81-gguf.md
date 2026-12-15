@@ -17,8 +17,8 @@ user-facing chapter is *Building a model*.
 | `wikipedia.rs` | Prose: which Wikimedia dump, and streaming article text out of it. |
 | `vocab.rs` | Byte-level BPE: training the merges, and encoding with them. |
 | `pack.rs` | Corpus text to a token stream on disk, and reading windows back. |
-| `model4.rs` | The default architecture, `qwen4exp`: sizes, parameter layout, forward, backward. |
-| `model.rs` | The dense architecture, `qwen3`, the same way; and what both use: the processor's matrix products, attention, RMSNorm, and the activation cache with its memory reserve. |
+| `model4.rs` | The two architectures, `qwen4exp` and `qwen35moe`: sizes, parameter layout, forward, backward. |
+| `model.rs` | What both are computed with: the processor's matrix products, attention, RMSNorm, and the activation cache with its memory reserve. |
 | `vector.rs` | Eight `f32` lanes with one recipe on every processor, so the elementwise loops round the same everywhere. |
 | `gemm.rs` | Matrix products over strided operands, through the `rten_gemm` library. |
 | `gpu.rs` | Finding the GPUs and their order, and the GPU matrix product measured against the processor's. |
@@ -79,10 +79,10 @@ wrong rules.
 
 ## The two architectures
 
-A manifest's `architecture` picks one of two, and `Shape` in `main.rs`
-carries the choice until the model is built.
+A manifest's `architecture`, or `-a` on the command line, picks one of two
+(`Arch`), both in `model4.rs`.
 
-**`qwen4exp`**, the default, is in `model4.rs`. Its residual is several
+**`qwen4exp`** is the default. Its residual is several
 streams wide, and every sub-layer sits between two hyper-connection steps:
 an in-mix that reads the streams into one vector, and an out-mix that adds
 the sub-layer's output back into each stream with a weight of its own.
@@ -99,22 +99,18 @@ Between the two is either a token mixer or the feed-forward:
   those, so a load-balancing term is added to the objective; it is a
   training knob and not part of the written model.
 
-**`qwen3`**, in `model.rs`, is a dense block of grouped-query attention with
-rotary positions, RMSNorm, and a SwiGLU feed-forward, plus a per-head
-RMSNorm on the queries and keys before the rotation. Two of its choices
-matter to a model trained from scratch:
-
-- **The query and key norms** hold attention logits in range through the
-  early steps, which is when a model trained without them diverges.
-- **Grouped-query attention** is what makes the declared context
-  affordable. The KV cache is proportional to the number of *key/value*
-  heads, so half as many halves it.
+**`qwen35moe`** is the same module with the parts around the sub-layers
+taken away. Its residual is one stream: the in-mix is an RMSNorm
+(`attn_norm`, `post_attention_norm`), the out-mix a plain add, and an output
+norm takes the place of the last in-mix. It has no indexer and no n-gram
+embedding, and the delta rule's output gate is a SiLU rather than a sigmoid
+(`OutputGate`). `Config::arch` decides each of these; the token mixers, the
+experts and every product under them are the same code.
 
 The server runs both, with the same arithmetic, so a file this tool writes
-is served without a conversion step. For `qwen3` the rotation pairing
-follows from the architecture name: everything but the original `llama`
-name is read back with the NeoX pairing (index `i` against `i + dim/2`), and
-`rope` in `model.rs` applies exactly that.
+is served without a conversion step. `the_engine_serves_what_was_trained`
+holds it to that: it trains a tiny model of each, loads the written file
+with the engine, and compares the logits at every position.
 
 ## Forward and backward
 
@@ -248,7 +244,7 @@ fixed 32 rows for the same reason — a thread-count dependent split would
 make the answer depend on the thread count.
 
 `the_same_seed_gives_the_same_weights_at_any_thread_count` trains a small
-dense model on one thread and on eight and compares the weights bit for bit.
+model of each architecture on one thread and on eight and compares the weights bit for bit.
 A model that small has only one partial in its gradient norm, so the check
 for that one is external: train a few steps and hash the written GGUF, at
 one thread and at many.
@@ -443,10 +439,10 @@ are numerically fine and completely meaningless.
 
 ## Extending it
 
-- **A new size**: add a `Size` to `SIZES` in `model4.rs` or `model.rs`. For
-  `qwen3` the hidden width must be the head count times the head width, and the head count must
-  divide by the key/value head count — `the_named_sizes_are_the_sizes_they_claim`
-  checks both. `tiny` and `smoke` are not two names for the same idea:
+- **A new size**: add a `Size` to `SIZES` in `model4.rs`; both
+  architectures take it. The head count must divide by the key/value head
+  count, and the hidden and expert widths by 256 —
+  `the_sizes_are_what_they_say` checks both. `tiny` and `smoke` are not two names for the same idea:
   `tiny` is the shape the unit tests use, and `smoke` is the shape a
   change is *measured* on, which is why it has grouped attention and
   matrices past a last-level cache.
@@ -455,10 +451,10 @@ are numerically fine and completely meaningless.
   in `fallback`. The round-trip test's tolerance should be set just above the
   error the encoder actually achieves, not loosely enough to hide a
   regression.
-- **A new architecture**: a module with its `Config`, `Layout`,
-  `layer_forward` and `layer_backward`; the two traits the rest of the tool
-  sees it through, `Network` in `train.rs` for the loop and the checkpoint
-  and `Trained` in `main.rs` for the file and its metadata; and an arm in
-  `Shape`. Give it a finite-difference test over everything its `Layout`
+- **A new architecture**: a relative of these two is a variant of `Arch`,
+  with a name, a checkpoint kind of its own and the parts it has in
+  `Layout` and `file_metadata`; add it to the completion scripts. One that
+  shares less is a module of its own behind `Network` in `train.rs`, which
+  the loop and the checkpoint see it through. Give it a finite-difference test over everything its `Layout`
   lists, as both architectures have, so a new tensor is checked the moment
   it exists.

@@ -38,6 +38,7 @@ use rayon::prelude::*;
 
 use crate::aligned::Aligned;
 use crate::jobs::{Bytes, Reader, call_cut};
+use crate::model4::{Arch, Model};
 use crate::node::Claimed;
 use crate::train::Network;
 
@@ -73,7 +74,7 @@ struct Held<N: Network> {
 
 impl<N: Network + Send> Trainee for Held<N> {
     fn kind(&self) -> u32 {
-        N::KIND
+        N::kind(self.model.config())
     }
     fn config(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -108,19 +109,15 @@ impl<N: Network + Send> Trainee for Held<N> {
 
 /// A model of `kind` and `config`, its parameters zero until loaded.
 pub fn trainee(kind: u32, config: &[u8]) -> Result<Box<dyn Trainee>> {
-    fn of<N: Network + Send + 'static>(config: &[u8]) -> Result<Box<dyn Trainee>> {
-        let cfg = N::read_config(&mut &config[..])?;
-        let len = N::parameters(&cfg);
-        Ok(Box::new(Held {
-            model: N::assemble(cfg, Aligned::zeros(len)),
-            grads: Aligned::zeros(len),
-        }))
+    if Arch::of_kind(kind).is_none() {
+        bail!("a gguf node does not train models of kind {kind}");
     }
-    match kind {
-        k if k == crate::model::Model::KIND => of::<crate::model::Model>(config),
-        k if k == crate::model4::Model::KIND => of::<crate::model4::Model>(config),
-        other => bail!("a gguf node does not train models of kind {other}"),
-    }
+    let cfg = Model::read_config(kind, &mut &config[..])?;
+    let len = Model::parameters(&cfg);
+    Ok(Box::new(Held {
+        model: Model::assemble(cfg, Aligned::zeros(len)),
+        grads: Aligned::zeros(len),
+    }))
 }
 
 /// When the step this node is in last started: the parameters' first
@@ -224,7 +221,7 @@ pub fn serve(
 /// the link is cut.
 fn send_model<N: Network>(link: &mut Claimed, model: &N, cut: &AtomicBool) -> Result<()> {
     let mut open = Bytes::default();
-    open.u64(u64::from(N::KIND));
+    open.u64(u64::from(N::kind(model.config())));
     let mut config = Vec::new();
     N::write_config(&mut config, model.config())?;
     open.blob(&config);

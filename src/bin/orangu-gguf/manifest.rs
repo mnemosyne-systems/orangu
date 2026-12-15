@@ -198,7 +198,7 @@ fn default_tokenizer_sample() -> u64 {
 ///
 /// Every field but `repositories` has a default, and those defaults are the
 /// ones documented in the manual — a manifest that says nothing but its
-/// material trains a 2B model at a 256k context and writes it as BF16.
+/// material trains a 1B model at a 256k context and writes it as BF16.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -213,11 +213,10 @@ pub struct Manifest {
     #[serde(default)]
     pub description: Option<String>,
 
-    /// The architecture trained: `qwen4exp` or `qwen3`.
+    /// The architecture trained: `qwen4exp` or `qwen35moe`.
     #[serde(default = "default_architecture")]
     pub architecture: String,
-    /// One of the architecture's sizes: `tiny`, `smoke`, `1b`, and for
-    /// `qwen3` also `0.5b` and `2b`.
+    /// One of the training sizes: `tiny`, `smoke` or `1b`.
     #[serde(default = "default_training_size")]
     pub training_size: String,
     /// The context length the finished model declares: `8192`, `8k`, `256k`.
