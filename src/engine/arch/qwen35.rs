@@ -248,7 +248,7 @@ impl ModelForward for Qwen35Model {
             "this model's passes run on its device, which exports no draft-head state \
              (ORANGU_QWEN35_MTP=1 runs them on the host loop instead)"
         );
-        Ok(Arc::new(super::qwen35_mtp::Qwen35MtpHead::load(
+        Ok(Arc::new(super::qwen35_mtp::Qwen35MtpHead::load_dense(
             loaded,
             backend.clone(),
             &self.trunk,

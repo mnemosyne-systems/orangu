@@ -158,6 +158,7 @@ form says everything out loud:
   "architecture": "qwen4exp",
   "training_size": "1b",
   "moe": { "experts": 32, "used": 4 },
+  "mtp": true,
   "context_size": "256k",
   "quantization": "bf16",
   "vocab_size": 32768,
@@ -194,6 +195,7 @@ outcome than a parse failure.
 | `architecture` | `qwen4exp` | `qwen4exp` or `qwen35moe`; see [Sizes](#sizes) |
 | `training_size` | `1b` | `tiny`, `smoke` or `1b`, for either architecture |
 | `moe` | *(per size)* | The mixture of experts, where it differs from the size's own; see [Mixture of experts](#mixture-of-experts) |
+| `mtp` | `true` | Train a multi-token-prediction head in the model; see [Multi-token prediction](#multi-token-prediction) |
 | `context_size` | `256k` | The context length the model declares. Accepts `8192`, `8k`, `1M` |
 | `quantization` | `bf16` | The weight format written |
 | `calibration` | *(none)* | A text the trained model reads before it is written, measuring the importance matrix the weights are fitted to; required by the formats below three bits |
@@ -525,6 +527,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `-a`, `--architecture` | Override the manifest's architecture for this run: `qwen4exp` or `qwen35moe` |
 | `-ts`, `--training-size` | Override the manifest's size for this run |
 | `--moe KEY=VALUE,...` | Override parts of the manifest's mixture of experts: `experts=16,used=4`; see [Mixture of experts](#mixture-of-experts) |
+| `--mtp`, `--no-mtp` | Train the model with or without a multi-token-prediction head, whatever the manifest says. With `-m`, `--no-mtp` leaves the source's head out of the file written; see [Multi-token prediction](#multi-token-prediction) |
 | `-q`, `--quantization` | Override the weight format written |
 | `-cs`, `--context-size` | Override the declared context length |
 | `-o`, `--output` | Override where the model is written |
@@ -550,11 +553,12 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--perplexity TEXT` | Print the perplexity of the `-m` model over the text, divided over the channel's gguf nodes when there are any |
 | `-s`, `--shell-completions` | Print the shell completion script and exit |
 
-The six overrides exist for the one-off — trying `smoke` before committing
+The overrides exist for the one-off — trying `smoke` before committing
 to `1b`, or writing a second quantization of a model you already have.
 Anything you want to keep belongs in the manifest, where the next run will
-still find it. The file name carries the size but not the architecture or the mixture,
-so give `-a` and `--moe` runs of one manifest an `-o` of their own. `-ts` and `-cs` are two letters behind a single dash, which
+still find it. The file name carries the size but not the architecture, the mixture or the
+multi-token-prediction head, so give `-a`, `--moe` and `--no-mtp` runs of one
+manifest an `-o` of their own. `-ts` and `-cs` are two letters behind a single dash, which
 most tools read as two separate short flags; they are accepted here anyway,
 in both the `-ts 1b` and `-ts=1b` spellings, alongside the long forms.
 
@@ -621,13 +625,18 @@ Architectures converted:
 | `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` | `gemma4` |
 | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | `qwen35` |
 | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` | `qwen35moe` |
+| `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | `qwen4exp` |
 
 Any other is refused by name. So is a checkpoint tensor the
 converter has no place for, rather than being left out of a file that
 would then load and answer wrong.
 
-The exceptions are a vision tower and a multi-token prediction head: each
-is a file of its own, so the conversion leaves it out.
+The exception is a vision tower: it is a file of its own, so the conversion
+leaves it out.
+
+A `Qwen3_5`, `Qwen3_5Moe` or `Qwen4Exp` checkpoint's multi-token-prediction
+head is written into the same file as the model, as its last block; `--no-mtp`
+leaves it out. See [Multi-token prediction](#multi-token-prediction).
 
 The tokenizer is BPE: byte-level (GPT-2 style), or with byte fallback
 (`▁` for a space, `<0xNN>` tokens) as Gemma writes it. A byte-level
@@ -669,7 +678,9 @@ orangu-gguf --compare SmolLM2-360M-Instruct-F16 bartowski/SmolLM2-360M-Instruct-
 Both architectures come in the same three sizes; all share one vocabulary,
 so a tokenizer trained once carries across them. The parameter counts are for the
 default 32,768-token vocabulary; a smaller one takes two tensors down with
-it, which is most of what `tiny` is.
+it, which is most of what `tiny` is. They leave out the
+[multi-token-prediction head](#multi-token-prediction), which adds about one
+block.
 
 Every hidden and feed-forward width is a multiple of **256**, and that is a
 requirement rather than a preference: 256 is the K-quants' super-block, and
@@ -774,6 +785,63 @@ in use:
 ```
 experts     2 of 32 a token, 512 wide, beside a shared one 512 wide
 ```
+
+### Multi-token prediction
+
+Either architecture trains with a **multi-token-prediction (MTP) head**: one
+more block, of the same shape as the model's attention blocks, that predicts
+the token *after* the one the model itself predicts. It reads the token at a
+position together with the model's own state at the position before it, and
+predicts through the model's token embedding and output projection, so the
+block and the few small tensors that join the two are all it adds. A server
+can use its guesses as drafts and check several of them at once.
+
+It is on by default. `"mtp": false` in the manifest trains without one, and
+`--mtp` or `--no-mtp` decides for one run:
+
+```sh
+orangu-gguf manifest.json -ts smoke --no-mtp -o smoke-plain.gguf
+```
+
+The head trains together with the model. Its loss is added to the model's
+with a weight of 0.3, and its gradient reaches the model's blocks too. That
+is one more block of work and memory in every step. The loss printed for a
+step is the objective, head included. When the run measures its held-out
+text it reports the model's own loss, and the head on a line of its own: its
+loss, and at how many positions its choice is the one the model makes there,
+which is how often a draft of one token would be accepted.
+
+The head is part of what a checkpoint holds. `resume` and `export_only` need
+the setting the run was started with, and a checkpoint of the other kind is
+refused: to continue a run that has no head, set `"mtp": false`.
+
+**In the file.** The head is in the model's own file, never in one beside
+it. It is the last block: `block_count` counts it,
+`<architecture>.nextn_predict_layers` is `1`, and its tensors are
+`blk.N.*` with `N` one past the model's last layer, the `blk.N.nextn.*` ones
+joining the state and the token in front of the block and normalizing its
+result behind it. A reader that does not use the head stops one block early.
+
+In a shard set the whole head is in the **first** shard, whatever the limit
+on a shard's size or tensor count; see
+[Shards and metadata](#shards-and-metadata).
+
+**Converting.** `-m` keeps the head a source has, from a checkpoint or a GGUF
+file, and quantizes it like any other block. `--no-mtp` writes the model
+without it:
+
+```sh
+orangu-gguf -m model-BF16.gguf --no-mtp -o model-BF16-plain.gguf
+```
+
+An importance matrix measured by running the model says nothing about the
+head, which the model's own pass does not run. A head tensor whose format
+cannot be written without importances is written as `Q4_K` instead.
+
+**Serving.** `orangu-server` finds the head in the file and uses it where
+the model's passes give it the state it reads; see
+[Multi-token-prediction heads](#multi-token-prediction-heads). The answer is
+the same with and without it.
 
 ### Which size for what
 
@@ -1127,7 +1195,9 @@ orangu-gguf --merge model-Q4_K_M-00001-of-00003.gguf
 orangu-gguf -m model-BF16-00001-of-00004.gguf -q q6_k --keep-split
 ```
 
-A single tensor larger than the limit has a shard to itself. A converted
+A single tensor larger than the limit has a shard to itself. A
+multi-token-prediction head is never divided: all of it is in the first
+shard, which is larger than the limit when the head alone is. A converted
 Hugging Face checkpoint is written whole and then cut, so it needs room for
 both for a moment.
 

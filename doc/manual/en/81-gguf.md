@@ -34,7 +34,7 @@ user-facing chapter is *Building a model*.
 | `write.rs` | The GGUF writer, shared with the library (`orangu::gguf_write`). |
 | `shards.rs` | Shard sets: model files split over several shards, and their metadata. |
 | `node.rs`, `jobs.rs`, `spread.rs` | `--worker`: a gguf node on a channel, the importance and perplexity chunks divided over the nodes, and quantization divided by rows. |
-| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs`, `gemma3.rs`, `qwen35.rs`, `qwen4.rs`, `bailing.rs` and `whisper.rs` the architectures' tables, `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
+| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs`, `gemma3.rs`, `qwen35.rs`, `qwen4.rs` (both with the multi-token-prediction head), `bailing.rs` and `whisper.rs` the architectures' tables, `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
 | `inspect.rs` | `--dump`, `--hash` and `--compare`. |
 | `imatrix.rs` | Importance matrices for `--imatrix` and `--calibration`: both file formats, measuring one (`orangu::engine::calibrate`, which runs the model through the library's engine on the CPU while `orangu::engine::importance` records every block matmul's inputs), finding or downloading a repository's matrix, checking it against the planned tensors, and the `quantize.imatrix.*` keys. The weighted encoders are `encode_weighted` in `src/quantize.rs`, and the lattice types' in `src/quantize_lattice.rs`. |
 | `shell.rs` | The bash/zsh/fish/PowerShell completion scripts `-s` prints. |
@@ -116,6 +116,24 @@ The server runs both, with the same arithmetic, so a file this tool writes
 is served without a conversion step. `the_engine_serves_what_was_trained`
 holds it to that: it trains a tiny model of each, loads the written file
 with the engine, and compares the logits at every position.
+
+**The multi-token-prediction head** is one more block behind either
+(`Config::mtp`, `MtpOffsets`). `mtp_forward` norms the token's embedding and
+the model's state one position earlier, joins them through `eh_proj`, and
+runs an ordinary full-attention block over the result; `mtp_backward` hands
+the gradient back to the state and the embedding, so the trunk learns from
+it. Position `p` reads token `p` and the state at `p - 1`, and its target is
+the model's own at `p`. The state is what the server exports: the streams
+after the last block for `qwen4exp`, the residual after the output norm for
+`qwen35moe`. A `qwen4exp` head carries an indexer, trained to predict where
+its attention looks, while the attention itself reads every earlier
+position, as the server runs it.
+
+A head wired wrongly still gives right answers, since every draft is
+checked, so nothing downstream would show the mistake.
+`the_engine_runs_the_head_that_was_trained` is what does: it trains a tiny
+model of each with a head, drives the head with the server's engine from the
+written file, and compares its logits at every position with the trainer's.
 
 ## Forward and backward
 
@@ -299,6 +317,15 @@ becomes `IQ4_NL`, and a row that 32 does not divide either becomes `F16`. The
 plan records what it replaced, so the run *reports* the fallback rather than
 silently writing a different file than the name promises.
 
+### The multi-token-prediction block
+
+`block_count` counts a head, so the rules that place a tensor by its block
+see the head as the last one. Two things are its own. `shards.rs` gives
+`groups` the head's tensors (`MtpBlocks`) as belonging in the first shard,
+and every way of cutting a file goes through there. `imatrix::settle_head`
+writes a head tensor as `Q4_K` where its type needs importances and the
+matrix has none, which is every matrix measured by running the model.
+
 ### The types that are refused
 
 `Ftype::parse` has two kinds of no. A round-number quantization (`Q8_0` and
@@ -438,8 +465,9 @@ parameters and AdamW's two moments. It is written to a temporary file and rename
 place, so an interrupted write cannot replace a complete checkpoint with
 half of one.
 
-Loading refuses a checkpoint of the other architecture, or one whose config
-differs from the run's in any field. Resuming into a mismatched architecture would produce weights that
+Loading refuses a checkpoint of the other architecture, one with a
+multi-token-prediction head where the run has none or the other way round,
+or one whose config differs from the run's in any field. Resuming into a mismatched architecture would produce weights that
 are numerically fine and completely meaningless.
 
 ## Extending it

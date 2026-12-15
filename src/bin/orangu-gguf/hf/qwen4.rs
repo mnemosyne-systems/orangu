@@ -29,8 +29,15 @@
 //!   tensor a shard at a time — it is far larger than memory — beside the
 //!   hash's integer constants, written exactly as metadata.
 //!
-//! The vision tower belongs to a projector file and the next-token
-//! prediction head to a drafter; neither is converted here.
+//! - **A multi-token-prediction head** after the last block, when the
+//!   checkpoint has one and it is not left out: one more full-attention
+//!   block over the streams, a pair of norms and a projection in front of
+//!   it, a mixer of its own behind. The checkpoint keeps the projection as
+//!   two, one for the embedding and one for the state; the file has them
+//!   side by side. It is counted in `block_count`, and
+//!   `nextn_predict_layers` says how many of those blocks are its.
+//!
+//! The vision tower belongs to a projector file and is not converted here.
 
 use anyhow::{Context, Result, anyhow, bail};
 use orangu::gguf::GgufValue;
@@ -42,8 +49,8 @@ use super::{
     Conversion, Mapped, Source, Transform, check_all_read, find, find_usize, require_usize,
 };
 
-/// Checkpoint prefixes of the parts other files carry.
-const ELSEWHERE: [&str; 3] = ["model.visual.", "mtp.", "model.mtp."];
+/// Checkpoint prefix of the part another file carries.
+const ELSEWHERE: &str = "model.visual.";
 
 /// A hyper-connection mixer's checkpoint suffixes and GGUF suffixes.
 const MIXER: [(&str, &str); 4] = [
@@ -79,7 +86,12 @@ fn integers(weights: &SafeTensorsSet, name: &str) -> Result<Vec<i64>> {
         .collect())
 }
 
-pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option<Conversion>> {
+pub fn plan(
+    hf: &str,
+    config: &Value,
+    weights: &SafeTensorsSet,
+    mtp: bool,
+) -> Result<Option<Conversion>> {
     if !matches!(
         hf,
         "Qwen4ExpForConditionalGeneration" | "Qwen4ExpForCausalLM"
@@ -113,7 +125,10 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
             delta.key
         );
     }
-    let full = |layer: usize| (layer + 1).is_multiple_of(interval);
+    let mtp_root = super::mtp_root(weights);
+    let head_blocks = if mtp { super::mtp_blocks(weights) } else { 0 };
+    // The head's blocks follow the model's, and always attend.
+    let full = |layer: usize| layer >= layers || (layer + 1).is_multiple_of(interval);
     if let Some(types) = config["layer_types"].as_array() {
         for (layer, kind) in types.iter().enumerate() {
             if (kind.as_str() == Some("full_attention")) != full(layer) {
@@ -149,7 +164,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     let key = |k: &str| format!("{arch}.{k}");
     let u = |v: usize| GgufValue::U32(v as u32);
     let mut metadata: Vec<(String, GgufValue)> = vec![
-        (key("block_count"), u(layers)),
+        (key("block_count"), u(layers + head_blocks)),
         (key("context_length"), u(need("max_position_embeddings")?)),
         (key("embedding_length"), u(embed)),
         (key("attention.head_count"), u(heads)),
@@ -198,7 +213,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         (
             key("attention.compress_ratios"),
             GgufValue::Array(
-                (0..layers)
+                (0..layers + head_blocks)
                     .map(|l| {
                         GgufValue::I32(if full(l) {
                             need("indexer_compress_ratio").unwrap_or(0) as i32
@@ -211,11 +226,18 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         ),
     ];
 
+    if head_blocks > 0 {
+        metadata.push((key("nextn_predict_layers"), u(head_blocks)));
+    }
+
     let root = ["model.language_model", "model"]
         .into_iter()
         .find(|r| weights.has(&format!("{r}.embed_tokens.weight")))
         .ok_or_else(|| anyhow!("the checkpoint has no embed_tokens.weight"))?;
-    let at = |layer: usize, s: &str| format!("{root}.layers.{layer}.{s}");
+    let at = |layer: usize, s: &str| match layer.checked_sub(layers) {
+        Some(index) => format!("{mtp_root}.layers.{index}.{s}"),
+        None => format!("{root}.layers.{layer}.{s}"),
+    };
 
     // The PLE layers, 1-based in the configuration.
     let ple_layers: Vec<usize> = config["ple_layer_ids"]
@@ -228,7 +250,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     let mut skipped: Vec<String> = weights
         .names()
         .into_iter()
-        .filter(|n| ELSEWHERE.iter().any(|p| n.starts_with(p)))
+        .filter(|n| n.starts_with(ELSEWHERE) || (!mtp && n.starts_with(mtp_root)))
         .map(str::to_string)
         .collect();
     let mut tensors = vec![Mapped::new(
@@ -312,7 +334,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
             tensors.push(mapped);
         }
     };
-    for layer in 0..layers {
+    for layer in 0..layers + head_blocks {
         let blk = |s: &str| format!("blk.{layer}.{s}");
         mixer(
             &mut tensors,
@@ -397,20 +419,45 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
                 tensors.push(mapped);
             }
         }
-        tensors.extend(super::llama::experts(
-            config,
-            weights,
-            &format!("{root}.layers"),
-            layer,
-        )?);
+        tensors.extend(match layer.checked_sub(layers) {
+            Some(index) => super::mtp_experts(config, weights, index, layer)?,
+            None => super::llama::experts(config, weights, &format!("{root}.layers"), layer)?,
+        });
+    }
+    if head_blocks > 0 {
+        let blk = |s: &str| format!("blk.{layers}.nextn.{s}");
+        for (source, name) in [
+            ("pre_fc_norm_embedding.weight", "enorm.weight"),
+            ("pre_fc_norm_hidden.weight", "hnorm.weight"),
+        ] {
+            tensors.push(
+                Mapped::new(blk(name), Source::tensor(format!("{mtp_root}.{source}")))
+                    .with(Transform::AddOne),
+            );
+        }
+        tensors.push(Mapped::new(
+            blk("eh_proj.weight"),
+            Source::Columns(vec![
+                format!("{mtp_root}.fc_embedding.weight"),
+                format!("{mtp_root}.fc_hidden.weight"),
+            ]),
+        ));
+        mixer(
+            &mut tensors,
+            &format!("{mtp_root}.hyper_connection_mixer"),
+            &blk("hc_head"),
+        );
     }
     mixer(
         &mut tensors,
         &format!("{root}.hyper_connection_mixer"),
         "output_hc",
     );
-    // The final mixer reads the streams and writes one: it has no inject.
-    tensors.retain(|m| m.name != "output_hc_inject.weight");
+    // A mixer in front of an output projection reads the streams and writes
+    // one: it has no inject.
+    tensors.retain(|m| {
+        m.name != "output_hc_inject.weight" && !m.name.ends_with("nextn.hc_head_inject.weight")
+    });
     if let Some(table) = ple_table {
         tensors.push(table);
     }
@@ -434,7 +481,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         architecture: arch,
         metadata,
         tensors,
-        layers,
+        layers: layers + head_blocks,
         vocab_size,
         tokenizer: super::tokenizer::Style::ByteLevel,
         tokenizer_overrides: Vec::new(),
@@ -474,7 +521,7 @@ mod tests {
         let shards = std::path::PathBuf::from(std::env::var("ORANGU_QWEN4_GGUF").unwrap());
         let weights = SafeTensorsSet::open_dir(&stub).unwrap();
         let config = super::super::read_config(&stub).unwrap();
-        let conversion = super::super::plan(&config, &weights).unwrap();
+        let conversion = super::super::plan(&config, &weights, false).unwrap();
 
         let mut ours: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for m in &conversion.tensors {

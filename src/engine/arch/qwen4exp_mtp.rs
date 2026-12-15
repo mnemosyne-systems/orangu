@@ -13,9 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! The **multi-token-prediction (NextN/MTP) draft head** that ships beside a
-//! [`super::qwen4exp`] model — e.g. the `MTP/mtp-*.gguf` files in
-//! `unsloth/Qwen3.8-Flash-Next-GGUF`. Confirmed against real upstream source
+//! The **multi-token-prediction (NextN/MTP) draft head** of a
+//! [`super::qwen4exp`] model: in a file beside it — e.g. the `MTP/mtp-*.gguf`
+//! files in `unsloth/Qwen3.8-Flash-Next-GGUF` — or the `blk.N.nextn.*` block
+//! the model's own file carries past its last layer. Confirmed against real upstream source
 //! (the `qwen4exp` MTP graph and the draft driver that feeds it), read
 //! directly rather than inferred from tensor shapes.
 //!
@@ -172,7 +173,9 @@ impl Qwen4ExpMtpHead {
         // point of it. A self-contained one carries both, and then they are
         // its own — but they still have to agree with the model whose token
         // ids this head is about to predict.
-        let borrowed = !loaded.has_tensor("token_embd.weight");
+        // A head inside the served model's own file has that model's.
+        let borrowed =
+            !loaded.has_tensor("token_embd.weight") || !qwen4exp::is_draft_head_export(loaded);
         let (tok_embeddings, output_weight) = if borrowed {
             (
                 target.tok_embeddings().clone(),

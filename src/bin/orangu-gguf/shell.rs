@@ -79,7 +79,7 @@ _orangu_gguf() {
 
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
-            "-m --model -a --architecture -ts --training-size --moe -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --tensor-type \
+            "-m --model -a --architecture -ts --training-size --moe --mtp --no-mtp -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --tensor-type \
              --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
@@ -115,6 +115,8 @@ _orangu_gguf() {
         '(-a --architecture)'{-a,--architecture}'[Architecture trained, overriding the manifest]:architecture:(qwen4exp qwen35moe)' \
         '(-ts --training-size)'{-ts,--training-size}'[Training size for this run, overriding the manifest]:size:' \
         '--moe[Mixture of experts trained, overriding the manifest]:key=value,...:' \
+        '(--no-mtp)--mtp[Train a multi-token-prediction head in the model, overriding the manifest]' \
+        '(--mtp)--no-mtp[Leave the multi-token-prediction head out, when training or converting]' \
         '(-q --quantization)'{-q,--quantization}'[Weight format written, overriding the manifest]:quantization:_orangu_gguf_quantizations' \
         '(-cs --context-size)'{-cs,--context-size}'[Context length the model declares, overriding the manifest]:n:' \
         '(-o --output)'{-o,--output}'[Where the model is written, overriding the manifest]:output:_files' \
@@ -174,6 +176,8 @@ complete -c orangu-gguf -s m -l model              -r -k -a '(__fish_complete_su
 complete -c orangu-gguf -s a -l architecture       -x -a 'qwen4exp qwen35moe' -d 'Architecture trained, overriding the manifest'
 complete -c orangu-gguf -o ts -l training-size     -x -d 'Training size for this run, overriding the manifest'
 complete -c orangu-gguf      -l moe                -x -d 'Mixture of experts trained, overriding the manifest'
+complete -c orangu-gguf      -l mtp                -d 'Train a multi-token-prediction head in the model, overriding the manifest'
+complete -c orangu-gguf      -l no-mtp             -d 'Leave the multi-token-prediction head out, when training or converting'
 complete -c orangu-gguf -s q -l quantization       -x -a '(__orangu_gguf_quantizations)' -d 'Weight format written, overriding the manifest'
 complete -c orangu-gguf -o cs -l context-size      -x -d 'Context length the model declares, overriding the manifest'
 complete -c orangu-gguf -s o -l output             -r -d 'Where the model is written, overriding the manifest'
@@ -234,6 +238,8 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('-a', '--architecture', 'Architecture trained, overriding the manifest'),
         @('-ts', '--training-size', 'Training size for this run, overriding the manifest'),
         @('--moe', 'Mixture of experts trained, overriding the manifest'),
+        @('--mtp', 'Train a multi-token-prediction head in the model, overriding the manifest'),
+        @('--no-mtp', 'Leave the multi-token-prediction head out, when training or converting'),
         @('-q', '--quantization', 'Weight format written, overriding the manifest'),
         @('-cs', '--context-size', 'Context length the model declares, overriding the manifest'),
         @('-o', '--output', 'Where the model is written, overriding the manifest'),

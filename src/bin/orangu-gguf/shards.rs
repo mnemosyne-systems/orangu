@@ -25,6 +25,9 @@
 //! decides which tensors a written set puts in which shard, [`copy`] writes
 //! tensors through byte for byte, and [`edit`] changes metadata — in place
 //! when the new header fits in the space the old one took.
+//!
+//! A model's multi-token-prediction head ([`MtpBlocks`]) is always in the
+//! first shard, whatever limit the set is cut to.
 
 use anyhow::{Context, Result, bail};
 use memmap2::Mmap;
@@ -39,6 +42,56 @@ use std::{
 const SPLIT_NO: &str = "split.no";
 const SPLIT_COUNT: &str = "split.count";
 const SPLIT_TENSORS: &str = "split.tensors.count";
+
+/// The blocks of a model file that are its multi-token-prediction head: the
+/// last `nextn_predict_layers` of its `block_count`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MtpBlocks(std::ops::Range<u64>);
+
+impl MtpBlocks {
+    /// The head `metadata` declares; `None` when it declares none.
+    pub fn of(metadata: &[(String, GgufValue)]) -> Option<Self> {
+        let get = |key: &str| metadata.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        let Some(GgufValue::String(arch)) = get("general.architecture") else {
+            return None;
+        };
+        let number = |key: &str| get(&format!("{arch}.{key}")).and_then(GgufValue::as_u64);
+        let head = number("nextn_predict_layers").filter(|&n| n > 0)?;
+        let blocks = number("block_count")?;
+        Some(Self(blocks.checked_sub(head)?..blocks))
+    }
+
+    /// Whether the tensor called `name` is the head's.
+    pub fn holds(&self, name: &str) -> bool {
+        name.strip_prefix("blk.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse().ok())
+            .is_some_and(|n| self.0.contains(&n))
+    }
+}
+
+/// Which of the tensors called `names` are the head `metadata` declares.
+pub fn mtp_tensors<'a>(
+    metadata: &[(String, GgufValue)],
+    names: impl Iterator<Item = &'a str>,
+) -> Vec<bool> {
+    let head = MtpBlocks::of(metadata);
+    names
+        .map(|n| head.as_ref().is_some_and(|h| h.holds(n)))
+        .collect()
+}
+
+/// The per-block lists a file without its head is shorter by.
+const PER_BLOCK: [&str; 8] = [
+    "attention.compress_ratios",
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.layer_types",
+    "attention.recurrent_layers",
+    "attention.sliding_window_pattern",
+    "expert_feed_forward_length",
+    "feed_forward_length",
+];
 
 /// A model file, or every shard of a set, read as one.
 pub struct Source {
@@ -161,13 +214,55 @@ impl Source {
         }
     }
 
-    /// The tensors of each source shard, as indices.
+    /// The tensors of each source shard, as indices, the
+    /// multi-token-prediction head's in the first.
     pub fn shard_groups(&self) -> Vec<Vec<usize>> {
-        let mut out = vec![Vec::new(); self.paths.len()];
-        for (i, &s) in self.shard_of.iter().enumerate() {
-            out[s].push(i);
+        let head = mtp_tensors(&self.metadata, self.tensors.iter().map(|t| t.name.as_str()));
+        kept_groups(&self.shard_of, &head, self.paths.len())
+    }
+
+    /// Takes the multi-token-prediction head out: its tensors, and what the
+    /// metadata says of it. Nothing to a model that has none.
+    pub fn drop_mtp(&mut self) -> Result<()> {
+        let Some(head) = MtpBlocks::of(&self.metadata) else {
+            return Ok(());
+        };
+        let keep: Vec<bool> = self.tensors.iter().map(|t| !head.holds(&t.name)).collect();
+        if !self
+            .tensors
+            .iter()
+            .zip(&keep)
+            .any(|(t, &k)| k && t.name.starts_with("blk."))
+        {
+            bail!(
+                "{} holds nothing but a multi-token-prediction head",
+                self.paths[0].display()
+            );
         }
-        out
+        let mut at = keep.iter();
+        self.tensors.retain(|_| *at.next().expect("one per tensor"));
+        let mut at = keep.iter();
+        self.shard_of
+            .retain(|_| *at.next().expect("one per tensor"));
+        let mut at = keep.iter();
+        self.extents.retain(|_| *at.next().expect("one per tensor"));
+
+        let layers = head.0.start;
+        self.metadata
+            .retain(|(k, _)| !k.ends_with(".nextn_predict_layers"));
+        for (key, value) in &mut self.metadata {
+            let Some((_, name)) = key.split_once('.') else {
+                continue;
+            };
+            match value {
+                GgufValue::Array(items) if PER_BLOCK.contains(&name) => {
+                    items.truncate(layers as usize);
+                }
+                _ if name == "block_count" => *value = GgufValue::U32(layers as u32),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -187,12 +282,21 @@ impl Split {
 /// Tensors of `sizes` bytes (padding included), in order, cut into shards
 /// no larger than `split` allows, the first shard's header taking `first`
 /// bytes and every other's `other`. A tensor larger than the byte limit has
-/// a shard to itself.
-pub fn groups(sizes: &[u64], split: &Split, (first, other): (u64, u64)) -> Vec<Vec<usize>> {
+/// a shard to itself. The tensors `in_first` marks open the first shard,
+/// all of them whatever the limits; the rest fill what they leave.
+pub fn groups(
+    sizes: &[u64],
+    in_first: &[bool],
+    split: &Split,
+    (first, other): (u64, u64),
+) -> Vec<Vec<usize>> {
+    if !split.is_set() {
+        return vec![(0..sizes.len()).collect()];
+    }
     let mut out: Vec<Vec<usize>> = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
-    let mut bytes = first;
-    for (i, &size) in sizes.iter().enumerate() {
+    let mut current: Vec<usize> = (0..sizes.len()).filter(|&i| in_first[i]).collect();
+    let mut bytes = first + current.iter().map(|&i| sizes[i]).sum::<u64>();
+    for (i, &size) in sizes.iter().enumerate().filter(|&(i, _)| !in_first[i]) {
         let over_bytes = split.max_bytes.is_some_and(|m| bytes + size > m);
         let over_count = split.max_tensors.is_some_and(|m| current.len() >= m);
         if !current.is_empty() && (over_bytes || over_count) {
@@ -205,6 +309,17 @@ pub fn groups(sizes: &[u64], split: &Split, (first, other): (u64, u64)) -> Vec<V
     if !current.is_empty() || out.is_empty() {
         out.push(current);
     }
+    out
+}
+
+/// The shards tensors keep when `shard_of` says where each one was, those
+/// `in_first` marks moved to the first. A shard left empty is dropped.
+pub fn kept_groups(shard_of: &[usize], in_first: &[bool], shards: usize) -> Vec<Vec<usize>> {
+    let mut out = vec![Vec::new(); shards];
+    for (i, (&shard, &first)) in shard_of.iter().zip(in_first).enumerate() {
+        out[if first { 0 } else { shard }].push(i);
+    }
+    out.retain(|g| !g.is_empty());
     out
 }
 
@@ -556,7 +671,7 @@ mod tests {
             max_tensors: None,
         };
         assert_eq!(
-            groups(&[4, 4, 4, 30, 2], &split, (0, 0)),
+            groups(&[4, 4, 4, 30, 2], &[false; 5], &split, (0, 0)),
             vec![vec![0, 1], vec![2], vec![3], vec![4]]
         );
         let split = Split {
@@ -564,16 +679,155 @@ mod tests {
             max_tensors: Some(2),
         };
         assert_eq!(
-            groups(&[1, 1, 1], &split, (0, 0)),
+            groups(&[1, 1, 1], &[false; 3], &split, (0, 0)),
             vec![vec![0, 1], vec![2]]
         );
-        assert_eq!(groups(&[], &split, (0, 0)), vec![Vec::<usize>::new()]);
+        assert_eq!(
+            groups(&[], &[false; 0], &split, (0, 0)),
+            vec![Vec::<usize>::new()]
+        );
         // The first shard's header counts against its limit.
         let split = Split {
             max_bytes: Some(10),
             max_tensors: None,
         };
-        assert_eq!(groups(&[4, 4], &split, (3, 0)), vec![vec![0], vec![1]]);
+        assert_eq!(
+            groups(&[4, 4], &[false; 2], &split, (3, 0)),
+            vec![vec![0], vec![1]]
+        );
+    }
+
+    /// The marked tensors are together in the first shard even past its
+    /// limit, and the rest take what room is left.
+    #[test]
+    fn the_head_is_in_the_first_shard() {
+        let head = [false, false, true, true, false];
+        let by_count = Split {
+            max_bytes: None,
+            max_tensors: Some(1),
+        };
+        assert_eq!(
+            groups(&[1; 5], &head, &by_count, (0, 0)),
+            vec![vec![2, 3], vec![0], vec![1], vec![4]]
+        );
+        let by_size = Split {
+            max_bytes: Some(10),
+            max_tensors: None,
+        };
+        assert_eq!(
+            groups(&[4; 5], &head, &by_size, (0, 0)),
+            vec![vec![2, 3], vec![0, 1], vec![4]]
+        );
+        assert_eq!(
+            groups(&[2; 5], &head, &by_size, (0, 0)),
+            vec![vec![2, 3, 0, 1, 4]]
+        );
+        // One file keeps the order it had.
+        assert_eq!(
+            groups(&[4; 5], &head, &Split::default(), (0, 0)),
+            vec![vec![0, 1, 2, 3, 4]]
+        );
+        // A set kept as it was cut: the head moves, and its shard goes.
+        assert_eq!(
+            kept_groups(&[0, 1, 2, 2, 1], &head, 3),
+            vec![vec![0, 2, 3], vec![1, 4]]
+        );
+    }
+
+    /// A file with blocks 0 and 1, the last of them a head, in `shards`.
+    fn with_head(dir: &Path, split: &Split) -> PathBuf {
+        let key = |k: &str, v| (format!("qwen4exp.{k}"), GgufValue::U32(v));
+        let metadata = vec![
+            (
+                "general.architecture".to_string(),
+                GgufValue::String("qwen4exp".into()),
+            ),
+            key("block_count", 2),
+            key("nextn_predict_layers", 1),
+            (
+                "qwen4exp.attention.compress_ratios".to_string(),
+                GgufValue::Array(vec![GgufValue::I32(0), GgufValue::I32(4)]),
+            ),
+        ];
+        let plans: Vec<write::TensorPlan> = [
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "blk.1.attn_q.weight",
+            "blk.1.nextn.eh_proj.weight",
+            "output.weight",
+        ]
+        .into_iter()
+        .map(|name| write::TensorPlan {
+            name: name.into(),
+            dims: vec![4],
+            ggml_type: 0,
+        })
+        .collect();
+        let whole = dir.join("whole.gguf");
+        let values = |p: &write::TensorPlan| Ok(vec![p.name.len() as f32; 4]);
+        write::write(&whole, &metadata, &plans, values, &|_, _, _| {}).unwrap();
+        if !split.is_set() {
+            return whole;
+        }
+        let set = Source::open(&whole).unwrap();
+        let names = || set.tensors.iter().map(|t| t.name.as_str());
+        let cut = groups(&[32; 5], &mtp_tensors(&metadata, names()), split, (0, 0));
+        let out = dir.join("cut.gguf");
+        copy(&set, &out, &metadata, &cut).unwrap();
+        shard_path(&out, 0, cut.len())
+    }
+
+    /// A set cut one tensor to a shard has the whole head in its first, and
+    /// reads back as the file it was cut from.
+    #[test]
+    fn a_cut_file_keeps_its_head_in_the_first_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = Split {
+            max_bytes: None,
+            max_tensors: Some(1),
+        };
+        let first = with_head(dir.path(), &one);
+        let names: Vec<String> = GgufFile::open(&first)
+            .unwrap()
+            .tensors
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["blk.1.attn_q.weight", "blk.1.nextn.eh_proj.weight"]);
+        let set = Source::open(&first).unwrap();
+        let whole = Source::open(&dir.path().join("whole.gguf")).unwrap();
+        assert_eq!((set.paths.len(), set.tensors.len()), (4, 5));
+        for (i, t) in whole.tensors.iter().enumerate() {
+            assert_eq!(whole.bytes(i), set.bytes(set.index_of(&t.name).unwrap()));
+        }
+    }
+
+    /// A model without its head is the one that was never given one.
+    #[test]
+    fn the_head_can_be_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut set = Source::open(&with_head(dir.path(), &Split::default())).unwrap();
+        set.drop_mtp().unwrap();
+        let names: Vec<&str> = set.tensors.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["token_embd.weight", "blk.0.attn_q.weight", "output.weight"]
+        );
+        // Each tensor still reads its own bytes.
+        assert_eq!(set.values(2, false).unwrap(), vec![13.0; 4]);
+        assert!(MtpBlocks::of(&set.metadata).is_none());
+        let get = |key: &str| {
+            let value = set.metadata.iter().find(|(k, _)| k == key);
+            format!("{:?}", value.map(|(_, v)| v))
+        };
+        assert_eq!(get("qwen4exp.block_count"), "Some(U32(1))");
+        assert_eq!(
+            get("qwen4exp.attention.compress_ratios"),
+            "Some(Array([I32(0)]))"
+        );
+        // Taking it out again changes nothing.
+        set.drop_mtp().unwrap();
+        assert_eq!(set.tensors.len(), 3);
     }
 
     #[test]

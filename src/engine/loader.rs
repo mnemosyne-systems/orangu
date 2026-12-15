@@ -2117,8 +2117,8 @@ impl LoadedModel {
     ///
     /// `block_count` counts the MTP block, and the architectures that can
     /// load such a file (`glm`, `deepseek4`, `nemotron`, and the shared
-    /// `qwen_hybrid` trunk) all stop before it, so its tensors are mapped and
-    /// never read. See `engine::plan`'s `trunk_block_count`, which asks the
+    /// `qwen_hybrid` trunk) all stop before it: only a draft head reads its
+    /// tensors. See `engine::plan`'s `trunk_block_count`, which asks the
     /// same question of a GGUF nobody has opened.
     pub fn draft_block_start(&self) -> Option<usize> {
         let n_draft = self

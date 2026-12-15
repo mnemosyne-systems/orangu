@@ -306,6 +306,28 @@ fn requires_importance(plan: &TensorPlan, ftype: crate::quant::Ftype) -> bool {
     }
 }
 
+/// Moves a multi-token-prediction head's tensors off the types that need
+/// importances nobody measured: a matrix is measured over the model's own
+/// pass, which the head is not part of. They are written as `Q4_K`.
+pub fn settle_head(
+    ftype: crate::quant::Ftype,
+    metadata: &[(String, GgufValue)],
+    plans: &mut [TensorPlan],
+    matrix: Option<&Loaded>,
+) {
+    let Some(head) = crate::shards::MtpBlocks::of(metadata) else {
+        return;
+    };
+    for plan in plans {
+        if head.holds(&plan.name)
+            && requires_importance(plan, ftype)
+            && matrix.is_none_or(|m| m.matrix.get(&plan.name).is_none())
+        {
+            plan.ggml_type = crate::quant::GGML_TYPE_Q4_K;
+        }
+    }
+}
+
 /// Refuses a plan that writes a tensor [`requires_importance`] says needs
 /// importances the matrix (if any) does not have, naming the first.
 pub fn require(

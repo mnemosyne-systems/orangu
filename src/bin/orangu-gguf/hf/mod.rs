@@ -105,6 +105,9 @@ pub enum Source {
     /// order: a table the checkpoint stores in shards. Written a shard at a
     /// time when nothing transforms it.
     Rows(Vec<String>),
+    /// Matrices of one row count side by side: each row is the first's, then
+    /// the second's.
+    Columns(Vec<String>),
     /// Rows `offset..offset + count` of every one of `heads` equal blocks of
     /// a matrix's rows, as `[heads, count, columns]` — or, transposed,
     /// `[heads, columns, count]`: one projection out of a per-head fused
@@ -129,7 +132,7 @@ impl Source {
             Source::Tensor(n) | Source::Half { name: n, .. } => vec![n.as_str()],
             Source::Stack(ns) => ns.iter().map(String::as_str).collect(),
             Source::HeadRows { name, .. } => vec![name.as_str()],
-            Source::Rows(ns) => ns.iter().map(String::as_str).collect(),
+            Source::Rows(ns) | Source::Columns(ns) => ns.iter().map(String::as_str).collect(),
             Source::Values { .. } => vec![],
         }
     }
@@ -179,6 +182,19 @@ impl Source {
                     .chain(first[1..].iter().copied())
                     .collect())
             }
+            Source::Columns(ns) => {
+                let (mut rows, mut cols) = (None, 0);
+                for n in ns {
+                    let [r, c] = one(n)?[..] else {
+                        bail!("'{n}' is not a matrix");
+                    };
+                    if *rows.get_or_insert(r) != r {
+                        bail!("'{n}' does not have as many rows as '{}'", ns[0]);
+                    }
+                    cols += c;
+                }
+                Ok(vec![rows.unwrap_or(0), cols])
+            }
             Source::HeadRows {
                 name,
                 heads,
@@ -218,6 +234,21 @@ impl Source {
                 let mut out = Vec::new();
                 for n in ns {
                     out.extend(weights.tensor(n).with_context(|| n.clone())?.0);
+                }
+                Ok(out)
+            }
+            Source::Columns(ns) => {
+                let rows = self.shape(weights)?[0];
+                let mut parts = Vec::with_capacity(ns.len());
+                for n in ns {
+                    let (values, shape) = weights.tensor(n).with_context(|| n.clone())?;
+                    parts.push((values, shape[1]));
+                }
+                let mut out = Vec::with_capacity(parts.iter().map(|(v, _)| v.len()).sum());
+                for row in 0..rows {
+                    for (values, cols) in &parts {
+                        out.extend_from_slice(&values[row * cols..(row + 1) * cols]);
+                    }
                 }
                 Ok(out)
             }
@@ -337,6 +368,45 @@ pub fn check_all_read(
         );
     }
     Ok(())
+}
+
+/// What a checkpoint's multi-token-prediction tensors are called under.
+fn mtp_root(weights: &SafeTensorsSet) -> &'static str {
+    if weights.names().iter().any(|n| n.starts_with("model.mtp.")) {
+        "model.mtp"
+    } else {
+        "mtp"
+    }
+}
+
+/// How many multi-token-prediction blocks the checkpoint has: 0 without a
+/// head.
+fn mtp_blocks(weights: &SafeTensorsSet) -> usize {
+    let layers = format!("{}.layers.", mtp_root(weights));
+    weights
+        .names()
+        .into_iter()
+        .filter_map(|n| n.strip_prefix(&layers)?.split('.').next()?.parse().ok())
+        .map(|last: usize| last + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// [`llama::experts`] of multi-token-prediction block `index`, as block
+/// `blk` of the file.
+fn mtp_experts(
+    config: &Value,
+    weights: &SafeTensorsSet,
+    index: usize,
+    blk: usize,
+) -> Result<Vec<Mapped>> {
+    let layers = format!("{}.layers", mtp_root(weights));
+    let mut experts = llama::experts(config, weights, &layers, index)?;
+    for mapped in &mut experts {
+        let suffix = mapped.name.splitn(3, '.').last().unwrap_or_default();
+        mapped.name = format!("blk.{blk}.{suffix}");
+    }
+    Ok(experts)
 }
 
 /// An architecture's conversion: its hyperparameters and its tensors.
@@ -497,7 +567,7 @@ fn read_config(dir: &Path) -> Result<Value> {
 }
 
 /// The conversion for the checkpoint's architecture.
-fn plan(config: &Value, weights: &SafeTensorsSet) -> Result<Conversion> {
+fn plan(config: &Value, weights: &SafeTensorsSet, mtp: bool) -> Result<Conversion> {
     let hf = config["architectures"][0]
         .as_str()
         .ok_or_else(|| anyhow!("config.json names no architecture"))?;
@@ -510,7 +580,7 @@ fn plan(config: &Value, weights: &SafeTensorsSet) -> Result<Conversion> {
     if let Some(conversion) = gemma::plan(hf, config, weights)? {
         return Ok(conversion);
     }
-    if let Some(conversion) = qwen35::plan(hf, config, weights)? {
+    if let Some(conversion) = qwen35::plan(hf, config, weights, mtp)? {
         return Ok(conversion);
     }
     if let Some(conversion) = gemma3::plan(hf, config, weights)? {
@@ -519,7 +589,7 @@ fn plan(config: &Value, weights: &SafeTensorsSet) -> Result<Conversion> {
     if let Some(conversion) = bailing::plan(hf, config, weights)? {
         return Ok(conversion);
     }
-    if let Some(conversion) = qwen4::plan(hf, config, weights)? {
+    if let Some(conversion) = qwen4::plan(hf, config, weights, mtp)? {
         return Ok(conversion);
     }
     if let Some(conversion) = whisper::plan(hf, config, weights)? {
@@ -570,12 +640,13 @@ pub fn run(
     output: Option<PathBuf>,
     ftype: Ftype,
     matrix: Option<&crate::imatrix::Loaded>,
+    mtp: bool,
 ) -> Result<PathBuf> {
     let started = Instant::now();
     let dir = checkpoint.dir.as_path();
     let config = read_config(dir)?;
     let weights = SafeTensorsSet::open_dir(dir)?;
-    let mut conversion = plan(&config, &weights)?;
+    let mut conversion = plan(&config, &weights, mtp)?;
     // The order every published conversion has: computed tensors first,
     // then the checkpoint's own order, a stacked tensor where its last
     // source sits. A quantized file is listed block by block instead, the
@@ -682,6 +753,7 @@ pub fn run(
         });
     }
 
+    crate::imatrix::settle_head(ftype, &metadata, &mut plans, matrix);
     crate::imatrix::require(ftype, &plans, matrix)?;
     if let Some(matrix) = matrix {
         matrix.apply(&plans, &mut metadata)?;
@@ -1006,6 +1078,17 @@ mod tests {
             both.read(&weights).unwrap(),
             vec![2.0, 4.0, 3.0, 5.0, 8.0, 10.0, 9.0, 11.0]
         );
+        let columns = Source::Columns(vec!["kv".into(), "kv".into()]);
+        assert_eq!(columns.shape(&weights).unwrap(), vec![6, 4]);
+        assert_eq!(
+            columns.read(&weights).unwrap()[..8],
+            [0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 3.0]
+        );
+        assert!(
+            Source::Columns(vec!["kv".into(), "s0".into()])
+                .shape(&weights)
+                .is_err()
+        );
         let rows = Source::Rows(vec!["s0".into(), "s1".into()]);
         assert_eq!(rows.shape(&weights).unwrap(), vec![3, 3]);
         assert_eq!(
@@ -1085,5 +1168,144 @@ mod tests {
         )
         .unwrap();
         assert_eq!(card_license(dir.path()).as_deref(), Some("apache-2.0"));
+    }
+
+    /// A checkpoint of one full-attention block and a head, of the parts the
+    /// two hybrids map differently: every tensor two by two.
+    fn hybrid_with_a_head(hf: &str, root: &str, extra: &[&str]) -> (Value, SafeTensorsSet) {
+        let config = serde_json::json!({
+            "architectures": [hf], "num_hidden_layers": 1, "hidden_size": 2,
+            "num_attention_heads": 1, "vocab_size": 2, "full_attention_interval": 1,
+            "linear_num_key_heads": 1, "linear_num_value_heads": 1,
+            "linear_key_head_dim": 1, "linear_value_head_dim": 1,
+            "linear_conv_kernel_dim": 4, "max_position_embeddings": 8, "rope_theta": 10000.0,
+            "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 2,
+            "shared_expert_intermediate_size": 2, "hc_count": 2, "hc_lowrank": 1,
+            "indexer_n_heads": 1, "indexer_head_dim": 1, "indexer_budget": 4,
+            "indexer_compress_ratio": 2, "tie_word_embeddings": true
+        });
+        let mut names = vec!["model.embed_tokens.weight".to_string()];
+        names.extend(extra.iter().map(|n| n.replace("{mtp}", root)));
+        for block in ["model.layers.0".to_string(), format!("{root}.layers.0")] {
+            names.push(format!("{block}.self_attn.q_proj.weight"));
+            names.push(format!("{block}.mlp.gate.weight"));
+            for p in ["gate", "up", "down"] {
+                for e in 0..2 {
+                    names.push(format!("{block}.mlp.experts.{e}.{p}_proj.weight"));
+                }
+            }
+            if hf.starts_with("Qwen4") {
+                for at in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                    names.extend(MIXER_PARTS.map(|m| format!("{block}.{at}.{m}")));
+                    names.push(format!("{block}.{at}.block_inject_weight.weight"));
+                }
+                for part in ["index_qk_proj", "q_layernorm", "k_layernorm"] {
+                    names.push(format!("{block}.self_attn.indexer.{part}.weight"));
+                }
+            }
+        }
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let at = data.len();
+            for v in 0..4 {
+                data.extend(((10 * i + v) as f32).to_le_bytes());
+            }
+            let entry =
+                serde_json::json!({"dtype": "F32", "shape": [2, 2], "data_offsets": [at, at + 16]});
+            header.insert(name.clone(), entry);
+        }
+        let header = Value::Object(header).to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = [
+            &(header.len() as u64).to_le_bytes()[..],
+            header.as_bytes(),
+            &data,
+        ]
+        .concat();
+        std::fs::write(dir.path().join("m.safetensors"), bytes).unwrap();
+        (config, SafeTensorsSet::open_dir(dir.path()).unwrap())
+    }
+
+    const MIXER_PARTS: [&str; 3] = [
+        "hc_norm.weight",
+        "input_mix_weight_down.weight",
+        "input_mix_weight_up.weight",
+    ];
+
+    /// Both hybrids' heads become the file's last block, under either root a
+    /// checkpoint keeps them, and are left out whole when asked.
+    #[test]
+    fn a_head_is_the_last_block_or_left_out() {
+        let qwen4 = [
+            "{mtp}.fc_embedding.weight",
+            "{mtp}.fc_hidden.weight",
+            "{mtp}.hyper_connection_mixer.hc_norm.weight",
+            "{mtp}.hyper_connection_mixer.input_mix_weight_down.weight",
+            "{mtp}.hyper_connection_mixer.input_mix_weight_up.weight",
+            "model.hyper_connection_mixer.hc_norm.weight",
+            "model.hyper_connection_mixer.input_mix_weight_down.weight",
+            "model.hyper_connection_mixer.input_mix_weight_up.weight",
+        ];
+        let qwen35 = ["{mtp}.fc.weight", "{mtp}.norm.weight", "model.norm.weight"];
+        let norms = [
+            "{mtp}.pre_fc_norm_embedding.weight",
+            "{mtp}.pre_fc_norm_hidden.weight",
+        ];
+        for (hf, arch, own, end) in [
+            ("Qwen4ExpForCausalLM", "qwen4exp", &qwen4[..], "hc_head_up"),
+            (
+                "Qwen3_5MoeForCausalLM",
+                "qwen35moe",
+                &qwen35[..],
+                "shared_head_norm",
+            ),
+        ] {
+            for root in ["mtp", "model.mtp"] {
+                let extra: Vec<&str> = own.iter().chain(&norms).copied().collect();
+                let (config, weights) = hybrid_with_a_head(hf, root, &extra);
+                let number = |c: &Conversion, key: &str| {
+                    let key = format!("{arch}.{key}");
+                    let value = c.metadata.iter().find(|(k, _)| *k == key);
+                    value.and_then(|(_, v)| v.as_u64())
+                };
+                let with = plan(&config, &weights, true).unwrap();
+                assert_eq!(with.layers, 2);
+                assert_eq!(number(&with, "block_count"), Some(2));
+                assert_eq!(number(&with, "nextn_predict_layers"), Some(1));
+                for name in [
+                    "attn_q",
+                    "ffn_gate_exps",
+                    "nextn.enorm",
+                    "nextn.hnorm",
+                    "nextn.eh_proj",
+                    &format!("nextn.{end}"),
+                ] {
+                    let name = format!("blk.1.{name}.weight");
+                    assert!(with.tensors.iter().any(|t| t.name == name), "{name}");
+                }
+                let without = plan(&config, &weights, false).unwrap();
+                assert_eq!(number(&without, "block_count"), Some(1));
+                assert_eq!(number(&without, "nextn_predict_layers"), None);
+                let names = |c: &Conversion| -> Vec<String> {
+                    let names = c.tensors.iter().map(|t| t.name.clone());
+                    names.filter(|n| !n.starts_with("blk.1.")).collect()
+                };
+                assert_eq!(names(&without).len(), without.tensors.len());
+                assert_eq!(names(&with), names(&without));
+            }
+        }
+        // The state's projection and the embedding's are one, side by side.
+        let extra: Vec<&str> = qwen4.iter().chain(&norms).copied().collect();
+        let (config, weights) = hybrid_with_a_head("Qwen4ExpForCausalLM", "mtp", &extra);
+        let with = plan(&config, &weights, true).unwrap();
+        let find = |n: &str| with.tensors.iter().find(|t| t.name == n).unwrap();
+        let joined = find("blk.1.nextn.eh_proj.weight");
+        assert_eq!(joined.shape(&weights).unwrap(), [2, 4]);
+        // `fc_embedding` is the second tensor of the file, `fc_hidden` the third.
+        assert_eq!(
+            joined.values(&weights).unwrap(),
+            [10.0, 11.0, 20.0, 21.0, 12.0, 13.0, 22.0, 23.0]
+        );
     }
 }

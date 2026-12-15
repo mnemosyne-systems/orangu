@@ -51,6 +51,14 @@
 //! indexer to every attention block and an n-gram hash embedding to one
 //! block, and its delta rule's output gate is a sigmoid.
 //!
+//! Either may carry a **multi-token-prediction head** ([`Config::mtp`]): one
+//! more attention block past the last, trained beside the model. At position
+//! `p` it reads token `p` and the model's own state at `p - 1` (zeros before
+//! the first), each RMS-normed, side by side through `nextn.eh_proj`, and
+//! predicts token `p + 1` through the model's output projection. The state is
+//! the one the engine hands it: the streams before their last in-mix for
+//! `qwen4exp`, the output norm's row for `qwen35moe`.
+//!
 //! This is the arithmetic the engine runs (`engine::arch::qwen4exp`,
 //! `qwen35moe`, `qwen_hybrid`), so a file trained here is served as it was
 //! trained. Everything is `f32` on the CPU, and each operation's backward is
@@ -95,16 +103,24 @@ impl Arch {
         Arch::ALL.into_iter().find(|a| a.name() == name)
     }
 
-    /// The checkpoint's version field.
-    pub fn kind(self) -> u32 {
-        match self {
-            Arch::Qwen4Exp => 2,
-            Arch::Qwen35Moe => 3,
+    /// The checkpoint's version field for this architecture, without or
+    /// with a multi-token-prediction head.
+    pub fn kind(self, mtp: bool) -> u32 {
+        match (self, mtp) {
+            (Arch::Qwen4Exp, false) => 2,
+            (Arch::Qwen35Moe, false) => 3,
+            (Arch::Qwen4Exp, true) => 4,
+            (Arch::Qwen35Moe, true) => 5,
         }
     }
 
-    pub fn of_kind(kind: u32) -> Option<Arch> {
-        Arch::ALL.into_iter().find(|a| a.kind() == kind)
+    /// The architecture a checkpoint of `kind` is of, and whether it has a
+    /// multi-token-prediction head.
+    pub fn of_kind(kind: u32) -> Option<(Arch, bool)> {
+        Arch::ALL
+            .into_iter()
+            .flat_map(|a| [(a, false), (a, true)])
+            .find(|&(a, mtp)| a.kind(mtp) == kind)
     }
 }
 
@@ -164,9 +180,16 @@ pub struct Config {
     pub idx_coef: f32,
     /// The n-gram hash embedding, on one block, or none.
     pub ple: Option<PleConfig>,
+    /// Whether a multi-token-prediction head follows the last block.
+    pub mtp: bool,
 }
 
 impl Config {
+    /// The blocks a file counts: the model's own and the head's.
+    pub fn blocks(&self) -> usize {
+        self.layers + usize::from(self.mtp)
+    }
+
     pub fn q_dim(&self) -> usize {
         self.heads * self.head_dim
     }
@@ -194,9 +217,10 @@ impl Config {
         2 * self.key_dim() + self.value_dim()
     }
 
-    /// Whether block `l` attends (rather than running the delta rule).
+    /// Whether block `l` attends (rather than running the delta rule). The
+    /// multi-token-prediction head's always does.
     pub fn is_full(&self, l: usize) -> bool {
-        (l + 1).is_multiple_of(self.interval)
+        l >= self.layers || (l + 1).is_multiple_of(self.interval)
     }
 
     /// The attention kernels' view of the shape.
@@ -402,6 +426,7 @@ impl Config {
                 sizes: PLE_ROWS.to_vec(),
                 eos,
             }),
+            mtp: false,
         };
         match arch {
             Arch::Qwen4Exp => cfg,
@@ -436,7 +461,7 @@ impl crate::train::Network for Model {
     type Config = Config;
 
     fn kind(cfg: &Config) -> u32 {
-        cfg.arch.kind()
+        cfg.arch.kind(cfg.mtp)
     }
     fn config(&self) -> &Config {
         &self.cfg
@@ -452,6 +477,10 @@ impl crate::train::Network for Model {
     }
     fn pass(&self, inputs: &[u32], targets: &[u32], grads: Option<&mut [f32]>) -> f32 {
         self.forward_backward(inputs, targets, grads).ce
+    }
+    fn evaluate(&self, inputs: &[u32], targets: &[u32]) -> (f32, Option<crate::train::HeadScore>) {
+        let loss = self.forward_backward(inputs, targets, None);
+        (loss.ce, loss.head)
     }
     fn block_ranges(&self) -> Vec<std::ops::Range<usize>> {
         crate::train::ranges_by_block(&self.layout.specs)
@@ -533,7 +562,7 @@ impl crate::train::Network for Model {
     }
     fn read_config(kind: u32, input: &mut impl std::io::Read) -> anyhow::Result<Config> {
         use crate::train::{read_bytes, read_u64};
-        let arch = Arch::of_kind(kind)
+        let (arch, mtp) = Arch::of_kind(kind)
             .ok_or_else(|| anyhow::anyhow!("no model of kind {kind} is trained here"))?;
         let mut u = [0usize; 24];
         for v in u.iter_mut() {
@@ -601,6 +630,7 @@ impl crate::train::Network for Model {
             eps: f[2],
             idx_coef: f[3],
             ple,
+            mtp,
         })
     }
 }
@@ -647,6 +677,9 @@ pub struct IndexerOffsets {
     pub k: usize,
     pub q_norm: usize,
     pub k_norm: usize,
+    /// Whether the attention reads what the indexer selects. `false` for the
+    /// multi-token-prediction head, which the engine runs densely.
+    pub selects: bool,
 }
 
 /// A delta-rule block's token mixer.
@@ -796,12 +829,28 @@ pub struct MoeOffsets {
     pub down_shexp: usize,
 }
 
+/// The multi-token-prediction head's own tensors, beside its block's.
+#[derive(Debug, Clone, Copy)]
+pub struct MtpOffsets {
+    /// `[hidden]`: the gain of the token embedding's norm.
+    pub enorm: usize,
+    /// `[hc · hidden]`: the gain of the state's, every stream normed alone.
+    pub hnorm: usize,
+    /// `[hidden, 2 · hidden]`: the embedding, then one stream's state.
+    pub eh_proj: usize,
+    /// In front of the output projection, as the model's own
+    /// [`Layout::head`].
+    pub head: MixerOffsets,
+}
+
 /// Where every parameter lives in one flat `f32` buffer.
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub specs: Vec<TensorSpec>,
     pub tok_embd: usize,
+    /// The model's blocks, then the multi-token-prediction head's.
     pub layers: Vec<LayerOffsets>,
+    pub mtp: Option<MtpOffsets>,
     pub head: MixerOffsets,
     /// The n-gram table, `[rows, hidden / heads]`, when there is one.
     pub ple_table: Option<usize>,
@@ -871,8 +920,9 @@ impl Layout {
         let (ne, fe, fs) = (cfg.experts, cfg.expert_ffn, cfg.shared_ffn);
         let (ch, vd, nv) = (cfg.channels(), cfg.value_dim(), cfg.ssm_v_heads);
         let tok_embd = b.push("token_embd.weight".into(), vec![h, cfg.vocab]);
-        let mut layers = Vec::with_capacity(cfg.layers);
-        for l in 0..cfg.layers {
+        let mut layers = Vec::with_capacity(cfg.blocks());
+        let mut mtp = None;
+        for l in 0..cfg.blocks() {
             let block = format!("blk.{l}.");
             let attn_mix = b.mixer(cfg, &block, "hc_attn", "attn_norm", true);
             let ffn_mix = b.mixer(cfg, &block, "hc_ffn", "post_attention_norm", true);
@@ -895,6 +945,7 @@ impl Layout {
                             k: p("indexer.k_proj.weight", vec![h, cfg.idx_dim]),
                             q_norm: p("indexer.q_norm.weight", vec![cfg.idx_dim]),
                             k_norm: p("indexer.k_norm.weight", vec![cfg.idx_dim]),
+                            selects: l < cfg.layers,
                         }),
                     },
                 })
@@ -937,6 +988,21 @@ impl Layout {
                     }
                 }),
             });
+            // The head's own tensors inside its block's run.
+            if l >= cfg.layers {
+                mtp = Some(MtpOffsets {
+                    enorm: b.push(format!("{block}nextn.enorm.weight"), vec![h]),
+                    hnorm: b.push(format!("{block}nextn.hnorm.weight"), vec![cfg.wide()]),
+                    eh_proj: b.push(format!("{block}nextn.eh_proj.weight"), vec![2 * h, h]),
+                    head: b.mixer(
+                        cfg,
+                        &block,
+                        "nextn.hc_head",
+                        "nextn.shared_head_norm",
+                        false,
+                    ),
+                });
+            }
         }
         let head = b.mixer(cfg, "", "output_hc", "output_norm", false);
         let output = b.push("output.weight".into(), vec![h, cfg.vocab]);
@@ -950,6 +1016,7 @@ impl Layout {
             specs: b.specs,
             tok_embd,
             layers,
+            mtp,
             head,
             ple_table,
             output,
@@ -1978,7 +2045,7 @@ impl Model {
 
         // The selection, once a query sees more than the budget.
         let width = cfg.idx_top_k + r - 1;
-        let selection = (t > width).then(|| {
+        let selection = (o.selects && t > width).then(|| {
             (0..t)
                 .into_par_iter()
                 .map(|i| {
@@ -3716,6 +3783,34 @@ impl Model {
         logits.to_vec()
     }
 
+    /// The multi-token-prediction head's logits at every position.
+    #[cfg(test)]
+    fn head_logits(&self, tokens: &[u32]) -> Vec<f32> {
+        let (t, h, vocab) = (tokens.len(), self.cfg.hidden, self.cfg.vocab);
+        let mut x = Aligned::zeros(0);
+        for l in 0..self.cfg.layers {
+            if l == 0 {
+                let embd = self.tensor(self.layout.tok_embd, vocab * h);
+                x = Aligned::zeros(t * self.cfg.wide());
+                for (i, row) in x.chunks_mut(h).enumerate() {
+                    let tok = tokens[i / self.cfg.hc] as usize;
+                    row.copy_from_slice(&embd[tok * h..(tok + 1) * h]);
+                }
+            }
+            x = self.layer_forward(l, &x, tokens, t).out;
+        }
+        let state = match self.cfg.arch {
+            Arch::Qwen4Exp => x,
+            Arch::Qwen35Moe => self.mix(self.layout.head, &x, t).0,
+        };
+        let head = self.layout.mtp.expect("a model with a head");
+        let c = self.mtp_forward(head, &state, tokens, tokens, false);
+        let mut logits = Aligned::zeros(t * vocab);
+        let out_w = self.tensor(self.layout.output, vocab * h);
+        matmul(&mut logits, &c.collapsed, out_w, t, h, vocab);
+        logits.to_vec()
+    }
+
     /// The architecture's metadata, as the engine reads it (`qwen4exp.*` or
     /// `qwen35moe.*`).
     pub fn file_metadata(&self) -> Vec<(String, orangu::gguf::GgufValue)> {
@@ -3728,7 +3823,7 @@ impl Model {
                 "general.architecture".to_string(),
                 V::String(cfg.arch.name().into()),
             ),
-            (key("block_count"), u(cfg.layers)),
+            (key("block_count"), u(cfg.blocks())),
             (key("context_length"), u(cfg.context)),
             (key("embedding_length"), u(cfg.hidden)),
             (key("vocab_size"), u(cfg.vocab)),
@@ -3769,12 +3864,15 @@ impl Model {
                 (
                     key("attention.compress_ratios"),
                     V::Array(
-                        (0..cfg.layers)
+                        (0..cfg.blocks())
                             .map(|l| V::I32(if cfg.is_full(l) { cfg.ratio as i32 } else { 0 }))
                             .collect(),
                     ),
                 ),
             ]);
+        }
+        if cfg.mtp {
+            m.push((key("nextn_predict_layers"), u(1)));
         }
         if let Some(p) = &cfg.ple {
             let u64s = |v: &[u64]| V::Array(v.iter().map(|&x| V::U64(x)).collect());
@@ -3875,38 +3973,45 @@ impl Model {
             kept.push(if grads.is_some() { Kept::new(c) } else { None });
         }
         let (collapsed, head_mix) = time(mix, || self.mix(self.layout.head, &x, t));
-        let out_w = self.tensor(self.layout.output, cfg.vocab * h);
         let want = grads.is_some();
-        let (logits, loss) = time(Stage::OutputHead, || {
-            let mut logits = Aligned::to_overwrite(t * cfg.vocab);
-            matmul(&mut logits, &collapsed, out_w, t, h, cfg.vocab);
-            let inv = 1.0 / t as f32;
-            // Each row's softmax side by side; the losses summed in row order.
-            let losses: Vec<f64> = logits
-                .par_chunks_mut(cfg.vocab)
-                .zip(targets.par_iter())
-                .map(|(row, &target)| {
-                    let sum = vector::exp_shifted(row);
-                    let loss = ((row[target as usize] / sum).max(f32::MIN_POSITIVE) as f64).ln();
-                    if want {
-                        let scale = V8::splat(inv / sum);
-                        vector::update(row, [], |v, []| v * scale);
-                        row[target as usize] -= inv;
-                    }
-                    loss
-                })
-                .collect();
-            let loss = -losses.iter().sum::<f64>();
-            (logits, loss)
+        let (logits, ce) = self.output(&collapsed, targets, 1.0, want);
+        let head = self.layout.mtp.map(|m| {
+            let state = match cfg.arch {
+                Arch::Qwen4Exp => &x,
+                Arch::Qwen35Moe => &collapsed,
+            };
+            self.mtp_forward(m, state, tokens, targets, want)
         });
+        if let Some(c) = &head {
+            aux += c.aux;
+            idx += c.idx_loss;
+        }
         let loss = Loss {
-            ce: (loss / t as f64) as f32,
+            ce,
             aux,
             indexer: idx,
+            head: head.as_ref().map(|c| crate::train::HeadScore {
+                loss: c.ce,
+                agreed: if want {
+                    0.0
+                } else {
+                    agreement(&logits, &c.logits, cfg.vocab)
+                },
+            }),
         };
         let Some(grads) = grads else { return loss };
 
-        let d_collapsed = time(Stage::OutputHeadBackward, || {
+        // The head first: the gradient it gives the model's state is part of
+        // what the model's own backward starts from.
+        let d_state = self.layout.mtp.zip(head).map(|(m, c)| {
+            let d = self.mtp_backward(m, c, tokens, grads, t);
+            if let Some(done) = block_done {
+                done(cfg.layers, grads);
+            }
+            d
+        });
+        let out_w = self.tensor(self.layout.output, cfg.vocab * h);
+        let mut d_collapsed = time(Stage::OutputHeadBackward, || {
             matmul_add_dw(
                 grad_slice(grads, self.layout.output, cfg.vocab * h),
                 &logits,
@@ -3920,6 +4025,13 @@ impl Model {
             d_collapsed
         });
         let mut dx = Aligned::zeros(t * w);
+        if let Some(d) = d_state {
+            let into = match cfg.arch {
+                Arch::Qwen4Exp => &mut dx,
+                Arch::Qwen35Moe => &mut d_collapsed,
+            };
+            vector::update(into, [&d[..]], |v, [d]| v + d);
+        }
         time(mix_backward, || {
             self.mix_backward(
                 self.layout.head,
@@ -3966,6 +4078,252 @@ impl Model {
         });
         loss
     }
+
+    /// The output projection over `x` (`[t, hidden]`) and the mean
+    /// cross-entropy of `targets`. The rows come back as the softmax's
+    /// unnormalized terms, or, when `want`, as the gradient of `weight`
+    /// times that mean.
+    fn output(&self, x: &[f32], targets: &[u32], weight: f32, want: bool) -> (Aligned, f32) {
+        let (t, h, vocab) = (targets.len(), self.cfg.hidden, self.cfg.vocab);
+        let out_w = self.tensor(self.layout.output, vocab * h);
+        time(Stage::OutputHead, || {
+            let mut logits = Aligned::to_overwrite(t * vocab);
+            matmul(&mut logits, x, out_w, t, h, vocab);
+            let inv = weight / t as f32;
+            // Each row's softmax side by side; the losses summed in row order.
+            let losses: Vec<f64> = logits
+                .par_chunks_mut(vocab)
+                .zip(targets.par_iter())
+                .map(|(row, &target)| {
+                    let sum = vector::exp_shifted(row);
+                    let loss = ((row[target as usize] / sum).max(f32::MIN_POSITIVE) as f64).ln();
+                    if want {
+                        let scale = V8::splat(inv / sum);
+                        vector::update(row, [], |v, []| v * scale);
+                        row[target as usize] -= inv;
+                    }
+                    loss
+                })
+                .collect();
+            let loss = -losses.iter().sum::<f64>();
+            (logits, (loss / t as f64) as f32)
+        })
+    }
+
+    /// The multi-token-prediction head over the model's `state` (`[t, hc ·
+    /// hidden]`): position `p` reads token `p` beside the state at `p - 1`.
+    /// `keep` holds its intermediates for [`Self::mtp_backward`].
+    fn mtp_forward(
+        &self,
+        o: MtpOffsets,
+        state: &[f32],
+        tokens: &[u32],
+        targets: &[u32],
+        keep: bool,
+    ) -> MtpCache {
+        let cfg = &self.cfg;
+        let (t, h, hc, w) = (tokens.len(), cfg.hidden, cfg.hc, cfg.wide());
+        let (before, embd, s_rms, e_rms, pair, input) = time(Stage::MtpJoin, || {
+            let mut before = Aligned::zeros(t * w);
+            before[w..].copy_from_slice(&state[..(t - 1) * w]);
+            let table = self.tensor(self.layout.tok_embd, cfg.vocab * h);
+            let mut embd = Aligned::to_overwrite(t * h);
+            for (row, &tok) in embd.chunks_mut(h).zip(tokens) {
+                row.copy_from_slice(&table[tok as usize * h..(tok as usize + 1) * h]);
+            }
+            let (s_norm, s_rms) = grouped_norm(&before, self.tensor(o.hnorm, w), hc, h, cfg.eps);
+            let (e_norm, e_rms) =
+                model::rmsnorm_forward(&embd, self.tensor(o.enorm, h), t, h, cfg.eps);
+            // One row per token and stream: the embedding, then the state.
+            let mut pair = Aligned::to_overwrite(t * hc * 2 * h);
+            pair.par_chunks_mut(2 * h).enumerate().for_each(|(r, row)| {
+                let i = r / hc;
+                row[..h].copy_from_slice(&e_norm[i * h..(i + 1) * h]);
+                row[h..].copy_from_slice(&s_norm[r * h..(r + 1) * h]);
+            });
+            let mut input = Aligned::to_overwrite(t * w);
+            let proj = self.tensor(o.eh_proj, 2 * h * h);
+            matmul(&mut input, &pair, proj, t * hc, 2 * h, h);
+            (before, embd, s_rms, e_rms, pair, input)
+        });
+        let mut block = self.layer_forward(cfg.layers, &input, tokens, t);
+        let aux = block.moe.aux;
+        let idx_loss = match &block.mixer {
+            MixerCache::Full(c) => c.idx_loss,
+            MixerCache::Linear(_) => 0.0,
+        };
+        let out = std::mem::take(&mut block.out);
+        let block = if keep { Kept::new(block) } else { None };
+        let [mix, _] = cfg.mix_stages();
+        let (collapsed, head_mix) = time(mix, || self.mix(o.head, &out, t));
+        let (logits, ce) = self.output(&collapsed, targets, MTP_WEIGHT, keep);
+        MtpCache {
+            before,
+            embd,
+            s_rms,
+            e_rms,
+            pair,
+            input,
+            block,
+            out,
+            head_mix,
+            collapsed,
+            logits,
+            ce,
+            aux,
+            idx_loss,
+        }
+    }
+
+    /// [`Self::mtp_forward`]'s backward: the gradient of the model's state,
+    /// and every other gradient added into `grads`.
+    fn mtp_backward(
+        &self,
+        o: MtpOffsets,
+        c: MtpCache,
+        tokens: &[u32],
+        grads: &mut [f32],
+        t: usize,
+    ) -> Aligned {
+        let cfg = &self.cfg;
+        let (h, hc, w, vocab) = (cfg.hidden, cfg.hc, cfg.wide(), cfg.vocab);
+        let d_collapsed = time(Stage::OutputHeadBackward, || {
+            let at = self.layout.output;
+            matmul_add_dw(
+                grad_slice(grads, at, vocab * h),
+                &c.logits,
+                &c.collapsed,
+                t,
+                h,
+                vocab,
+            );
+            let mut d = Aligned::zeros(t * h);
+            let out_w = self.tensor(at, vocab * h);
+            matmul_add_dx(&mut d, &c.logits, out_w, t, h, vocab);
+            d
+        });
+        let mut d_out = Aligned::zeros(t * w);
+        let [_, mix_backward] = cfg.mix_stages();
+        time(mix_backward, || {
+            self.mix_backward(
+                o.head,
+                &c.out,
+                &c.head_mix,
+                &d_collapsed,
+                None,
+                &mut d_out,
+                grads,
+                t,
+            )
+        });
+        let d_input = self.layer_backward(
+            cfg.layers,
+            &c.input,
+            tokens,
+            &d_out,
+            t,
+            grads,
+            c.block.as_ref().map(|k| &k.cache),
+        );
+        time(Stage::MtpJoinBackward, || {
+            let proj = self.tensor(o.eh_proj, 2 * h * h);
+            matmul_add_dw(
+                grad_slice(grads, o.eh_proj, 2 * h * h),
+                &d_input,
+                &c.pair,
+                t * hc,
+                2 * h,
+                h,
+            );
+            let mut d_pair = Aligned::zeros(t * hc * 2 * h);
+            matmul_add_dx(&mut d_pair, &d_input, proj, t * hc, 2 * h, h);
+            // The embedding went to every stream, the state to its own.
+            let mut d_e = Aligned::zeros(t * h);
+            let mut d_s = Aligned::to_overwrite(t * w);
+            for (r, row) in d_pair.chunks(2 * h).enumerate() {
+                let i = r / hc;
+                for (e, d) in d_e[i * h..(i + 1) * h].iter_mut().zip(&row[..h]) {
+                    *e += d;
+                }
+                d_s[r * h..(r + 1) * h].copy_from_slice(&row[h..]);
+            }
+            let mut d_embd = Aligned::zeros(t * h);
+            model::rmsnorm_backward(
+                &mut d_embd,
+                grad_slice(grads, o.enorm, h),
+                &d_e,
+                &c.embd,
+                self.tensor(o.enorm, h),
+                &c.e_rms,
+                t,
+                h,
+            );
+            let table = grad_slice(grads, self.layout.tok_embd, vocab * h);
+            for (row, &tok) in d_embd.chunks(h).zip(tokens) {
+                let at = tok as usize * h;
+                for (g, d) in table[at..at + h].iter_mut().zip(row) {
+                    *g += d;
+                }
+            }
+            let mut d_before = Aligned::zeros(t * w);
+            grouped_norm_backward(
+                &mut d_before,
+                grad_slice(grads, o.hnorm, w),
+                &d_s,
+                &c.before,
+                self.tensor(o.hnorm, w),
+                &c.s_rms,
+                (hc, h),
+            );
+            // Position `p` read the state at `p - 1`; the last state was
+            // read by none.
+            let mut d_state = Aligned::zeros(t * w);
+            d_state[..(t - 1) * w].copy_from_slice(&d_before[w..]);
+            d_state
+        })
+    }
+}
+
+/// The multi-token-prediction head's intermediates.
+struct MtpCache {
+    /// `[t, hc · hidden]`: the model's state one position back.
+    before: Aligned,
+    /// `[t, hidden]`: the tokens' embeddings.
+    embd: Aligned,
+    /// The two norms' reciprocal RMS, per stream and per token.
+    s_rms: Aligned,
+    e_rms: Aligned,
+    /// `[t · hc, 2 · hidden]`: the normed pair.
+    pair: Aligned,
+    /// The block's input and output streams, and its intermediates when
+    /// there was room for them.
+    input: Aligned,
+    block: Option<Kept>,
+    out: Aligned,
+    head_mix: MixCache,
+    collapsed: Aligned,
+    /// As [`Model::output`] returns them.
+    logits: Aligned,
+    ce: f32,
+    aux: f32,
+    idx_loss: f32,
+}
+
+/// The share of positions at which two sets of `[t, vocab]` rows have the
+/// same largest entry.
+fn agreement(a: &[f32], b: &[f32], vocab: usize) -> f32 {
+    let top = |row: &[f32]| {
+        row.iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .map(|(i, _)| i)
+    };
+    let same = a
+        .par_chunks(vocab)
+        .zip(b.par_chunks(vocab))
+        .filter(|(a, b)| top(a) == top(b))
+        .count();
+    same as f32 / (a.len() / vocab) as f32
 }
 
 /// One query's share of the indexer loss: its predicted and target
@@ -3975,21 +4333,35 @@ type QueryLoss = (Vec<f32>, Vec<f32>, Vec<f64>);
 /// The smallest sum the chosen experts' probabilities are divided by.
 const WEIGHT_FLOOR: f32 = 6.103_515_6e-5;
 
-/// What a pass costs: the cross-entropy of the next token, and the experts'
-/// load-balancing term. Training follows the gradient of their sum.
+/// The multi-token-prediction head's weight in the objective, beside the
+/// model's own cross-entropy.
+const MTP_WEIGHT: f32 = 0.3;
+
+/// What a pass costs: the cross-entropy of the next token, the experts'
+/// load-balancing term, and the multi-token-prediction head's own
+/// cross-entropy. Training follows the gradient of their sum.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Loss {
     pub ce: f32,
     pub aux: f32,
     /// The sparse-attention indexer's loss, which trains the indexer alone.
     pub indexer: f32,
+    /// The multi-token-prediction head, when there is one. Its agreement is
+    /// 0 on a pass that computes gradients.
+    pub head: Option<crate::train::HeadScore>,
 }
 
 impl Loss {
     /// What the gradient is of.
     #[cfg(test)]
     pub fn objective(&self) -> f32 {
-        self.ce + self.aux + self.indexer
+        self.ce + self.aux + self.indexer + self.weighted_head()
+    }
+
+    /// The head's share of the objective.
+    #[cfg(test)]
+    fn weighted_head(&self) -> f32 {
+        self.head.map_or(0.0, |h| MTP_WEIGHT * h.loss)
     }
 }
 
@@ -5017,7 +5389,7 @@ pub(crate) mod tests {
         if name.contains("indexer.") {
             loss.indexer
         } else {
-            loss.ce + loss.aux
+            loss.ce + loss.aux + loss.weighted_head()
         }
     }
 
@@ -5069,14 +5441,26 @@ pub(crate) mod tests {
                 sizes: vec![5, 7, 11, 13],
                 eos: 10,
             }),
+            mtp: false,
         }
+    }
+
+    /// Every shape a run trains: either architecture, without a
+    /// multi-token-prediction head and with one.
+    pub(crate) fn every_tiny() -> impl Iterator<Item = Config> {
+        Arch::ALL.into_iter().flat_map(|arch| {
+            [false, true].map(|mtp| Config {
+                mtp,
+                ..tiny_of(arch)
+            })
+        })
     }
 
     /// Every tensor's largest gradient against a central difference.
     #[test]
     fn gradients_match_finite_differences() {
-        for arch in Arch::ALL {
-            let mut model = Model::new(tiny_of(arch), 7);
+        for tiny in every_tiny() {
+            let mut model = Model::new(tiny, 7);
             // Every matrix at one moderate scale, the out-mix weights off zero:
             // at initialization some paths are products of several small
             // projections, too faint for a finite difference to see.
@@ -5182,8 +5566,8 @@ pub(crate) mod tests {
     fn the_card_trains_what_the_processor_trains() {
         // Every token through every expert; then more experts than there are
         // tokens, so that some are sent none.
-        for (arch, experts, experts_used) in
-            Arch::ALL.into_iter().flat_map(|a| [(a, 4, 4), (a, 48, 1)])
+        for (tiny, experts, experts_used) in
+            every_tiny().flat_map(|c| [(c.clone(), 4, 4), (c, 48, 1)])
         {
             if accel::card().is_none() {
                 println!("no card; skipping");
@@ -5193,7 +5577,7 @@ pub(crate) mod tests {
                 Config {
                     experts,
                     experts_used,
-                    ..tiny_of(arch)
+                    ..tiny
                 },
                 17,
             );
@@ -5238,11 +5622,11 @@ pub(crate) mod tests {
     /// for bit.
     #[test]
     fn kept_intermediates_change_nothing() {
-        for arch in Arch::ALL {
+        for tiny in every_tiny() {
             use std::sync::atomic::Ordering::Relaxed;
             let tokens: Vec<u32> = vec![1, 5, 2, 9, 4, 4, 7, 3, 2, 8];
             let targets: Vec<u32> = vec![5, 2, 9, 4, 4, 7, 3, 2, 8, 1];
-            let model = Model::new(tiny_of(arch), 11);
+            let model = Model::new(tiny, 11);
             let grads = || {
                 let mut g = Aligned::zeros(model.layout.total);
                 let loss = model
@@ -5263,12 +5647,12 @@ pub(crate) mod tests {
     /// difference, not just each tensor's largest.
     #[test]
     fn every_delta_rule_parameter_has_its_gradient() {
-        for arch in Arch::ALL {
+        for tiny in every_tiny() {
             // Every token uses every expert: a finite difference must not move
             // a token from one expert to another, which is a jump, not a slope.
             let cfg = Config {
                 experts_used: 4,
-                ..tiny_of(arch)
+                ..tiny
             };
             let mut model = Model::new(cfg, 9);
             let tokens: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
@@ -5492,11 +5876,11 @@ pub(crate) mod tests {
     /// every expert, so a difference cannot move a token between experts.
     #[test]
     fn every_routing_parameter_has_its_gradient() {
-        for arch in Arch::ALL {
+        for tiny in every_tiny() {
             let cfg = Config {
                 experts_used: 4,
                 aux_coef: 0.5,
-                ..tiny_of(arch)
+                ..tiny
             };
             let mut model = Model::new(cfg, 13);
             let tokens: Vec<u32> = vec![2, 7, 1, 8, 2, 8, 1, 8];
@@ -5844,6 +6228,123 @@ pub(crate) mod tests {
         }
     }
 
+    /// The multi-token-prediction head, trained and written into the model's
+    /// own file, and driven by the engine a token at a time from the model's
+    /// states, gives the trainer's own predictions at every position — past
+    /// the indexer's budget too, which a head's attention does not select
+    /// by.
+    #[test]
+    fn the_engine_runs_the_head_that_was_trained() {
+        for arch in Arch::ALL {
+            let cfg = Config {
+                mtp: true,
+                idx_top_k: tiny_of(arch).idx_top_k.min(2),
+                ..tiny_of(arch)
+            };
+            let mut model = Model::new(cfg.clone(), 43);
+            let tokens: Vec<u32> = vec![1, 2, 3, 1, 2, 3, 10, 4, 5, 6];
+            let targets: Vec<u32> = tokens[1..].iter().copied().chain([1]).collect();
+            let first = model
+                .forward_backward(&tokens, &targets, None)
+                .head
+                .unwrap();
+            for _ in 0..30 {
+                let mut grads = Aligned::zeros(model.layout.total);
+                model.forward_backward(&tokens, &targets, Some(&mut grads));
+                for (p, g) in model.params.iter_mut().zip(grads.iter()) {
+                    *p -= 0.3 * g;
+                }
+            }
+            let last = model
+                .forward_backward(&tokens, &targets, None)
+                .head
+                .unwrap();
+            assert!(last.loss < first.loss, "{} -> {}", first.loss, last.loss);
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mtp.gguf");
+            write_f32(&model, &path);
+            let loaded = orangu::engine::loader::LoadedModel::open(&path).unwrap();
+            let backend: std::sync::Arc<dyn orangu::engine::backend::Backend> =
+                std::sync::Arc::new(orangu::engine::backend::CpuBackend);
+            let served = orangu::engine::build::model(&loaded, &backend).unwrap();
+            let head = served.load_mtp_head(&loaded, &backend).unwrap();
+            let width = head.state_width();
+            assert_eq!(width, cfg.wide());
+            let mut cache = served.new_kv_cache(64);
+            let (logits, states) = served
+                .forward_all_logits_with_states(&mut cache, &tokens, 0, 0)
+                .unwrap();
+            // The model itself is served as it is without the head.
+            for (row, ours) in logits.iter().zip(model.logits(&tokens).chunks(cfg.vocab)) {
+                for (a, b) in row.iter().zip(ours) {
+                    assert!((a - b).abs() < 1e-3 * (1.0 + b.abs()), "{a} vs {b}");
+                }
+            }
+            let ours = model.head_logits(&tokens);
+            let before = [vec![0.0; width], states].concat();
+            let mut cache = head.new_kv_cache(64);
+            for (p, ours) in ours.chunks(cfg.vocab).enumerate() {
+                let state = &before[p * width..(p + 1) * width];
+                let step = head
+                    .forward(&mut cache, &tokens[p..=p], state, p, 0)
+                    .unwrap();
+                for (j, (a, b)) in step.logits.iter().zip(ours).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-3 * (1.0 + b.abs()),
+                        "{} position {p}, logit {j}: engine {a}, trainer {b}",
+                        arch.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A model with a head is the one without it and a block more: every
+    /// other tensor keeps its name and shape.
+    #[test]
+    fn a_head_adds_its_block_and_changes_nothing_else() {
+        for arch in Arch::ALL {
+            let plain = Model::new(tiny_of(arch), 1);
+            let with = Model::new(
+                Config {
+                    mtp: true,
+                    ..tiny_of(arch)
+                },
+                1,
+            );
+            let (head, rest): (Vec<_>, Vec<_>) = with
+                .file_specs()
+                .into_iter()
+                .partition(|(name, _)| name.starts_with("blk.2."));
+            assert_eq!(rest, plain.file_specs());
+            let ends = ["nextn.hc_head_up.weight", "nextn.shared_head_norm.weight"];
+            for part in [
+                "attn_q.weight",
+                "ffn_gate_exps.weight",
+                "nextn.enorm.weight",
+                "nextn.hnorm.weight",
+                "nextn.eh_proj.weight",
+                ends[arch as usize],
+            ] {
+                assert!(
+                    head.iter().any(|(n, _)| n.ends_with(part)),
+                    "{part}: {head:?}"
+                );
+            }
+            let metadata = with.file_metadata();
+            let get = |key: &str| {
+                let key = format!("{}.{key}", arch.name());
+                let value = metadata.iter().find(|(k, _)| *k == key);
+                value.and_then(|(_, v)| v.as_u64())
+            };
+            assert_eq!(get("block_count"), Some(3));
+            assert_eq!(get("nextn_predict_layers"), Some(1));
+            let plain = plain.file_metadata();
+            assert!(!plain.iter().any(|(k, _)| k.contains("nextn")));
+        }
+    }
+
     /// A checkpoint gives back the model it was written from, the n-gram
     /// hash included, and is refused by name by a run of another
     /// architecture.
@@ -5853,6 +6354,13 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint.bin");
         let refusal = |cfg: &Config| load::<Model>(&path, cfg).err().unwrap().to_string();
+        for cfg in every_tiny().filter(|c| c.mtp) {
+            let model = Model::new(cfg.clone(), 9);
+            save(&path, &model, &Optimizer::new(model.layout.total), 5).unwrap();
+            let (back, _, _) = load::<Model>(&path, &cfg).unwrap();
+            assert_eq!(back.cfg, cfg);
+            assert_eq!(&back.params[..], &model.params[..]);
+        }
         for (arch, other) in [
             (Arch::Qwen4Exp, Arch::Qwen35Moe),
             (Arch::Qwen35Moe, Arch::Qwen4Exp),
@@ -5866,6 +6374,15 @@ pub(crate) mod tests {
             assert_eq!(step, 3);
             assert_eq!(back.cfg, cfg);
             assert_eq!(&back.params[..], &model.params[..]);
+            // A run that wants a head does not take up one without.
+            let err = refusal(&Config {
+                mtp: true,
+                ..cfg.clone()
+            });
+            assert!(
+                err.contains(&format!("trains a {}-with-MTP-head one", arch.name())),
+                "{err}"
+            );
             let err = refusal(&tiny_of(other));
             assert!(
                 err.contains(&format!("holds a {} model", arch.name()))
@@ -5920,8 +6437,8 @@ pub(crate) mod tests {
     /// Every parameter is in exactly one tensor.
     #[test]
     fn the_layout_covers_every_parameter_exactly_once() {
-        for arch in Arch::ALL {
-            let layout = Layout::new(&tiny_of(arch));
+        for tiny in every_tiny() {
+            let layout = Layout::new(&tiny);
             let mut at = 0;
             for spec in &layout.specs {
                 assert_eq!(spec.offset, at, "{}", spec.name);
@@ -5934,8 +6451,8 @@ pub(crate) mod tests {
     /// A later token changes no earlier position's logits.
     #[test]
     fn a_position_reads_no_later_token() {
-        for arch in Arch::ALL {
-            let model = Model::new(tiny_of(arch), 3);
+        for tiny in every_tiny() {
+            let model = Model::new(tiny, 3);
             let a: Vec<u32> = vec![1, 2, 3, 4, 5, 6];
             let mut b = a.clone();
             b[4] = 9;
@@ -5950,8 +6467,8 @@ pub(crate) mod tests {
     /// slack its initialization leaves.
     #[test]
     fn an_untrained_model_starts_near_uniform_loss() {
-        for arch in Arch::ALL {
-            let model = Model::new(tiny_of(arch), 11);
+        for tiny in every_tiny() {
+            let model = Model::new(tiny, 11);
             let tokens: Vec<u32> = (0..16).map(|i| (i * 7 % 11) as u32).collect();
             let targets: Vec<u32> = (0..16).map(|i| ((i + 1) * 7 % 11) as u32).collect();
             let loss = model.forward_backward(&tokens, &targets, None).ce;
@@ -5967,7 +6484,14 @@ pub(crate) mod tests {
             for size in SIZES {
                 let cfg = Config::from_size(arch, size, 32768, 0, 8192);
                 let p = cfg.parameters();
-                println!("{} {}: {p}", arch.name(), size.key);
+                let with = Config {
+                    mtp: true,
+                    ..cfg.clone()
+                }
+                .parameters();
+                println!("{} {}: {p}, with a head {with}", arch.name(), size.key);
+                // A head is a block and what joins it, not a second model.
+                assert!(with > p && with - p < 2 * p / cfg.layers, "{with} {p}");
                 if size.key == "1b" {
                     assert!((0.7e9..1.5e9).contains(&(p as f64)), "1b is {p}");
                 }
@@ -5995,8 +6519,8 @@ pub(crate) mod tests {
     /// Training lowers the loss on a repeating sequence.
     #[test]
     fn a_tiny_model_learns_a_repeating_sequence() {
-        for arch in Arch::ALL {
-            let mut model = Model::new(tiny_of(arch), 5);
+        for tiny in every_tiny() {
+            let mut model = Model::new(tiny, 5);
             let tokens: Vec<u32> = (0..16).map(|i| (i % 4) as u32 + 1).collect();
             let targets: Vec<u32> = tokens[1..].iter().copied().chain([1]).collect();
             let first = model.forward_backward(&tokens, &targets, None).ce;

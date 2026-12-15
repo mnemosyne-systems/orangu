@@ -137,6 +137,58 @@ impl ModelForward for Qwen35MoeModel {
         self.trunk.head_rows(hidden, n_rows)
     }
 
+    /// A paired draft head reads the residual stream after the final norm,
+    /// one `n_embd` row a position. Exported on the terms `qwen35`'s is;
+    /// `ORANGU_QWEN35_MTP` forces the choice for both.
+    fn mtp_state_width(&self) -> Option<usize> {
+        crate::engine::env::flag_setting("ORANGU_QWEN35_MTP")
+            .unwrap_or_else(|| self.trunk.runs_host_loop())
+            .then_some(self.trunk.dims().n_embd)
+    }
+
+    fn forward_with_states(
+        &self,
+        cache: &mut KvCache,
+        tokens: &[u32],
+        start_pos: usize,
+        slot_id: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let _clock = super::hold_clock_for_step(self.trunk.backend.as_ref(), tokens.len());
+        let (mut logits, states) = self
+            .trunk
+            .forward_states(cache, tokens, start_pos, slot_id, false)?;
+        Ok((logits.swap_remove(0), states))
+    }
+
+    fn forward_all_logits_with_states(
+        &self,
+        cache: &mut KvCache,
+        tokens: &[u32],
+        start_pos: usize,
+        slot_id: usize,
+    ) -> Result<(Vec<Vec<f32>>, Vec<f32>)> {
+        let _clock = super::hold_clock_for_step(self.trunk.backend.as_ref(), tokens.len());
+        self.trunk
+            .forward_states(cache, tokens, start_pos, slot_id, true)
+    }
+
+    fn load_mtp_head(
+        &self,
+        loaded: &LoadedModel,
+        backend: &Arc<dyn Backend>,
+    ) -> Result<Arc<dyn super::MtpHead>> {
+        anyhow::ensure!(
+            self.mtp_state_width().is_some(),
+            "this model's passes run on its device, which exports no draft-head state \
+             (ORANGU_QWEN35_MTP=1 runs them on the host loop instead)"
+        );
+        Ok(Arc::new(super::qwen35_mtp::Qwen35MtpHead::load_moe(
+            loaded,
+            backend.clone(),
+            &self.trunk,
+        )?))
+    }
+
     /// The trunk's prompt loop with the head over every row; a recurrent
     /// layer's state takes in every token, and speculation returns it to a
     /// copy saved before the verify (`KvCache::rollback`).

@@ -38,6 +38,7 @@ pub mod footprint;
 pub mod generate;
 pub mod grammar;
 pub mod hadamard;
+pub mod head_probe;
 pub mod head_split;
 pub mod image;
 pub mod importance;

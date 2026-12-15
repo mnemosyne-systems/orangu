@@ -13,8 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! The **multi-token-prediction (NextN/MTP) draft head** of a dense
-//! [`super::qwen35`] model — e.g. `MTP/mtp-Qwen3.8-27B-*.gguf` beside
+//! The **multi-token-prediction (NextN/MTP) draft head** of a
+//! [`super::qwen35`] or [`super::qwen35moe`] model — e.g. `MTP/mtp-Qwen3.8-27B-*.gguf` beside
 //! `unsloth/Qwen3.8-27B-GGUF`, or the `blk.N.nextn.*` block a trunk file
 //! carries past its last layer. Confirmed against upstream's `qwen35` MTP
 //! graph (`llama_model_qwen35::graph_mtp`), read directly.
@@ -23,8 +23,8 @@
 //!
 //! One full-attention decoder block of the trunk's own shape — the joint
 //! query+gate projection, per-head Q/K norms, multi-section rotary, the
-//! sigmoid output gate, a dense SwiGLU FFN — with three tensors in front of
-//! it and one norm behind it:
+//! sigmoid output gate, the trunk's kind of FFN (dense, or routed experts) —
+//! with three tensors in front of it and one norm behind it:
 //!
 //! | tensor | what it does |
 //! | :-- | :-- |
@@ -56,14 +56,14 @@
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
-use super::qwen_hybrid::{DenseFfn, Dims, FullAttn, HybridFfn as _, LayerTensors, Trunk};
+use super::qwen_hybrid::{DenseFfn, Dims, FullAttn, HybridFfn, LayerTensors, MoeFfn, Trunk};
 use super::{MtpHead, MtpStep};
 use crate::engine::backend::Backend;
 use crate::engine::kv_cache::KvCache;
 use crate::engine::loader::{LoadedModel, QuantMatrix};
 use crate::engine::tensor;
 
-pub struct Qwen35MtpHead {
+pub struct Qwen35MtpHead<F> {
     backend: Arc<dyn Backend>,
     dims: Dims,
     n_vocab: usize,
@@ -76,22 +76,62 @@ pub struct Qwen35MtpHead {
     attn_norm: Vec<f32>,
     attn: FullAttn,
     post_attention_norm: Vec<f32>,
-    ffn: DenseFfn,
+    ffn: F,
     /// `nextn.shared_head_norm`, or the served model's `output_norm`.
     head_norm: Vec<f32>,
     tok_embeddings: QuantMatrix,
     output_weight: QuantMatrix,
 }
 
-impl Qwen35MtpHead {
+impl Qwen35MtpHead<DenseFfn> {
+    /// The head of a dense model.
+    pub fn load_dense(
+        loaded: &LoadedModel,
+        backend: Arc<dyn Backend>,
+        target: &Trunk<DenseFfn>,
+    ) -> Result<Self> {
+        Self::load(loaded, backend, target, |t| {
+            Ok(DenseFfn {
+                gate: t.matrix("ffn_gate.weight")?,
+                up: t.matrix("ffn_up.weight")?,
+                down: t.matrix("ffn_down.weight")?,
+                gate_up_in: None,
+                down_in: None,
+            })
+        })
+    }
+}
+
+impl Qwen35MtpHead<MoeFfn> {
+    /// The head of a mixture: its block routes over experts of its own, on
+    /// the host as the rest of the block.
+    pub fn load_moe(
+        loaded: &LoadedModel,
+        backend: Arc<dyn Backend>,
+        target: &Trunk<MoeFfn>,
+    ) -> Result<Self> {
+        let n_expert_used = loaded
+            .metadata_u64("expert_used_count")
+            .context("missing expert_used_count")? as usize;
+        Self::load(loaded, backend, target, |t| {
+            Ok(MoeFfn {
+                streamed_expert_gemm: false,
+                ..MoeFfn::load(t, n_expert_used)?
+            })
+        })
+    }
+}
+
+impl<F: HybridFfn> Qwen35MtpHead<F> {
     /// Builds the head `loaded` holds against the trunk it drafts for. Every
     /// dimension is checked against `target`: a head paired with the wrong
     /// model still produces well-formed rows, and its only symptom would be
     /// an acceptance rate of zero.
-    pub fn load(
+    fn load(
         loaded: &LoadedModel,
         backend: Arc<dyn Backend>,
-        target: &Trunk<DenseFfn>,
+        target: &Trunk<F>,
+        ffn: impl FnOnce(&LayerTensors<'_>) -> Result<F>,
     ) -> Result<Self> {
         let dims = Dims::from_loaded(loaded)?;
         let n_layer_all = loaded
@@ -157,13 +197,7 @@ impl Qwen35MtpHead {
             attn_norm: t.vec("attn_norm.weight")?,
             attn,
             post_attention_norm: t.vec("post_attention_norm.weight")?,
-            ffn: DenseFfn {
-                gate: t.matrix("ffn_gate.weight")?,
-                up: t.matrix("ffn_up.weight")?,
-                down: t.matrix("ffn_down.weight")?,
-                gate_up_in: None,
-                down_in: None,
-            },
+            ffn: ffn(&t)?,
             head_norm,
             tok_embeddings: target.tok_embeddings().clone(),
             output_weight,
@@ -212,7 +246,7 @@ fn window_for(n_tokens: usize, start_pos: usize, first_pos: usize) -> Option<Vec
     })
 }
 
-impl MtpHead for Qwen35MtpHead {
+impl<F: HybridFfn> MtpHead for Qwen35MtpHead<F> {
     fn state_width(&self) -> usize {
         self.dims.n_embd
     }

@@ -99,6 +99,8 @@ Options:
   -a,  --architecture <ARCH>   Architecture trained, overriding the manifest: qwen4exp or qwen35moe
   -ts, --training-size <SIZE>  Training size for this run, overriding the manifest
        --moe <KEY=VALUE,...>   Mixture of experts trained, overriding the manifest: experts=16,used=4
+       --mtp                   Train a multi-token-prediction head in the model, overriding the manifest
+       --no-mtp                Leave the multi-token-prediction head out, when training or converting
   -q,  --quantization <QUANT>  Weight format written, overriding the manifest
   -cs, --context-size <N>      Context length the model declares, overriding the manifest
   -o,  --output <FILE>         Where the model is written, overriding the manifest
@@ -173,6 +175,14 @@ struct Args {
     /// Mixture of experts trained, overriding the manifest: `experts=16,used=4`.
     #[arg(long, value_name = "KEY=VALUE,...", value_parser = moe::Moe::parse, conflicts_with = "model")]
     moe: Option<moe::Moe>,
+
+    /// Train a multi-token-prediction head in the model, overriding the manifest.
+    #[arg(long, conflicts_with_all = ["model", "no_mtp"])]
+    mtp: bool,
+
+    /// Leave the multi-token-prediction head out, when training or converting.
+    #[arg(long = "no-mtp")]
+    no_mtp: bool,
 
     /// Weight format written, overriding the manifest.
     #[arg(short = 'q', long, value_name = "QUANT")]
@@ -458,7 +468,10 @@ fn main() -> Result<()> {
             if let Some(path) = file {
                 // No format: the tensors are copied as stored.
                 if args.quantization.is_none()
-                    && (layout.split.is_set() || layout.keep_split || !layout.edits.is_empty())
+                    && (layout.split.is_set()
+                        || layout.keep_split
+                        || layout.no_mtp
+                        || !layout.edits.is_empty())
                 {
                     return rewrite(&path, args.output.as_deref(), &layout);
                 }
@@ -482,7 +495,8 @@ fn main() -> Result<()> {
                     // to, which is kept beside the result.
                     let measured = match &args.calibration {
                         Some(_) => {
-                            let source = hf::run(&checkpoint, None, Ftype::Bf16, None)?;
+                            let source =
+                                hf::run(&checkpoint, None, Ftype::Bf16, None, !layout.no_mtp)?;
                             if measure_only(&source)?.is_some() {
                                 return Ok(());
                             }
@@ -493,7 +507,7 @@ fn main() -> Result<()> {
                     let matrix = measured.as_ref().or(matrix.as_ref());
                     if auto.is_some() {
                         // Chosen from the BF16 file the checkpoint converts to.
-                        let source = hf::run(&checkpoint, None, Ftype::Bf16, None)?;
+                        let source = hf::run(&checkpoint, None, Ftype::Bf16, None, !layout.no_mtp)?;
                         return convert(
                             args.output.as_deref(),
                             &source,
@@ -510,7 +524,13 @@ fn main() -> Result<()> {
                              convert the checkpoint first"
                         );
                     }
-                    let written = hf::run(&checkpoint, args.output.clone(), ftype, matrix)?;
+                    let written = hf::run(
+                        &checkpoint,
+                        args.output.clone(),
+                        ftype,
+                        matrix,
+                        !layout.no_mtp,
+                    )?;
                     finish_checkpoint(&written, &layout)
                 }
                 None => bail!(
@@ -557,6 +577,7 @@ fn layout_of(args: &Args) -> Result<Layout> {
         keep_split: args.keep_split,
         pure: args.pure,
         requantize: args.allow_requantize,
+        no_mtp: args.no_mtp,
         edits,
     })
 }
@@ -571,7 +592,10 @@ fn rewrite(source: &Path, output: Option<&Path>, layout: &Layout) -> Result<()> 
     if layout.keep_split && layout.split.is_set() {
         bail!("--keep-split keeps the source's shards; --split-max-* cuts new ones — give one");
     }
-    let set = shards::Source::open(source)?;
+    let set = layout.open(source)?;
+    if layout.no_mtp && output.is_none() && !layout.split.is_set() {
+        bail!("--no-mtp writes a new file: name it with --output");
+    }
     if !layout.split.is_set() && output.is_none() {
         if layout.edits.is_empty() {
             bail!("nothing to change: name an output, a shard limit or a metadata edit");
@@ -616,8 +640,10 @@ fn copy_groups(
         .iter()
         .map(|t| (t.name.as_str(), t.dims.as_slice(), t.ggml_type))
         .collect();
+    let head = shards::mtp_tensors(metadata, set.tensors.iter().map(|t| t.name.as_str()));
     Ok(shards::groups(
         &sizes,
+        &head,
         split,
         shards::overheads(metadata, &records, set.alignment)?,
     ))
@@ -630,7 +656,7 @@ fn merge(source: &Path, output: Option<&Path>, layout: &Layout) -> Result<()> {
             "--merge copies tensors as stored: --pure, --allow-requantize and --keep-split do not apply"
         );
     }
-    let set = shards::Source::open(source)?;
+    let set = layout.open(source)?;
     if !set.is_split() {
         bail!(
             "{} is one file, not the first shard of a set",
@@ -861,6 +887,9 @@ fn override_manifest(manifest: &mut Manifest, args: &Args) {
     if let Some(moe) = &args.moe {
         manifest.moe.update(moe);
     }
+    if args.mtp || args.no_mtp {
+        manifest.mtp = args.mtp;
+    }
     if let Some(output) = &args.output {
         manifest.output = Some(output.clone());
     }
@@ -922,6 +951,9 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         "experts     {} of {} a token, {} wide, beside a shared one {} wide",
         size.experts_used, size.experts, size.expert_ffn, size.shared_ffn
     );
+    if manifest.mtp {
+        println!("MTP head    one more block, in the model's own file");
+    }
     println!("output      {}", ftype.name());
     // The devices this machine offers, in the order this tool would use
     // them. Training sends its large matrix products to the discrete card
@@ -1125,10 +1157,11 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             output: &output,
         };
         stages::phase("corpus, tokenizer and tokens ready");
-        let written = train_and_write(
-            &run,
-            Config::from_size(arch, &size, vocabulary.len(), vocabulary.eos, context),
-        )?;
+        let shape = Config {
+            mtp: manifest.mtp,
+            ..Config::from_size(arch, &size, vocabulary.len(), vocabulary.eos, context)
+        };
+        let written = train_and_write(&run, shape)?;
         println!(
             "\nwrote {} ({}) in {}",
             output.display(),
@@ -1581,8 +1614,22 @@ struct Layout {
     pure: bool,
     /// Quantized source tensors are read back and quantized again.
     requantize: bool,
+    /// The multi-token-prediction head is left out.
+    no_mtp: bool,
     /// Metadata changes, in order.
     edits: Vec<shards::Edit>,
+}
+
+impl Layout {
+    /// The model at `path`, without its multi-token-prediction head when
+    /// that is left out.
+    fn open(&self, path: &Path) -> Result<shards::Source> {
+        let mut set = shards::Source::open(path)?;
+        if self.no_mtp {
+            set.drop_mtp()?;
+        }
+        Ok(set)
+    }
 }
 
 fn convert(
@@ -1596,7 +1643,7 @@ fn convert(
 ) -> Result<()> {
     let started = Instant::now();
     let format = if auto { "auto" } else { ftype.name() };
-    let set = shards::Source::open(source)?;
+    let set = layout.open(source)?;
     let file = set.as_file();
     let architecture = file
         .metadata
@@ -1754,6 +1801,7 @@ fn convert(
     }
 
     optimize::apply_overrides(&mut plans, &options.overrides)?;
+    imatrix::settle_head(ftype, &metadata, &mut plans, matrix);
     imatrix::require(ftype, &plans, matrix)?;
     if let Some(matrix) = matrix {
         matrix.apply(&plans, &mut metadata)?;
@@ -1761,13 +1809,13 @@ fn convert(
     shards::apply(&mut metadata, &layout.edits)?;
 
     // The shards: the source's own, or cut to the limits given.
+    let head = shards::mtp_tensors(&metadata, plans.iter().map(|p| p.name.as_str()));
     let groups: Vec<Vec<usize>> = if layout.keep_split {
-        let mut by_shard = vec![Vec::new(); set.paths.len()];
-        for (p, plan) in plans.iter().enumerate() {
-            by_shard[set.shard_of[index[plan.name.as_str()]]].push(p);
-        }
-        by_shard.retain(|g| !g.is_empty());
-        by_shard
+        let shard_of: Vec<usize> = plans
+            .iter()
+            .map(|p| set.shard_of[index[p.name.as_str()]])
+            .collect();
+        shards::kept_groups(&shard_of, &head, set.paths.len())
     } else {
         let sizes: Vec<u64> = plans
             .iter()
@@ -1779,6 +1827,7 @@ fn convert(
             .collect();
         shards::groups(
             &sizes,
+            &head,
             &layout.split,
             shards::overheads(&metadata, &records, 32)?,
         )
@@ -2113,6 +2162,7 @@ mod tests {
         assert!(args.architecture.is_none());
         assert!(args.training_size.is_none());
         assert!(args.moe.is_none());
+        assert!(!args.mtp && !args.no_mtp);
         assert!(args.quantization.is_none());
         assert!(args.context_size.is_none());
         assert!(args.output.is_none());
@@ -2174,6 +2224,30 @@ mod tests {
         ] {
             assert!(Args::try_parse_from(refused).is_err(), "{refused:?}");
         }
+    }
+
+    /// `--mtp` and `--no-mtp` decide over the manifest either way; only the
+    /// second says anything about a model that is converted.
+    #[test]
+    fn the_mtp_head_is_taken_from_the_manifest_and_the_command_line() {
+        for (field, option, expected) in [
+            ("false", None, false),
+            ("true", None, true),
+            ("false", Some("--mtp"), true),
+            ("true", Some("--no-mtp"), false),
+        ] {
+            let args = Args::parse_from(["orangu-gguf", "m.json"].into_iter().chain(option));
+            let mut manifest = Manifest::parse(&format!(
+                r#"{{"mtp": {field}, "repositories": [{{"url": "u", "license": "MIT"}}]}}"#
+            ))
+            .unwrap();
+            override_manifest(&mut manifest, &args);
+            assert_eq!(manifest.mtp, expected, "{field} {option:?}");
+        }
+        let parse = |given: &[&str]| Args::try_parse_from([&["orangu-gguf"], given].concat());
+        assert!(parse(&["-m", "a.gguf", "--no-mtp"]).is_ok());
+        assert!(parse(&["-m", "a.gguf", "--mtp"]).is_err());
+        assert!(parse(&["m.json", "--mtp", "--no-mtp"]).is_err());
     }
 
     /// The completion scripts offer every architecture there is.

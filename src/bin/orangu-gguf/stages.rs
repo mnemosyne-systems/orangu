@@ -72,6 +72,8 @@ pub enum Stage {
     MoeBackward,
     OutputHead,
     OutputHeadBackward,
+    MtpJoin,
+    MtpJoinBackward,
     GradientFold,
 }
 
@@ -102,6 +104,8 @@ impl Stage {
         Stage::MoeBackward,
         Stage::OutputHead,
         Stage::OutputHeadBackward,
+        Stage::MtpJoin,
+        Stage::MtpJoinBackward,
         Stage::GradientFold,
     ];
 
@@ -132,12 +136,14 @@ impl Stage {
             Stage::MoeBackward => "moe backward",
             Stage::OutputHead => "output head",
             Stage::OutputHeadBackward => "output head bwd",
+            Stage::MtpJoin => "mtp join",
+            Stage::MtpJoinBackward => "mtp join backward",
             Stage::GradientFold => "gradient fold",
         }
     }
 }
 
-const COUNT: usize = 26;
+const COUNT: usize = 28;
 
 static NANOS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];

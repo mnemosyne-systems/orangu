@@ -3230,17 +3230,28 @@ fn prepare(args: Args) -> Result<Prepared> {
         })
         .flatten();
 
-    // The served model's own multi-token-prediction head, when one shipped
-    // beside its weights. Nothing asks for it: a head is part of the model's
-    // own release, `orangu-server download` fetches it with the weights, and
-    // the only reason it is not simply always on is that most models have
-    // none. `ORANGU_NO_MTP` turns it off — the control arm an A/B of drafting
-    // needs, and the way out if a head ever costs more than it saves.
-    let mtp = match dflash_head.or_else(|| mtp_head_path(&weights_source)) {
-        Some(path) if !crate::engine::env::flag_on("ORANGU_NO_MTP") => {
-            let attach = || -> Result<engine::generate::MtpDraft> {
+    // The served model's own multi-token-prediction head: the one in its
+    // file, else one that shipped beside its weights. Nothing asks for it: a
+    // head is part of the model's own release, `orangu-server download`
+    // fetches it with the weights, and the only reason it is not simply
+    // always on is that most models have none. `ORANGU_NO_MTP` turns it off —
+    // the control arm an A/B of drafting needs, and the way out if a head
+    // ever costs more than it saves.
+    let head_source = dflash_head.map(HeadSource::Beside).or_else(|| {
+        if carries_mtp_head(&loaded) {
+            // Where this model's passes export no state for a head to read,
+            // there is nothing to attach and nothing wrong with the file.
+            model.mtp_state_width().map(|_| HeadSource::Within)
+        } else {
+            mtp_head_path(&weights_source).map(HeadSource::Beside)
+        }
+    });
+    let mtp = match head_source {
+        Some(source) if !crate::engine::env::flag_on("ORANGU_NO_MTP") => {
+            let attach = || -> Result<Option<engine::generate::MtpDraft>> {
                 let head = load_mtp_head(
-                    &path,
+                    &source,
+                    &weights_source,
                     model.as_ref(),
                     &backend,
                     head_draft_tokens(model.as_ref(), &conf),
@@ -3253,10 +3264,31 @@ fn prepare(args: Args) -> Result<Prepared> {
                 // verification actually calls — probing the other would
                 // answer a question nobody asked.
                 supports_multi_position_with_states(model.as_ref(), &architecture)?;
-                Ok(head)
+                // A head in the model's own file came with the model rather
+                // than being put beside it, so it has to earn its place,
+                // unless a draft length was asked for.
+                if matches!(source, HeadSource::Within) && !draft_tokens_set(&conf) {
+                    let longest = head.tokens;
+                    let tokens = engine::head_probe::draft_length(
+                        model.as_ref(),
+                        head.head.as_ref(),
+                        longest,
+                    )
+                    .context("timing the draft head")?;
+                    return Ok(tokens.map(|tokens| engine::generate::MtpDraft { tokens, ..head }));
+                }
+                Ok(Some(head))
             };
             match attach() {
-                Ok(head) => {
+                Ok(None) => {
+                    log::info!(
+                        "orangu-server: multi-token-prediction head {} not used: decoding \
+                         without it is faster on this machine",
+                        source.label()
+                    );
+                    None
+                }
+                Ok(Some(head)) => {
                     log::info!(
                         "orangu-server: multi-token-prediction head {} attached ({} drafted \
                          tokens per verification)",
@@ -3273,7 +3305,7 @@ fn prepare(args: Args) -> Result<Prepared> {
                 Err(err) => {
                     log::warn!(
                         "orangu-server: multi-token-prediction head {} not attached: {err:#}",
-                        path.display()
+                        source.label()
                     );
                     None
                 }
@@ -3870,21 +3902,27 @@ fn listener_fd(listener: &tokio::net::TcpListener) -> i32 {
     }
 }
 
-/// How many tokens the draft proposes per verification: the config key,
-/// overridden for one run by `ORANGU_SPEC_DRAFT` — the variable the
-/// prompt-lookup path already used, kept so a sweep of drafting depth reads
-/// the same whichever drafter is in play.
+/// Whether the configuration file or `ORANGU_SPEC_DRAFT` sets how many
+/// tokens a draft has.
+fn draft_tokens_set(conf: &ServerConfiguration) -> bool {
+    conf.draft_tokens_set || std::env::var_os("ORANGU_SPEC_DRAFT").is_some()
+}
+
 /// How many tokens a model's own head drafts: [`draft_tokens`] where
 /// `ORANGU_SPEC_DRAFT` or the file sets it, the model's preferred length
 /// (`ModelForward::head_draft_tokens`) otherwise.
 fn head_draft_tokens(model: &dyn ModelForward, conf: &ServerConfiguration) -> usize {
-    let set = conf.draft_tokens_set || std::env::var_os("ORANGU_SPEC_DRAFT").is_some();
+    let set = draft_tokens_set(conf);
     match model.head_draft_tokens() {
         Some(n) if !set => n,
         _ => draft_tokens(conf.draft_tokens),
     }
 }
 
+/// How many tokens the draft proposes per verification: the config key,
+/// overridden for one run by `ORANGU_SPEC_DRAFT` — the variable the
+/// prompt-lookup path already used, kept so a sweep of drafting depth reads
+/// the same whichever drafter is in play.
 fn draft_tokens(configured: usize) -> usize {
     std::env::var("ORANGU_SPEC_DRAFT")
         .ok()
@@ -4324,20 +4362,54 @@ fn mtp_head_path(source: &ModelSource) -> Option<PathBuf> {
     heads.into_iter().next()
 }
 
-/// Loads the head at `path` against the model it drafts for.
+/// Where a multi-token-prediction head's tensors are.
+enum HeadSource {
+    /// The last block of the served model's own file or shard set.
+    Within,
+    /// A file of its own beside the model.
+    Beside(PathBuf),
+}
+
+impl HeadSource {
+    fn label(&self) -> String {
+        match self {
+            HeadSource::Within => "in the model's own file".to_string(),
+            HeadSource::Beside(path) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mtp head")
+                .to_string(),
+        }
+    }
+}
+
+/// Whether the served model's own file holds a multi-token-prediction head:
+/// it declares one, and the projection every head starts with is there.
+fn carries_mtp_head(loaded: &LoadedModel) -> bool {
+    loaded
+        .draft_block_start()
+        .is_some_and(|block| loaded.has_tensor(&format!("blk.{block}.nextn.eh_proj.weight")))
+}
+
+/// Loads the head `source` names against `model`, which it drafts for and
+/// `weights` holds.
 ///
 /// No vocabulary check of its own and no second backend, unlike
 /// [`load_draft_model`]: a head predicts through the served model's output
 /// projection (borrowing it outright, on a `shared-` export), so there are
 /// not two vocabularies here to disagree.
 fn load_mtp_head(
-    path: &Path,
+    source: &HeadSource,
+    weights: &ModelSource,
     model: &dyn ModelForward,
     backend: &Arc<dyn Backend>,
     tokens: usize,
 ) -> Result<engine::generate::MtpDraft> {
-    let loaded =
-        engine::loader::LoadedModel::open_head(path).context("loading draft head weights")?;
+    let loaded = match source {
+        HeadSource::Within => weights.load(),
+        HeadSource::Beside(path) => LoadedModel::open_head(path),
+    }
+    .context("loading draft head weights")?;
     let unsupported = engine::backend::unsupported_tensor_types(loaded.tensor_types(), &**backend);
     if !unsupported.is_empty() {
         bail!(
@@ -4346,11 +4418,7 @@ fn load_mtp_head(
         );
     }
     let head = model.load_mtp_head(&loaded, backend)?;
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mtp head")
-        .to_string();
+    let label = source.label();
     Ok(engine::generate::MtpDraft {
         head,
         tokens,

@@ -911,8 +911,15 @@ pub fn run<N: Network>(
             status.norm = norm;
         }
         if options.eval_every > 0 && (done % options.eval_every == 0 || done == options.steps) {
-            let validation = validate(model, tokens, validation_start, options);
+            let (validation, head) = validate(model, tokens, validation_start, options);
             println!("  validation loss {validation:.4}");
+            if let Some(head) = head {
+                println!(
+                    "  MTP head loss {:.4}, its choice the model's own at {:.1}% of positions",
+                    head.loss,
+                    head.agreed * 100.0
+                );
+            }
             // The validation pass is not training, so it does not count
             // against the rate the next line reports.
             let mut status = status.lock().unwrap_or_else(|e| e.into_inner());
@@ -955,18 +962,45 @@ pub fn run<N: Network>(
 
 /// Mean loss over held-out windows. Fixed offsets, so two runs measure the
 /// same thing and the number is comparable across steps.
-pub fn validate<N: Network>(model: &N, tokens: &Tokens, start: usize, options: &Options) -> f32 {
+pub fn validate<N: Network>(
+    model: &N,
+    tokens: &Tokens,
+    start: usize,
+    options: &Options,
+) -> (f32, Option<HeadScore>) {
     let need = options.sequence + 1;
     let span = tokens.len() - start;
     let count = VALIDATION_SEQUENCES.min(span / need).max(1);
     let stride = (span - need) / count;
     let mut total = 0.0;
+    let mut heads: Option<HeadScore> = None;
     for i in 0..count {
         let at = start + i * stride;
         let window = tokens.window(at, need);
-        total += model.pass(&window[..options.sequence], &window[1..], None);
+        let (loss, head) = model.evaluate(&window[..options.sequence], &window[1..]);
+        total += loss;
+        if let Some(h) = head {
+            let sum = heads.get_or_insert_default();
+            sum.loss += h.loss;
+            sum.agreed += h.agreed;
+        }
     }
-    total / count as f32
+    let n = count as f32;
+    let head = heads.map(|h| HeadScore {
+        loss: h.loss / n,
+        agreed: h.agreed / n,
+    });
+    (total / n, head)
+}
+
+/// How a multi-token-prediction head does over a pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeadScore {
+    /// Its cross-entropy on the next token.
+    pub loss: f32,
+    /// The share of positions at which its most likely token is the
+    /// model's: what greedy decoding would accept of its drafts.
+    pub agreed: f32,
 }
 
 /// A model the loop trains: its tensors, its parameters, one pass, and its
@@ -983,6 +1017,9 @@ pub trait Network: Sized + Sync {
     /// The cross-entropy of predicting `targets`, with the gradient of the
     /// training objective added into `grads` when one is supplied.
     fn pass(&self, inputs: &[u32], targets: &[u32], grads: Option<&mut [f32]>) -> f32;
+    /// The cross-entropy of predicting `targets`, and how the model's
+    /// multi-token-prediction head does, if it has one.
+    fn evaluate(&self, inputs: &[u32], targets: &[u32]) -> (f32, Option<HeadScore>);
     /// The ranges of the flat gradient that are each one block's own: only
     /// that block's backward writes there. Empty when the model reports
     /// none, and a step then folds whole sequences.
@@ -1014,10 +1051,12 @@ pub trait Network: Sized + Sync {
 }
 
 /// The name of the model a checkpoint's version field says it holds.
-fn kind_name(kind: u32) -> &'static str {
-    match kind {
-        1 => "qwen3",
-        _ => crate::model4::Arch::of_kind(kind).map_or("unknown", |a| a.name()),
+fn kind_name(kind: u32) -> String {
+    match crate::model4::Arch::of_kind(kind) {
+        Some((arch, false)) => arch.name().to_string(),
+        Some((arch, true)) => format!("{}-with-MTP-head", arch.name()),
+        None if kind == 1 => "qwen3".to_string(),
+        None => "unknown".to_string(),
     }
 }
 

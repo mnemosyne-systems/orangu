@@ -31,8 +31,13 @@
 //!   ([`Transform::TileHeads`]).
 //! - **Multi-axis rotation** in three sections, written as four.
 //!
-//! The vision tower belongs to a projector file and the multi-token
-//! prediction head to a drafter; neither is converted here.
+//! - **A multi-token-prediction head** after the last block, when the
+//!   checkpoint has one and it is not left out: one more full-attention
+//!   block, a pair of norms and a projection in front of it, a norm behind.
+//!   It is counted in `block_count`, and `nextn_predict_layers` says how
+//!   many of those blocks are its.
+//!
+//! The vision tower belongs to a projector file and is not converted here.
 
 use anyhow::{Result, anyhow, bail};
 use orangu::gguf::GgufValue;
@@ -52,8 +57,17 @@ fn architecture(hf: &str) -> Option<&'static str> {
     })
 }
 
-/// Checkpoint prefixes of the parts other files carry.
-const ELSEWHERE: [&str; 3] = ["model.visual.", "mtp.", "model.mtp."];
+/// Checkpoint prefix of the part another file carries.
+const ELSEWHERE: &str = "model.visual.";
+
+/// The multi-token-prediction head's tensors beside its block's. The norms
+/// are offsets from one, as the blocks' are.
+const MTP: [(&str, &str); 4] = [
+    ("fc.weight", "nextn.eh_proj.weight"),
+    ("pre_fc_norm_embedding.weight", "nextn.enorm.weight"),
+    ("pre_fc_norm_hidden.weight", "nextn.hnorm.weight"),
+    ("norm.weight", "nextn.shared_head_norm.weight"),
+];
 
 /// Per-block suffixes shared by both kinds of layer.
 const COMMON: [(&str, &str); 5] = [
@@ -146,13 +160,20 @@ impl Heads {
     }
 }
 
-pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option<Conversion>> {
+pub fn plan(
+    hf: &str,
+    config: &Value,
+    weights: &SafeTensorsSet,
+    mtp: bool,
+) -> Result<Option<Conversion>> {
     let Some(arch) = architecture(hf) else {
         return Ok(None);
     };
     let layers = require_usize(config, &["num_hidden_layers"])?;
     let embed = require_usize(config, &["hidden_size"])?;
     let heads = require_usize(config, &["num_attention_heads"])?;
+    let mtp_root = super::mtp_root(weights);
+    let head_blocks = if mtp { super::mtp_blocks(weights) } else { 0 };
     let kv_heads = find_usize(config, &["num_key_value_heads"]).unwrap_or(heads);
     let vocab_size = require_usize(config, &["vocab_size"])?;
     let head_dim = find_usize(config, &["head_dim"]).unwrap_or(embed / heads);
@@ -198,7 +219,10 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
 
     let key = |k: &str| format!("{arch}.{k}");
     let mut metadata: Vec<(String, GgufValue)> = vec![
-        (key("block_count"), GgufValue::U32(layers as u32)),
+        (
+            key("block_count"),
+            GgufValue::U32((layers + head_blocks) as u32),
+        ),
         (
             key("context_length"),
             GgufValue::U32(require_usize(config, &["max_position_embeddings"])? as u32),
@@ -281,6 +305,13 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         ),
     ]);
 
+    if head_blocks > 0 {
+        metadata.push((
+            key("nextn_predict_layers"),
+            GgufValue::U32(head_blocks as u32),
+        ));
+    }
+
     let root = ["model.language_model", "model"]
         .into_iter()
         .find(|r| weights.has(&format!("{r}.embed_tokens.weight")))
@@ -288,7 +319,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     let skipped: Vec<String> = weights
         .names()
         .into_iter()
-        .filter(|n| ELSEWHERE.iter().any(|p| n.starts_with(p)))
+        .filter(|n| n.starts_with(ELSEWHERE) || (!mtp && n.starts_with(mtp_root)))
         .map(str::to_string)
         .collect();
     // Every RMSNorm but the delta rule's output norm is an offset from one.
@@ -299,11 +330,17 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         Source::tensor(format!("{root}.embed_tokens.weight")),
     )];
     let layer_prefix = format!("{root}.layers");
-    for layer in 0..layers {
-        let full = (layer + 1) % interval == 0;
+    for layer in 0..layers + head_blocks {
+        // The head's blocks follow the model's, and always attend.
+        let head = layer.checked_sub(layers);
+        let full = head.is_some() || (layer + 1) % interval == 0;
+        let block = match head {
+            Some(index) => format!("{mtp_root}.layers.{index}"),
+            None => format!("{layer_prefix}.{layer}"),
+        };
         let own: &[(&str, &str)] = if full { &ATTENTION } else { &LINEAR };
         for &(suffix, name) in COMMON.iter().chain(own).chain(&SHARED) {
-            let source = format!("{layer_prefix}.{layer}.{suffix}");
+            let source = format!("{block}.{suffix}");
             if !weights.has(&source) {
                 continue;
             }
@@ -319,12 +356,23 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
             }
             tensors.push(mapped);
         }
-        tensors.extend(super::llama::experts(
-            config,
-            weights,
-            &layer_prefix,
-            layer,
-        )?);
+        tensors.extend(match head {
+            Some(index) => super::mtp_experts(config, weights, index, layer)?,
+            None => super::llama::experts(config, weights, &layer_prefix, layer)?,
+        });
+    }
+    if head_blocks > 0 {
+        for (source, name) in MTP {
+            let mapped = Mapped::new(
+                format!("blk.{layers}.{name}"),
+                Source::tensor(format!("{mtp_root}.{source}")),
+            );
+            tensors.push(if offset(name) {
+                mapped.with(Transform::AddOne)
+            } else {
+                mapped
+            });
+        }
     }
     tensors.push(
         Mapped::new(
@@ -354,7 +402,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         architecture: arch,
         metadata,
         tensors,
-        layers,
+        layers: layers + head_blocks,
         vocab_size,
         tokenizer: super::tokenizer::Style::ByteLevel,
         tokenizer_overrides: Vec::new(),

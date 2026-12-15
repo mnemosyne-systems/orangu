@@ -2487,8 +2487,9 @@ is rejected it goes back to that copy and the accepted tokens run again.
 what plain decoding emits, up to the same rounding. A draft
 model that is itself hybrid is not used — its state cannot be cut back to an
 accepted prefix — and prompt lookup drafts in its place. A hybrid model's own
-multi-token-prediction head is used (`qwen4exp`, and a dense `qwen35` that is
-split across devices or on the CPU, see `ORANGU_QWEN35_MTP`). Both speculate
+multi-token-prediction head is used (`qwen4exp`, and a `qwen35` or
+`qwen35moe` that is split across devices or on the CPU, see
+`ORANGU_QWEN35_MTP`). Both speculate
 with it by default. On a Vulkan card `qwen4exp` verifies each recurrent layer
 over a draft's rows as one device submission, keeping the state behind every
 row there, and its head drafts one token a verify unless `draft_tokens` or
@@ -2555,15 +2556,35 @@ over it.
 
 Some models ship a **draft head** of their own: one decoder block, trained
 alongside the model, that predicts the token _after_ the one just produced.
+It is either in the model's own file, as the block after its last layer — how
+`orangu-gguf` writes one, see
+[Multi-token prediction](#multi-token-prediction) — or in a file of its own:
 `unsloth/Qwen3.8-Flash-Next-GGUF` carries several in an `MTP/` folder.
 
-There is nothing to configure. `orangu-server download` fetches the best head
-in the repository along with the weights, and the server attaches whichever
-head it finds beside the model it is serving:
+There is nothing to configure. A head in the model's file is found there, in
+the first shard or any other. Otherwise `orangu-server download` fetches the
+best head in the repository along with the weights, and the server attaches
+whichever head it finds beside the model it is serving:
 
 ```text
 orangu-server: multi-token-prediction head mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf attached (4 drafted tokens per verification)
 ```
+
+A head in the model's own file is timed first. As the server starts, it
+measures a decode step against drafting with the head and checking the
+drafts, at several draft lengths, and uses the head at the fastest length if
+that beats decoding without it. Where it does not — often a small model, or a
+processor that gains little from checking several tokens at once — the server
+says so and decodes without the head:
+
+```text
+orangu-server: multi-token-prediction head in the model's own file not used: decoding without it is faster on this machine
+```
+
+Setting `draft_tokens` or `ORANGU_SPEC_DRAFT` attaches it at that length
+without timing it. A model whose architecture has no head support here, or
+whose passes do not export the state the head reads, is served as if the file
+had none.
 
 A head is not a second model. It reads the token just produced **and the
 served model's own hidden state at the position before it**, which is what
@@ -2592,10 +2613,8 @@ more than one only turns the loser's misses into a second wasted verification.
 `ORANGU_NO_MTP=1` turns the head off, which is how to measure what it is
 worth.
 
-Three limits are worth knowing, and none of them can affect what is emitted:
+Two limits are worth knowing, and none of them can affect what is emitted:
 
-- A head drafts only on a model without recurrent layers. A head shipped
-  with a hybrid model is attached and not used.
 - A head sees only the prompt the server actually forwarded for this request.
   A prefix served out of the KV cache (a follow-up turn in the same
   conversation) never reaches it, because the hidden states it would pair
@@ -6086,7 +6105,9 @@ That shape is not unique to this model. `glm-dsa` and the whole Qwen 3.5
 family do the same, and `unsloth/Qwen3.8-27B-GGUF` is the plainest example:
 `block_count` is 65, `blk.64` is the draft head, and the trunk is the 64
 blocks before it. All of them are handled the same way — the head is
-identified from `nextn_predict_layers` and never loaded.
+identified from `nextn_predict_layers`, and the trunk stops before it. Only
+[drafting](#multi-token-prediction-heads) reads it, for the architectures
+whose head this server runs.
 
 Not implemented for this model: embeddings requests, and reporting its
 reasoning separately as `reasoning_content`. It reasons inline before

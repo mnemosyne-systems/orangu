@@ -37,6 +37,7 @@
 //!   "architecture": "qwen4exp",
 //!   "training_size": "1b",
 //!   "moe": { "experts": 32, "used": 4 },
+//!   "mtp": true,
 //!   "context_size": "256k",
 //!   "quantization": "bf16",
 //!   "repositories": [
@@ -174,6 +175,9 @@ fn default_seed() -> u64 {
 fn default_jobs() -> usize {
     4
 }
+fn default_mtp() -> bool {
+    true
+}
 fn default_log_every() -> u64 {
     60
 }
@@ -226,6 +230,10 @@ pub struct Manifest {
     /// The mixture of experts, where it differs from the size's own.
     #[serde(default)]
     pub moe: Moe,
+    /// Whether the model has a multi-token-prediction head: one more block,
+    /// trained with it and written into its file.
+    #[serde(default = "default_mtp")]
+    pub mtp: bool,
     /// The context length the finished model declares: `8192`, `8k`, `256k`.
     #[serde(default = "default_context_size")]
     pub context_size: String,
@@ -671,6 +679,7 @@ mod tests {
         assert_eq!(m.name, "orangu");
         assert_eq!(m.training_size, "1b");
         assert_eq!(m.moe, Moe::default());
+        assert!(m.mtp);
         assert_eq!(m.architecture, "qwen4exp");
         assert_eq!(m.context_size, "256k");
         assert_eq!(m.quantization, "bf16");
@@ -704,7 +713,7 @@ mod tests {
             r#"{
                  "name": "n", "license": "Apache-2.0", "description": "d",
                  "training_size": "1b", "context_size": "8k", "quantization": "q4_k_m",
-                 "moe": {"experts": 12},
+                 "moe": {"experts": 12}, "mtp": false,
                  "vocab_size": 16384, "sequence_length": 512, "batch": 2,
                  "steps": 1234, "epochs": 3.0, "learning_rate": 0.0004, "seed": 7,
                  "log_every": 5, "eval_every": 0, "checkpoint_every": 50,
@@ -722,6 +731,7 @@ mod tests {
         assert_eq!(m.context_size, "8k");
         assert_eq!(m.quantization, "q4_k_m");
         assert_eq!(m.moe.experts, Some(12));
+        assert!(!m.mtp);
         assert_eq!(m.vocab_size, 16384);
         assert_eq!(m.sequence_length, 512);
         assert_eq!(m.batch, 2);
