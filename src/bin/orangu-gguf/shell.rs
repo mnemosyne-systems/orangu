@@ -72,14 +72,14 @@ _orangu_gguf() {
             COMPREPLY=( $(compgen -W "fp dwarf" -- "$cur") )
             return 0
             ;;
-        -ts|--training-size|-cs|--context-size|--flamegraph-freq|--split-max-size|--split-max-tensors|--set|--delete|--override-kv)
+        -ts|--training-size|--moe|-cs|--context-size|--flamegraph-freq|--split-max-size|--split-max-tensors|--set|--delete|--override-kv)
             return 0
             ;;
     esac
 
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
-            "-m --model -a --architecture -ts --training-size -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --tensor-type \
+            "-m --model -a --architecture -ts --training-size --moe -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --tensor-type \
              --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
@@ -114,6 +114,7 @@ _orangu_gguf() {
         '(-m --model)'{-m,--model}'[Convert this GGUF file, checkpoint directory or HF repo instead of training]:model:_files -g "*.gguf"' \
         '(-a --architecture)'{-a,--architecture}'[Architecture trained, overriding the manifest]:architecture:(qwen4exp qwen35moe)' \
         '(-ts --training-size)'{-ts,--training-size}'[Training size for this run, overriding the manifest]:size:' \
+        '--moe[Mixture of experts trained, overriding the manifest]:key=value,...:' \
         '(-q --quantization)'{-q,--quantization}'[Weight format written, overriding the manifest]:quantization:_orangu_gguf_quantizations' \
         '(-cs --context-size)'{-cs,--context-size}'[Context length the model declares, overriding the manifest]:n:' \
         '(-o --output)'{-o,--output}'[Where the model is written, overriding the manifest]:output:_files' \
@@ -172,6 +173,7 @@ complete -c orangu-gguf -n '__fish_is_first_arg' -k -a '(__fish_complete_suffix 
 complete -c orangu-gguf -s m -l model              -r -k -a '(__fish_complete_suffix .gguf)' -d 'Convert this GGUF file, checkpoint directory or HF repo instead of training'
 complete -c orangu-gguf -s a -l architecture       -x -a 'qwen4exp qwen35moe' -d 'Architecture trained, overriding the manifest'
 complete -c orangu-gguf -o ts -l training-size     -x -d 'Training size for this run, overriding the manifest'
+complete -c orangu-gguf      -l moe                -x -d 'Mixture of experts trained, overriding the manifest'
 complete -c orangu-gguf -s q -l quantization       -x -a '(__orangu_gguf_quantizations)' -d 'Weight format written, overriding the manifest'
 complete -c orangu-gguf -o cs -l context-size      -x -d 'Context length the model declares, overriding the manifest'
 complete -c orangu-gguf -s o -l output             -r -d 'Where the model is written, overriding the manifest'
@@ -231,6 +233,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('-m', '--model', 'Convert this GGUF file, checkpoint directory or HF repo instead of training'),
         @('-a', '--architecture', 'Architecture trained, overriding the manifest'),
         @('-ts', '--training-size', 'Training size for this run, overriding the manifest'),
+        @('--moe', 'Mixture of experts trained, overriding the manifest'),
         @('-q', '--quantization', 'Weight format written, overriding the manifest'),
         @('-cs', '--context-size', 'Context length the model declares, overriding the manifest'),
         @('-o', '--output', 'Where the model is written, overriding the manifest'),
@@ -285,7 +288,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         { $_ -in '-q', '--quantization' } { return Offer (Quantizations) }
         { $_ -in '-a', '--architecture' } { return Offer @('qwen4exp', 'qwen35moe') }
         '--flamegraph-call-graph' { return Offer @('fp', 'dwarf') }
-        { $_ -in '-ts', '--training-size', '-cs', '--context-size', '--flamegraph-freq' } { return }
+        { $_ -in '-ts', '--training-size', '--moe', '-cs', '--context-size', '--flamegraph-freq' } { return }
     }
 
     if ($wordToComplete.StartsWith('-')) {

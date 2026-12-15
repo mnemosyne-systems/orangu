@@ -157,6 +157,7 @@ form says everything out loud:
 
   "architecture": "qwen4exp",
   "training_size": "1b",
+  "moe": { "experts": 32, "used": 4 },
   "context_size": "256k",
   "quantization": "bf16",
   "vocab_size": 32768,
@@ -192,6 +193,7 @@ outcome than a parse failure.
 |:---|:---|:---|
 | `architecture` | `qwen4exp` | `qwen4exp` or `qwen35moe`; see [Sizes](#sizes) |
 | `training_size` | `1b` | `tiny`, `smoke` or `1b`, for either architecture |
+| `moe` | *(per size)* | The mixture of experts, where it differs from the size's own; see [Mixture of experts](#mixture-of-experts) |
 | `context_size` | `256k` | The context length the model declares. Accepts `8192`, `8k`, `1M` |
 | `quantization` | `bf16` | The weight format written |
 | `calibration` | *(none)* | A text the trained model reads before it is written, measuring the importance matrix the weights are fitted to; required by the formats below three bits |
@@ -522,6 +524,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `-m`, `--model` | Convert this file, listed model, checkpoint directory or Hugging Face repository instead of training |
 | `-a`, `--architecture` | Override the manifest's architecture for this run: `qwen4exp` or `qwen35moe` |
 | `-ts`, `--training-size` | Override the manifest's size for this run |
+| `--moe KEY=VALUE,...` | Override parts of the manifest's mixture of experts: `experts=16,used=4`; see [Mixture of experts](#mixture-of-experts) |
 | `-q`, `--quantization` | Override the weight format written |
 | `-cs`, `--context-size` | Override the declared context length |
 | `-o`, `--output` | Override where the model is written |
@@ -547,11 +550,11 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--perplexity TEXT` | Print the perplexity of the `-m` model over the text, divided over the channel's gguf nodes when there are any |
 | `-s`, `--shell-completions` | Print the shell completion script and exit |
 
-The five overrides exist for the one-off — trying `smoke` before committing
+The six overrides exist for the one-off — trying `smoke` before committing
 to `1b`, or writing a second quantization of a model you already have.
 Anything you want to keep belongs in the manifest, where the next run will
-still find it. The file name carries the size but not the architecture, so give
-`-a` runs of one manifest an `-o` of their own. `-ts` and `-cs` are two letters behind a single dash, which
+still find it. The file name carries the size but not the architecture or the mixture,
+so give `-a` and `--moe` runs of one manifest an `-o` of their own. `-ts` and `-cs` are two letters behind a single dash, which
 most tools read as two separate short flags; they are accepted here anyway,
 in both the `-ts 1b` and `-ts=1b` spellings, alongside the long forms.
 
@@ -716,6 +719,61 @@ delta rule's output gate is a SiLU, where `qwen4exp`'s is a sigmoid.
 | `tiny` | 256 | 4 | 4 | 2 | 8 (2) | 256 | ~25M |
 | `smoke` | 768 | 8 | 6 | 2 | 16 (4) | 512 | ~0.23B |
 | `1b` | 1024 | 16 | 8 | 2 | 32 (4) | 512 | ~1.04B |
+
+### Mixture of experts
+
+Every block's feed-forward, in either architecture, is a mixture of
+experts: a router sends each token to a few of the block's experts, and a
+shared expert takes every token. The tables above give each size's own
+mixture. `moe` in the manifest changes it, and a key left out keeps the
+size's value:
+
+```json
+"training_size": "1b",
+"moe": { "experts": 64, "used": 4, "width": 512, "shared_width": 1024, "balance": 0.001 }
+```
+
+| Key | `tiny` | `smoke` | `1b` | Meaning |
+|:---|---:|---:|---:|:---|
+| `experts` | 8 | 16 | 32 | Routed experts in each block, from 2 to 512 |
+| `used` | 2 | 4 | 4 | Experts each token is sent to, at most `experts` |
+| `width` | 256 | 512 | 512 | A routed expert's hidden width, a multiple of 256 |
+| `shared_width` | 256 | 512 | 1024 | The shared expert's hidden width, a multiple of 256 |
+| `balance` | 0.001 | 0.001 | 0.001 | The weight of the load-balancing term; `0` turns it off |
+
+`--moe` changes the same keys for one run, over whatever the manifest says:
+
+```sh
+orangu-gguf manifest.json -ts smoke --moe experts=32,used=2 -o smoke-32x2.gguf
+```
+
+What each one costs:
+
+- **`experts`** adds parameters. A token still passes through only `used`
+  of them, so serving does no more arithmetic for it; a training step does
+  take longer, because it updates every parameter whatever the tokens used,
+  and the smaller the batch the more that counts. Each expert is 3 × hidden × `width` parameters in every
+  block, and training holds four numbers for each parameter, so it is
+  memory that limits it. Each expert also sees a smaller part of the
+  corpus, so more of them need more text.
+- **`used`** adds work to every token, in training and in serving, and no
+  parameters.
+- **`width`** adds both.
+- **`shared_width`** adds both too, for every token.
+- **`balance`** keeps the router from settling on a few experts and leaving
+  the rest untrained. It is part of the objective only, and is not written
+  into the model.
+
+The mixture is part of what a checkpoint holds, so `resume` and
+`export_only` need the one the run was started with, `balance` included; a
+different one is refused. The corpus, the tokenizer and the packed tokens
+do not depend on it and are reused. A value that cannot be trained is
+refused before anything is fetched, and the run's header prints the mixture
+in use:
+
+```
+experts     2 of 32 a token, 512 wide, beside a shared one 512 wide
+```
 
 ### Which size for what
 

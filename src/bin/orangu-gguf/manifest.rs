@@ -36,6 +36,7 @@
 //!   "license": "Apache-2.0",
 //!   "architecture": "qwen4exp",
 //!   "training_size": "1b",
+//!   "moe": { "experts": 32, "used": 4 },
 //!   "context_size": "256k",
 //!   "quantization": "bf16",
 //!   "repositories": [
@@ -71,7 +72,10 @@
 //! the manifest author's responsibility, which is exactly why the field is
 //! mandatory: it makes the claim explicit and reviewable.
 
-use crate::wikipedia::{self, Wikipedia};
+use crate::{
+    moe::Moe,
+    wikipedia::{self, Wikipedia},
+};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{
@@ -219,6 +223,9 @@ pub struct Manifest {
     /// One of the training sizes: `tiny`, `smoke` or `1b`.
     #[serde(default = "default_training_size")]
     pub training_size: String,
+    /// The mixture of experts, where it differs from the size's own.
+    #[serde(default)]
+    pub moe: Moe,
     /// The context length the finished model declares: `8192`, `8k`, `256k`.
     #[serde(default = "default_context_size")]
     pub context_size: String,
@@ -663,6 +670,7 @@ mod tests {
         let m = Manifest::parse(MINIMAL).unwrap();
         assert_eq!(m.name, "orangu");
         assert_eq!(m.training_size, "1b");
+        assert_eq!(m.moe, Moe::default());
         assert_eq!(m.architecture, "qwen4exp");
         assert_eq!(m.context_size, "256k");
         assert_eq!(m.quantization, "bf16");
@@ -696,6 +704,7 @@ mod tests {
             r#"{
                  "name": "n", "license": "Apache-2.0", "description": "d",
                  "training_size": "1b", "context_size": "8k", "quantization": "q4_k_m",
+                 "moe": {"experts": 12},
                  "vocab_size": 16384, "sequence_length": 512, "batch": 2,
                  "steps": 1234, "epochs": 3.0, "learning_rate": 0.0004, "seed": 7,
                  "log_every": 5, "eval_every": 0, "checkpoint_every": 50,
@@ -712,6 +721,7 @@ mod tests {
         assert_eq!(m.training_size, "1b");
         assert_eq!(m.context_size, "8k");
         assert_eq!(m.quantization, "q4_k_m");
+        assert_eq!(m.moe.experts, Some(12));
         assert_eq!(m.vocab_size, 16384);
         assert_eq!(m.sequence_length, 512);
         assert_eq!(m.batch, 2);

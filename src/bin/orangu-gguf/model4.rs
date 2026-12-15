@@ -253,6 +253,8 @@ pub struct Size {
     pub experts_used: usize,
     pub expert_ffn: usize,
     pub shared_ffn: usize,
+    /// The load-balancing term's weight in the objective.
+    pub aux_coef: f32,
     pub ssm_k_heads: usize,
     pub ssm_v_heads: usize,
     pub ssm_dim: usize,
@@ -268,8 +270,9 @@ impl Size {
 }
 
 /// The sizes a manifest names, of either architecture: `qwen35moe` takes
-/// the same widths, blocks and experts and has no streams or indexer. Every `hidden`, expert width and shared
-/// width is a multiple of 256, the K-quants' super-block. Each has three
+/// the same widths, blocks and experts and has no streams or indexer. A
+/// manifest's `moe` changes the experts. Every `hidden`, expert width and
+/// shared width is a multiple of 256, the K-quants' super-block. Each has three
 /// delta-rule blocks to one attention block; `qwen4exp` has an indexer on
 /// every attention block, and the n-gram hash embedding on block 1.
 ///
@@ -291,6 +294,7 @@ pub const SIZES: &[Size] = &[
         experts_used: 2,
         expert_ffn: 256,
         shared_ffn: 256,
+        aux_coef: 0.001,
         ssm_k_heads: 2,
         ssm_v_heads: 4,
         ssm_dim: 64,
@@ -310,6 +314,7 @@ pub const SIZES: &[Size] = &[
         experts_used: 4,
         expert_ffn: 512,
         shared_ffn: 512,
+        aux_coef: 0.001,
         ssm_k_heads: 4,
         ssm_v_heads: 8,
         ssm_dim: 128,
@@ -329,6 +334,7 @@ pub const SIZES: &[Size] = &[
         experts_used: 4,
         expert_ffn: 512,
         shared_ffn: 1024,
+        aux_coef: 0.001,
         ssm_k_heads: 8,
         ssm_v_heads: 16,
         ssm_dim: 128,
@@ -365,7 +371,7 @@ impl Config {
             experts_used: size.experts_used,
             expert_ffn: size.expert_ffn,
             shared_ffn: size.shared_ffn,
-            aux_coef: 0.001,
+            aux_coef: size.aux_coef,
             layers: size.layers,
             heads: size.heads,
             kv_heads: size.kv_heads,
@@ -2767,13 +2773,7 @@ impl Model {
     /// `sigmoid(x · shared_gate)`. The engine's `MoeFfn`.
     fn moe_forward(&self, m: MoeOffsets, x: &[f32], t: usize) -> (Aligned, MoeCache) {
         let cfg = &self.cfg;
-        let (h, ne, k, fe, fs) = (
-            cfg.hidden,
-            cfg.experts,
-            cfg.experts_used,
-            cfg.expert_ffn,
-            cfg.shared_ffn,
-        );
+        let (h, ne, k, fs) = (cfg.hidden, cfg.experts, cfg.experts_used, cfg.shared_ffn);
         let mut probs = Aligned::to_overwrite(t * ne);
         matmul(&mut probs, x, self.tensor(m.router, ne * h), t, h, ne);
         let (chosen, sums): (Vec<Vec<(usize, f32)>>, Vec<f32>) = probs
@@ -2797,7 +2797,7 @@ impl Model {
                 members[e].push((i, slot));
             }
         }
-        let experts: Vec<ExpertCache> = match accel::for_split(t * k, fe, h) {
+        let experts: Vec<ExpertCache> = match self.card_for_experts(t) {
             // Divided between the card and the processor, side by side, in
             // proportion to what each has been measured to manage — or all
             // on the processor, where that has been measured faster.
@@ -3042,7 +3042,7 @@ impl Model {
             .map(|((a, b), d)| (a, b, d))
             .enumerate()
             .collect();
-        let given: Vec<Option<(Aligned, Vec<f32>)>> = match accel::for_split(t * k, fe, h) {
+        let given: Vec<Option<(Aligned, Vec<f32>)>> = match self.card_for_experts(t) {
             // Divided as the forward is, by its own measured rates.
             Some(card) => {
                 let on_card =
@@ -3244,6 +3244,17 @@ impl Model {
             m_n,
         );
         Some((d_xin, dots))
+    }
+
+    /// The card the routed experts of `t` tokens are divided with: none when
+    /// there is none worth it, or when their matrices or their rows are more
+    /// than one of its buffers holds.
+    fn card_for_experts(&self, t: usize) -> Option<&'static accel::Accel> {
+        let cfg = &self.cfg;
+        let (h, fe) = (cfg.hidden, cfg.expert_ffn);
+        let rows = t * cfg.experts_used;
+        accel::for_split(rows, fe, h)
+            .filter(|card| card.holds(rows * h.max(fe) + cfg.experts * fe * h))
     }
 
     /// The routed experts' forward on a card: every expert's tokens stacked
@@ -5169,14 +5180,19 @@ pub(crate) mod tests {
     /// included — gives the processor's loss and gradients, to rounding.
     #[test]
     fn the_card_trains_what_the_processor_trains() {
-        for arch in Arch::ALL {
+        // Every token through every expert; then more experts than there are
+        // tokens, so that some are sent none.
+        for (arch, experts, experts_used) in
+            Arch::ALL.into_iter().flat_map(|a| [(a, 4, 4), (a, 48, 1)])
+        {
             if accel::card().is_none() {
                 println!("no card; skipping");
                 return;
             }
             let model = Model::new(
                 Config {
-                    experts_used: 4,
+                    experts,
+                    experts_used,
                     ..tiny_of(arch)
                 },
                 17,
@@ -5765,10 +5781,16 @@ pub(crate) mod tests {
     #[test]
     fn the_engine_serves_what_was_trained() {
         for arch in Arch::ALL {
-            for top_k in [8, 2] {
+            // The indexer reading everything and selecting; then a token sent
+            // to one expert, to all of them, and to a few of many.
+            for (top_k, experts, experts_used) in
+                [(8, 4, 2), (2, 4, 2), (2, 6, 1), (2, 3, 3), (2, 40, 5)]
+            {
                 let mut model = Model::new(
                     Config {
                         idx_top_k: top_k,
+                        experts,
+                        experts_used,
                         ..tiny_of(arch)
                     },
                     41,
@@ -5801,6 +5823,8 @@ pub(crate) mod tests {
                 let fresh = Model::new(
                     Config {
                         idx_top_k: top_k,
+                        experts,
+                        experts_used,
                         ..tiny_of(arch)
                     },
                     41,
@@ -5811,7 +5835,7 @@ pub(crate) mod tests {
                     for (j, (&a, &b)) in row.iter().zip(&ours[i * v..(i + 1) * v]).enumerate() {
                         assert!(
                             (a - b).abs() < 1e-3 * (1.0 + b.abs()),
-                            "{} top_k {top_k}, position {i}, logit {j}: engine {a}, trainer {b}",
+                            "{} top_k {top_k}, {experts_used} of {experts} experts, position {i}, logit {j}: engine {a}, trainer {b}",
                             arch.name()
                         );
                     }

@@ -63,6 +63,7 @@ mod kl;
 mod manifest;
 mod model;
 mod model4;
+mod moe;
 mod node;
 mod npu;
 mod optimize;
@@ -97,6 +98,7 @@ Options:
   -m,  --model <PATH>          Convert this GGUF file, checkpoint directory or HF repo instead of training
   -a,  --architecture <ARCH>   Architecture trained, overriding the manifest: qwen4exp or qwen35moe
   -ts, --training-size <SIZE>  Training size for this run, overriding the manifest
+       --moe <KEY=VALUE,...>   Mixture of experts trained, overriding the manifest: experts=16,used=4
   -q,  --quantization <QUANT>  Weight format written, overriding the manifest
   -cs, --context-size <N>      Context length the model declares, overriding the manifest
   -o,  --output <FILE>         Where the model is written, overriding the manifest
@@ -167,6 +169,10 @@ struct Args {
     /// Training size for this run, overriding the manifest.
     #[arg(long = "training-size", value_name = "SIZE")]
     training_size: Option<String>,
+
+    /// Mixture of experts trained, overriding the manifest: `experts=16,used=4`.
+    #[arg(long, value_name = "KEY=VALUE,...", value_parser = moe::Moe::parse, conflicts_with = "model")]
+    moe: Option<moe::Moe>,
 
     /// Weight format written, overriding the manifest.
     #[arg(short = 'q', long, value_name = "QUANT")]
@@ -852,6 +858,9 @@ fn override_manifest(manifest: &mut Manifest, args: &Args) {
             field.clone_from(value);
         }
     }
+    if let Some(moe) = &args.moe {
+        manifest.moe.update(moe);
+    }
     if let Some(output) = &args.output {
         manifest.output = Some(output.clone());
     }
@@ -874,6 +883,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         );
     }
     let (arch, size) = shape_named(&manifest.architecture, &manifest.training_size)?;
+    let size = manifest.moe.applied_to(size)?;
     let context = parse_context(&manifest.context_size)?;
 
     let work = match &manifest.work_dir {
@@ -907,6 +917,10 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         "model       {} {}, context {context}",
         size.key,
         arch.name()
+    );
+    println!(
+        "experts     {} of {} a token, {} wide, beside a shared one {} wide",
+        size.experts_used, size.experts, size.expert_ffn, size.shared_ffn
     );
     println!("output      {}", ftype.name());
     // The devices this machine offers, in the order this tool would use
@@ -1113,7 +1127,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         stages::phase("corpus, tokenizer and tokens ready");
         let written = train_and_write(
             &run,
-            Config::from_size(arch, size, vocabulary.len(), vocabulary.eos, context),
+            Config::from_size(arch, &size, vocabulary.len(), vocabulary.eos, context),
         )?;
         println!(
             "\nwrote {} ({}) in {}",
@@ -2098,6 +2112,7 @@ mod tests {
         assert_eq!(args.manifest.as_deref(), Some(Path::new("m.json")));
         assert!(args.architecture.is_none());
         assert!(args.training_size.is_none());
+        assert!(args.moe.is_none());
         assert!(args.quantization.is_none());
         assert!(args.context_size.is_none());
         assert!(args.output.is_none());
@@ -2133,6 +2148,32 @@ mod tests {
             assert_eq!((arch, size.key), (Arch::Qwen35Moe, "1b"), "{given:?}");
         }
         assert!(Args::try_parse_from(["orangu-gguf", "-m", "a.gguf", "-a", "qwen35moe"]).is_err());
+    }
+
+    /// `--moe` changes the parts of the manifest's mixture it names and
+    /// leaves the others, and has no meaning when a model is converted.
+    #[test]
+    fn the_mixture_is_taken_from_the_manifest_and_the_command_line() {
+        let args = Args::parse_from(["orangu-gguf", "m.json", "--moe", "used=2,balance=0.01"]);
+        let mut manifest = Manifest::parse(
+            r#"{"training_size": "smoke", "moe": {"experts": 24, "used": 6},
+                "repositories": [{"url": "u", "license": "MIT"}]}"#,
+        )
+        .unwrap();
+        override_manifest(&mut manifest, &args);
+        let (arch, size) = shape_named(&manifest.architecture, &manifest.training_size).unwrap();
+        let size = manifest.moe.applied_to(size).unwrap();
+        let cfg = Config::from_size(arch, &size, 32768, 0, 8192);
+        assert_eq!(
+            (cfg.experts, cfg.experts_used, cfg.expert_ffn, cfg.aux_coef),
+            (24, 2, 512, 0.01)
+        );
+        for refused in [
+            ["orangu-gguf", "-m", "a.gguf", "--moe", "used=2"].as_slice(),
+            &["orangu-gguf", "m.json", "--moe", "16"],
+        ] {
+            assert!(Args::try_parse_from(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// The completion scripts offer every architecture there is.

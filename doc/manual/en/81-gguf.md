@@ -17,6 +17,7 @@ user-facing chapter is *Building a model*.
 | `wikipedia.rs` | Prose: which Wikimedia dump, and streaming article text out of it. |
 | `vocab.rs` | Byte-level BPE: training the merges, and encoding with them. |
 | `pack.rs` | Corpus text to a token stream on disk, and reading windows back. |
+| `moe.rs` | The manifest's `moe` and `--moe`: which parts of a size's mixture of experts they change, and what is refused. |
 | `model4.rs` | The two architectures, `qwen4exp` and `qwen35moe`: sizes, parameter layout, forward, backward. |
 | `model.rs` | What both are computed with: the processor's matrix products, attention, RMSNorm, and the activation cache with its memory reserve. |
 | `vector.rs` | Eight `f32` lanes with one recipe on every processor, so the elementwise loops round the same everywhere. |
@@ -97,7 +98,11 @@ Between the two is either a token mixer or the feed-forward:
 - **The feed-forward** routes each token to a few experts beside a shared
   one. A router that sends everything to the same experts trains only
   those, so a load-balancing term is added to the objective; it is a
-  training knob and not part of the written model.
+  training knob and not part of the written model. A `Size` carries its
+  mixture, and the manifest's `moe` (`moe.rs`) makes a `Size` with parts of
+  it replaced, so everything from `Config` on sees one description. The
+  routed experts stay on the processor when their matrices would not fit
+  one of the card's buffers (`card_for_experts`).
 
 **`qwen35moe`** is the same module with the parts around the sub-layers
 taken away. Its residual is one stream: the in-mix is an RMSNorm
@@ -441,7 +446,7 @@ are numerically fine and completely meaningless.
 
 - **A new size**: add a `Size` to `SIZES` in `model4.rs`; both
   architectures take it. The head count must divide by the key/value head
-  count, and the hidden and expert widths by 256 —
+  count, and the hidden and both expert widths by 256 —
   `the_sizes_are_what_they_say` checks both. `tiny` and `smoke` are not two names for the same idea:
   `tiny` is the shape the unit tests use, and `smoke` is the shape a
   change is *measured* on, which is why it has grouped attention and

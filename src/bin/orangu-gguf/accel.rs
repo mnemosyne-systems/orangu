@@ -400,7 +400,7 @@ fn slot(gpu: &wgpu::Device, slot: &mut Option<Slot>, size: u64, usage: wgpu::Buf
     if slot.as_ref().is_some_and(|s| s.size >= size) {
         return;
     }
-    let size = size.next_power_of_two().max(256);
+    let size = slot_size(size);
     *slot = Some(Slot {
         buffer: gpu.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -417,7 +417,7 @@ fn upload_slot(gpu: &wgpu::Device, slot: &mut Option<Slot>, size: u64) {
     if slot.as_ref().is_some_and(|s| s.size >= size) {
         return;
     }
-    let size = size.next_power_of_two().max(256);
+    let size = slot_size(size);
     *slot = Some(Slot {
         buffer: gpu.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -429,7 +429,19 @@ fn upload_slot(gpu: &wgpu::Device, slot: &mut Option<Slot>, size: u64) {
     });
 }
 
+/// The bytes a staging buffer of at least `size` is made with.
+fn slot_size(size: u64) -> u64 {
+    size.next_power_of_two().max(256)
+}
+
 impl Accel {
+    /// Whether one buffer holds `floats`, a call's operands together.
+    pub fn holds(&self, floats: usize) -> bool {
+        let limits = self.gpu.limits();
+        let bytes = slot_size(floats as u64 * 4);
+        bytes <= limits.max_buffer_size && bytes <= limits.max_storage_buffer_binding_size
+    }
+
     /// The first card of `class`, if there is one and it comes up.
     pub fn open(class: Class) -> Option<Accel> {
         let device = gpu::devices().into_iter().find(|d| d.class == class)?;
