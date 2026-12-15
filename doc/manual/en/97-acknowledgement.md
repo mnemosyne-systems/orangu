@@ -27,6 +27,7 @@ Sai Pranav <rajasaipranav0@gmail.com>
 
 ```
 Jesper Pedersen <jesperpedersen.db@gmail.com>
+R Sai Pranav <rajasaipranav0@gmail.com>
 ```
 
 ## Third-party assets
