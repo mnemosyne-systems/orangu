@@ -1,0 +1,45 @@
+name: main
+container: fedora:44
+
+dependencies:
+  - name: Rust
+    value: rust
+  - name: Cargo
+    value: cargo
+  - name: rustfmt
+    value: rustfmt
+  - name: Clippy
+    value: clippy
+  # The tree-sitter grammars and aws-lc-sys compile C and C++.
+  - name: C compiler
+    value: gcc
+  - name: C++ compiler
+    value: gcc-c++
+  - name: CMake
+    value: cmake
+  - name: OpenCL
+    value: ocl-icd-devel
+
+environment:
+  - name: CARGO_TERM_COLOR
+    value: never
+  # Compiling the orangu crate for its tests needs more than 3 GiB with debug info
+  # and incremental compilation; neither is needed in CI.
+  - name: CARGO_INCREMENTAL
+    value: "0"
+  - name: CARGO_PROFILE_DEV_DEBUG
+    value: "0"
+  # Kept by the project cache, so crates are not downloaded on every build.
+  - name: CARGO_HOME
+    value: /tmp/.cisys/orangu/cargo
+
+# The Linux part of the GitHub format, lint and test jobs: no GPU, OCR models or plugins.
+jobs:
+  - job: Test
+    steps:
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
