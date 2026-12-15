@@ -701,6 +701,7 @@ button:disabled {
    so the format popup stays fully opaque. */
 .gen-tps,
 .gen-duration,
+.speak-btn,
 .save-md-btn,
 .save-menu-btn,
 .code-name,
@@ -766,6 +767,15 @@ button:disabled {
   align-items: center;
 }
 
+.speak-btn {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  line-height: 0;
+  cursor: pointer;
+}
+
 .save-md-btn,
 .save-menu-btn {
   display: inline-flex;
@@ -781,6 +791,7 @@ button:disabled {
   margin-left: 2px;
 }
 
+.speak-btn:hover,
 .save-md-btn:hover,
 .save-menu-btn:hover,
 .code-dl:hover,
@@ -789,6 +800,7 @@ button:disabled {
   opacity: 1;
 }
 
+.speak-btn svg,
 .save-md-btn svg,
 .save-menu-btn svg,
 .code-dl svg {
@@ -1339,6 +1351,62 @@ button:disabled {
   font: inherit;
 }
 
+#mic-btn[hidden] {
+  display: none;
+}
+
+#mic-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+#mic-btn.recording {
+  background: var(--error);
+  border-color: var(--error);
+  color: #ffffff;
+}
+
+#mic-btn.transcribing {
+  cursor: progress;
+}
+
+#mic-btn.recording svg,
+#mic-btn.transcribing svg,
+.speak-btn.preparing svg {
+  animation: speech-busy 1.2s ease-in-out infinite;
+}
+
+@keyframes speech-busy {
+  50% { opacity: 0.35; }
+}
+
+.speak-btn,
+.speech-note {
+  display: none;
+}
+
+.can-speak .speak-btn {
+  display: inline-flex;
+}
+
+.can-speak .speech-note {
+  display: block;
+  margin: 2px 0 0;
+  text-align: right;
+  color: var(--text-dim);
+  font-size: 0.72em;
+}
+
+#voice-form {
+  margin-bottom: 18px;
+}
+
+#voice-form[hidden],
+#audio-form[hidden],
+.image-field[hidden] {
+  display: none;
+}
+
 #composer-actions {
   display: flex;
   flex-direction: column;
@@ -1696,7 +1764,8 @@ button:disabled {
 
 #image-form,
 #video-form,
-#audio-form {
+#audio-form,
+#voice-form {
   display: flex;
   flex-direction: column;
   gap: 12px;

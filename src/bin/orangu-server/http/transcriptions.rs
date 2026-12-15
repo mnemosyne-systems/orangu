@@ -161,7 +161,15 @@ pub async fn transcriptions(
     State(state): State<Arc<AppState>>,
     multipart: Multipart,
 ) -> axum::response::Response {
-    let Some(model) = state.engine.speech.clone() else {
+    transcribe(state.engine.speech.clone(), multipart).await
+}
+
+/// Answers a transcription form with `model`'s text.
+pub async fn transcribe(
+    model: Option<Arc<Served>>,
+    multipart: Multipart,
+) -> axum::response::Response {
+    let Some(model) = model else {
         return error(
             StatusCode::NOT_IMPLEMENTED,
             "this server has no speech-to-text model; set [orangu-server].speech",

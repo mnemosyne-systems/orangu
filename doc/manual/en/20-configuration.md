@@ -137,6 +137,10 @@ theme = classic
 | `workspaces` | No | Placement of the workspace tabs. Defaults to `top`. Options: `top`, `bottom`, `left`, `right`. See the Workspaces chapter |
 | `feedback` | No | Show a green or red dot in the output window after each command to indicate success or failure, blink an `orangu ●` progress title and ring the terminal bell when a `/auto_review` finishes. Defaults to `off`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `prime` | No | When a TUI tab opens a fresh session, send its opening — the system prompt and tool definitions every turn starts with, ~1900 tokens on `gemma-4-E2B` — to the server as a one-token request in the background, so the server has it prefilled by the time the first prompt is typed. Measured on the CIX P1: the first turn of a fresh server goes from a full prefill to the cached one. Defaults to `on`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
+| `speech_language` | No | Language you speak after `Ctrl+S`, as an ISO 639-1 code such as `en`. Defaults to `auto`, which detects it |
+| `reply_language` | No | Language the model answers in, as an ISO 639-1 code. Defaults to `same`, which leaves it to the model |
+| `output` | No | `speech` also reads each final answer aloud, on a server with a `tts` model. Defaults to `text` |
+| `auto_send` | No | Send a spoken message as soon as it is transcribed. Defaults to `on`; `off` leaves it in the input to edit. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `auto_rebase` | No | Automatically rebase the branch before `/pull_request` if it is behind the base. Defaults to `off`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `auto_squash` | No | Automatically squash commits before `/pull_request` if more than one commit is ahead of the base. Defaults to `off`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `merge_commit` | No | Allow merge commits. Off: `/merge` only fast-forwards (and merges through the forge with `--rebase`), and `/push` refuses to publish a merge commit, so the history stays a straight line. On: `/merge` makes a merge commit when the branch cannot fast-forward, and `/push` lets merge commits through. Defaults to `off`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
@@ -357,7 +361,7 @@ model = ggml-org/gemma-4-E4B-it-GGUF
 | `api_key` | No | API key sent as `Authorization: Bearer <key>` on every request to the server. Required when `orangu-server` runs with `--api-key` |
 | `role` | No | A specific role this server fulfills. Valid roles are: `all` (default), `code`, `review`, `explorer`, and `embeddings`. If a specific subsystem needs a server and one is tagged with its role, it will use that server instead of the default. `embeddings` designates the server that embeds code for semantic `/search`; an `all` server also serves it, and search auto-enables when that endpoint responds at startup. Ignored behind a confirmed orangu-coordinator — it alone decides which model backs each role, so a single server section is enough there |
 | `model_verbosity` | No | How chatty this server's model should be. Defaults to `normal`. Options: `terse`, `normal`, `verbose`. It is a per-server key: writing it in `[orangu]` has no effect |
-| `speech` | No | The speech-to-text model's name, sent as `model` on `/v1/audio/transcriptions`. Set it when the server loads one (see _Speech recognition_) |
+| `speech` | No | The speech-to-text model's name, sent as `model` on `/v1/audio/transcriptions`. Set it when the server loads one; it turns on `Ctrl+S` (see _Speech recognition_) |
 
 - At least one of `[orangu].model` or a server's own `model` must be set, so every server resolves to a non-empty model
 - The endpoint may be configured either with or without `/v1`

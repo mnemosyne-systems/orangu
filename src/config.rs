@@ -59,6 +59,27 @@ impl FromStr for SshMode {
     }
 }
 
+/// `[orangu].output`: how an answer is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum OutputMode {
+    #[default]
+    Text,
+    /// The final answer of a turn is also read aloud.
+    Speech,
+}
+
+impl FromStr for OutputMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.to_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "speech" => Ok(Self::Speech),
+            other => Err(format!("expected text or speech, not '{other}'")),
+        }
+    }
+}
+
 /// `[orangu].compact_at` when unset: compact once a turn leaves the
 /// conversation 85% full, which leaves room for the next turn's tool output
 /// and for the summarising pass's own answer.
@@ -126,6 +147,16 @@ pub struct ClientAppConfiguration {
     /// `~/.orangu/knowledge/` and `<workspace>/.orangu/knowledge/`; a
     /// relative path is from the workspace (see [`crate::knowledge`]).
     pub knowledge: Vec<std::path::PathBuf>,
+    /// `[orangu].speech_language`: the language spoken to the microphone, an
+    /// ISO 639-1 code; `None` (`auto`) detects it.
+    pub speech_language: Option<String>,
+    /// `[orangu].reply_language`: the language answers are asked for in;
+    /// `None` (`same`) leaves it to the model.
+    pub reply_language: Option<String>,
+    pub output: OutputMode,
+    /// `[orangu].auto_send`: send a transcript at once rather than leave it
+    /// in the input.
+    pub auto_send: bool,
 }
 
 /// A configured Model Context Protocol server: one already running behind a
@@ -518,6 +549,18 @@ pub fn load_client_configuration(path: &Path) -> Result<ClientAppConfiguration> 
             "invalid value for [{CLIENT_SECTION}].subagent_depth: {subagent_depth} (1 to {MAX_SUBAGENT_DEPTH})"
         ));
     }
+    let speech_language = parse_language_field(&client, "speech_language", "auto")?;
+    let reply_language = parse_language_field(&client, "reply_language", "same")?;
+    let output = parse_client_field(&client, "output", OutputMode::default)?;
+    let auto_send = match client.get("auto_send").map(|v| v.to_lowercase()).as_deref() {
+        None | Some("on" | "true" | "1" | "yes") => true,
+        Some("off" | "false" | "0" | "no") => false,
+        Some(other) => {
+            return Err(anyhow!(
+                "invalid value for [{CLIENT_SECTION}].auto_send: expected on or off, not '{other}'"
+            ));
+        }
+    };
     let system_prompt = client.get("system_prompt").cloned().unwrap_or_default();
     let mcp_servers = parse_mcp_profiles(&mut sections)?;
 
@@ -613,6 +656,10 @@ pub fn load_client_configuration(path: &Path) -> Result<ClientAppConfiguration> 
         ssh,
         diagnostics,
         knowledge,
+        speech_language,
+        reply_language,
+        output,
+        auto_send,
     })
 }
 
@@ -1077,6 +1124,28 @@ where
     }
 }
 
+/// A language code, or `None` for the `unset` word.
+fn parse_language_field(
+    client: &HashMap<String, String>,
+    key: &str,
+    unset: &str,
+) -> Result<Option<String>> {
+    let value = client
+        .get(key)
+        .map(|value| value.to_lowercase())
+        .unwrap_or_default();
+    if value.is_empty() || value == unset {
+        return Ok(None);
+    }
+    if crate::speech::language_name(&value).is_none() {
+        return Err(anyhow!(
+            "invalid value for [{CLIENT_SECTION}].{key}: expected {unset} or an ISO 639-1 code \
+             such as en or es, not '{value}'"
+        ));
+    }
+    Ok(Some(value))
+}
+
 /// Minimal INI parser: `[section]` headers and `key = value` lines, with `#`
 /// and `;` comments and blank lines ignored. An inline comment must follow
 /// whitespace, so values such as URL fragments remain literal. Section names
@@ -1395,6 +1464,51 @@ mod tests {
 
         let conf = load_client_configuration(file.path()).unwrap();
         assert_eq!(conf.llms["main"].speech.as_deref(), Some("whisper-1"));
+    }
+
+    fn load_with(keys: &str) -> Result<ClientAppConfiguration> {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "[orangu]\nserver = main\n{keys}\n[main]\nendpoint = http://localhost:8100/v1\nmodel = m\n"
+        )
+        .unwrap();
+        load_client_configuration(file.path())
+    }
+
+    #[test]
+    fn the_speech_keys_have_defaults_and_are_read() {
+        let conf = load_with("").unwrap();
+        assert_eq!(conf.speech_language, None);
+        assert_eq!(conf.reply_language, None);
+        assert_eq!(conf.output, OutputMode::Text);
+        assert!(conf.auto_send);
+
+        let conf = load_with(
+            "speech_language = AR\nreply_language = es\noutput = speech\nauto_send = off\n",
+        )
+        .unwrap();
+        assert_eq!(conf.speech_language.as_deref(), Some("ar"));
+        assert_eq!(conf.reply_language.as_deref(), Some("es"));
+        assert_eq!(conf.output, OutputMode::Speech);
+        assert!(!conf.auto_send);
+
+        let conf = load_with("speech_language = auto\nreply_language = same\n").unwrap();
+        assert_eq!((conf.speech_language, conf.reply_language), (None, None));
+    }
+
+    #[test]
+    fn a_wrong_speech_key_is_named_with_what_it_takes() {
+        for (line, expected) in [
+            ("speech_language = spanish", "auto or an ISO 639-1 code"),
+            ("reply_language = auto", "same or an ISO 639-1 code"),
+            ("output = voice", "expected text or speech"),
+            ("auto_send = maybe", "expected on or off"),
+        ] {
+            let error = load_with(&format!("{line}\n")).unwrap_err().to_string();
+            let key = line.split(' ').next().unwrap();
+            assert!(error.contains(key) && error.contains(expected), "{error}");
+        }
     }
 
     #[test]

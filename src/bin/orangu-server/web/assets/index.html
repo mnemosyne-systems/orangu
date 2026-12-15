@@ -440,7 +440,32 @@
          languages and the current values. -->
     <section id="audio-panel" class="settings-pane" aria-labelledby="audio-title" hidden>
       <header id="audio-header"><h2 id="audio-title">Audio</h2><span id="audio-model" class="models-subtle"></span></header>
-      <p id="audio-none" class="mcps-note" hidden>The served model is not a speech model; speech settings apply to a <code>qwen3tts</code> model (Qwen3-TTS).</p>
+      <p id="audio-none" class="mcps-note" hidden>This server has no speech models: <code>speech</code> in its configuration loads one that listens, <code>tts</code> one that speaks.</p>
+      <!-- Kept in this browser, unlike the server's speech settings below. -->
+      <form id="voice-form" hidden>
+        <label class="image-field" id="voice-output-field">
+          <span>Output</span>
+          <span class="image-controls">
+            <select id="voice-output">
+              <option value="text">Text — with a Play button</option>
+              <option value="speech">Speech — answers play by themselves</option>
+            </select>
+          </span>
+        </label>
+        <label class="image-field" id="voice-speech-language-field">
+          <span>Spoken language</span>
+          <span class="image-controls"><select id="voice-speech-language"></select></span>
+        </label>
+        <label class="image-field" id="voice-auto-send-field">
+          <span>Send at once</span>
+          <span class="image-controls"><input id="voice-auto-send" type="checkbox"></span>
+        </label>
+        <label class="image-field">
+          <span>Answer language</span>
+          <span class="image-controls"><select id="voice-reply-language"></select></span>
+        </label>
+        <p class="mcps-note">Kept in this browser.</p>
+      </form>
       <form id="audio-form" hidden>
         <div id="audio-subtabs" role="tablist" aria-label="Audio settings">
           <button id="audio-general-tab" class="audio-subtab" type="button" role="tab" aria-selected="true" aria-controls="audio-general">General</button>
@@ -554,6 +579,9 @@
   <form id="composer">
     <button id="attach-btn" class="icon-btn" type="button" aria-label="Attach files" aria-haspopup="true" aria-expanded="false" title="Attach files">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
+    <button id="mic-btn" class="icon-btn" type="button" aria-label="Speak a message" title="Speak a message" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>
     </button>
     <div id="attach-menu" role="menu" hidden>
       <button type="button" role="menuitem" data-attach="document">Document</button>

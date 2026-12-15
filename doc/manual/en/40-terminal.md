@@ -436,6 +436,7 @@ to keep the cursor in view. A multi-line prompt is one entry in the history.
 - `Ctrl+U` deletes from the start of the line to the cursor
 - `Ctrl+W` deletes from the cursor to the previous whitespace
 - `Ctrl+R` searches backward through the command history (see below)
+- `Ctrl+S` records a message from the microphone; a second `Ctrl+S` or 1.5 seconds of silence stops it and `Esc` cancels. `Esc` also stops an answer being read aloud. See _Speech recognition_
 - `Alt+Backspace` or `Ctrl+W` deletes backward using bash-style word boundaries
 - `Alt+D` or `Ctrl+Delete` deletes forward using bash-style word boundaries
 

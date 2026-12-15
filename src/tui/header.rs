@@ -276,6 +276,8 @@ The prompt uses standard Unix shell keys, including Ctrl+Left, Ctrl+Right, Ctrl+
 
 Ctrl+R searches the command history backward like bash: the last command starting with the letters entered is previewed as grey ghost text, Tab completes it, typing narrows the search and Backspace widens it, Ctrl+R again steps to the next older match, Enter submits it, and Esc leaves the search.
 
+Ctrl+S records a message from the microphone, when the server's section in orangu.conf sets speech: Ctrl+S again or 1.5 seconds of silence stops it, and Esc cancels.
+
 As you type, a grey inline hint previews the matching command (e.g. `q` suggests `quit`). Press Tab to accept it. When several commands match, Shift+Tab cycles the hint through them; Tab then accepts the one shown.
 
 Shift+PageUp / Shift+PageDown scrolls the output window by a full page. Ctrl+Up / Ctrl+Down (or Alt+Up / Alt+Down) scrolls one line at a time.

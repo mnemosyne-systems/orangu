@@ -138,9 +138,10 @@ server on the model, and the console reconnects on its own.
 ### Speech settings
 
 **Settings › Audio** holds what every reply gets, on two tabs: **General**
-and **Advanced**. Each row has an **(i)** that explains it on hover. On a
-model that is not a speech model the tab is greyed, with *Not a speech
-model*.
+and **Advanced**. Each row has an **(i)** that explains it on hover. It
+works the same for a `tts` model beside a chat model, where it also holds
+this browser's output mode and languages (see _Speech recognition_).
+Without any speech model the tab is greyed, with *No speech models*.
 
 **General**:
 

@@ -699,6 +699,19 @@ impl ChatSession {
         }
     }
 
+    /// Ends the system prompt with the line asking for answers in `code`, or
+    /// takes that line away.
+    pub fn set_reply_language(&mut self, code: Option<&str>) {
+        let current = match self.messages.first() {
+            Some(message) if message.role == "system" => message.content.as_str(),
+            _ => "",
+        };
+        let prompt = crate::speech::with_reply_line(current, code);
+        if prompt != current {
+            self.set_system_prompt(&prompt);
+        }
+    }
+
     pub fn clear(&mut self, system_prompt: &str) {
         self.messages.clear();
         self.messages.push(ChatMessage::system(system_prompt));
@@ -1448,6 +1461,20 @@ mod tests {
                 .any(|m| m.content.contains("[System Update]")),
             "the instructions leaked into the conversation as a user message"
         );
+    }
+
+    #[test]
+    fn the_reply_language_is_one_line_of_the_system_message() {
+        let mut session = ChatSession::new("instructions");
+        session.set_reply_language(Some("es"));
+        session.set_reply_language(Some("es"));
+        assert_eq!(
+            session.messages()[0].content,
+            "instructions\n\nAnswer in Spanish (orangu's `reply_language`)."
+        );
+        session.set_reply_language(None);
+        assert_eq!(session.messages()[0].content, "instructions");
+        assert_eq!(session.messages().len(), 1);
     }
 
     /// Re-selecting the server you are already on is something `/server`

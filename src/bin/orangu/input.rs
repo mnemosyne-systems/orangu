@@ -304,6 +304,7 @@ pub struct WaitContext<'a> {
     /// dropped, so `main` can apply it as soon as the wait returns.
     pub deferred_tab: &'a mut Option<crate::workspace_tab::TabAction>,
     pub parked_tabs: &'a [crate::workspace_tab::WorkspaceTab],
+    pub speech: &'a mut crate::speech::Speech,
 }
 
 #[derive(Default)]
@@ -1085,13 +1086,14 @@ pub fn idle_status_refresh_timeout(refresh_deadline: Instant, now: Instant) -> D
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn read_input(
+pub async fn read_input(
     input_state: &mut InputState,
     interrupt_state: &mut InterruptState,
     output_state: &mut OutputState,
     pending_count: usize,
     viewport: &mut ViewportState,
     input_context: InputContext<'_>,
+    speech: &mut crate::speech::Speech,
     mut print_screen_fn: impl FnMut(RenderContext<'_>, ScreenState<'_>),
     max_idle: Duration,
 ) -> anyhow::Result<InputResult> {
@@ -1107,29 +1109,48 @@ pub fn read_input(
             Some(remaining) => timeout.min(remaining),
             None => timeout,
         };
-        if !event::poll(timeout)? {
-            return Ok(InputResult::Refresh);
+        let timeout = if speech.active() {
+            timeout.min(crate::speech::TICK)
+        } else {
+            timeout
+        };
+        let mut redraw = false;
+        let idle = !event::poll(timeout)?;
+        if !idle {
+            let event = event::read()?;
+            if speech.key(&event, output_state) {
+                redraw = true;
+            } else {
+                let result = handle_input_event_with_status(
+                    event,
+                    input_state,
+                    interrupt_state,
+                    output_state,
+                    viewport,
+                    input_context,
+                    pending_count,
+                );
+                if let Some(outcome) = result.outcome {
+                    return Ok(outcome);
+                }
+                redraw = result.redraw;
+            }
         }
 
-        let result = handle_input_event_with_status(
-            event::read()?,
-            input_state,
-            interrupt_state,
-            output_state,
-            viewport,
-            input_context,
-            pending_count,
-        );
-
-        if let Some(outcome) = result.outcome {
-            return Ok(outcome);
+        let tick = speech.tick(input_state, output_state).await;
+        if let Some(line) = tick.submitted {
+            return Ok(InputResult::Submitted(line));
+        }
+        redraw |= tick.redraw;
+        if idle && !redraw && !speech.active() {
+            return Ok(InputResult::Refresh);
         }
 
         if Instant::now() >= refresh_deadline {
             return Ok(InputResult::Refresh);
         }
 
-        if result.redraw {
+        if redraw {
             let render = RenderContext {
                 virtual_width: viewport.virtual_width,
                 actual_width: viewport.actual_width,
@@ -1143,7 +1164,7 @@ pub fn read_input(
                     transcript: output_state.lines(),
                     transcript_epoch: output_state.render_epoch(),
                     scroll_offset: output_state.scroll_offset(),
-                    left_status: None,
+                    left_status: speech.status(),
                     pending_count: 0,
                     pending_lines: &[],
                     input: input_state.as_str(),

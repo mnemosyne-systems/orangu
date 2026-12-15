@@ -3223,7 +3223,7 @@ The page itself and its assets:
 | Endpoint | |
 | :-- | :-- |
 | `GET /` | the console page |
-| `GET /static/app.css`, `GET /static/app.js` | its stylesheet and script |
+| `GET /static/app.css`, `GET /static/app.js`, `GET /static/recorder.js` | its stylesheet, script and microphone recorder |
 | `GET /manifest.webmanifest`, `GET /static/icon.svg`, `GET /static/icon-192.png`, `GET /static/icon-512.png` | the web app manifest and icons, so the console can be installed on a home screen |
 | `GET /static/katex/…` | the vendored math renderer and its fonts, served from an allowlist rather than from disk |
 | `GET /api/diagrams/{key}/{name}` | one rendered diagram, kept off the streamed message payload — a PNG's base64 form would grow every event by about a third |
@@ -3247,8 +3247,16 @@ Chat sessions:
 | `DELETE /api/sessions/{id}` | deletes one chat session, directory and all — History's per-row cross |
 | `DELETE /api/sessions` | deletes every chat session — History's **Clear all** footer |
 
+Speech, on a server with `speech` or `tts`:
+
+| Endpoint | |
+| :-- | :-- |
+| `POST /api/transcriptions` | what `POST /v1/audio/transcriptions` does; `501` without `speech` |
+| `POST /api/speech` | `{"content": "…", "language": "es", "heard": "en"}`: an answer's Markdown spoken without its code blocks, as WAV. `language` is the reply language and `heard` the language the question was spoken in, both optional. `422` with the reason when the model does not speak the language, `501` without `tts` |
+
 `POST /api/sessions/{id}/messages` takes `{"content": "…", "attachments":
-[…], "mode": "send"}`. `mode` is `send` (the default) for a new turn, `edit`
+[…], "mode": "send"}`. An optional `reply_language` (an ISO 639-1 code) asks
+for that turn's answer in a language. `mode` is `send` (the default) for a new turn, `edit`
 to answer `content` in place of the last question, keeping that question's
 attachments, or `regenerate` to answer the last question again (`content` is
 ignored); either of the last two is a `400` when the session has no answered

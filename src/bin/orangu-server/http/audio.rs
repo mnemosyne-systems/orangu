@@ -164,13 +164,13 @@ pub fn log_speech(speech: &Speech, elapsed: std::time::Duration, how: &str) {
 
 /// `POST /v1/audio/speech`'s body: OpenAI's fields, and this server's
 /// own beside them.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct SpeechBody {
     /// Ignored: the server speaks with the model it serves.
     #[serde(default)]
     #[allow(dead_code)]
     model: Option<String>,
-    input: String,
+    pub input: String,
     /// A voice's name, or `{"id": name}`.
     #[serde(default)]
     voice: Option<serde_json::Value>,
@@ -179,13 +179,13 @@ pub struct SpeechBody {
     #[serde(default)]
     instructions: Option<String>,
     #[serde(default)]
-    response_format: Option<String>,
+    pub response_format: Option<String>,
     #[serde(default)]
     speed: Option<f32>,
     #[serde(default)]
     stream_format: Option<String>,
     #[serde(default)]
-    language: Option<String>,
+    pub language: Option<String>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -196,6 +196,18 @@ pub struct SpeechBody {
     max_seconds: Option<f64>,
     #[serde(default)]
     seed: Option<u64>,
+}
+
+impl SpeechBody {
+    /// `input` as WAV, with the server's defaults for the rest.
+    pub fn wav(input: String, language: Option<String>) -> Self {
+        Self {
+            input,
+            language,
+            response_format: Some("wav".to_string()),
+            ..Self::default()
+        }
+    }
 }
 
 fn voice_name(value: Option<&serde_json::Value>) -> Result<Option<String>, String> {
@@ -214,10 +226,14 @@ pub async fn speech(
     State(state): State<Arc<AppState>>,
     Json(body): Json<SpeechBody>,
 ) -> axum::response::Response {
-    let pipeline = match pipeline_or_reject(&state) {
-        Ok(pipeline) => pipeline,
-        Err(response) => return *response,
-    };
+    match pipeline_or_reject(&state) {
+        Ok(pipeline) => speak(&pipeline, body).await,
+        Err(response) => *response,
+    }
+}
+
+/// Answers a speech request with `pipeline`'s clip.
+pub async fn speak(pipeline: &Arc<Pipeline>, body: SpeechBody) -> axum::response::Response {
     let defaults = pipeline.defaults();
     let format = match parse_format(body.response_format.as_deref(), defaults.format) {
         Ok(format) => format,

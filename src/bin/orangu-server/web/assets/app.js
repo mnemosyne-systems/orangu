@@ -43,6 +43,7 @@
   // The primary action saves the raw Markdown; its adjacent menu offers
   // plain text and the browser's PDF print flow.
   const SAVE_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+  const SPEAK_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>`;
   const EDIT_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const REGENERATE_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`;
   const SAVE_MENU_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
@@ -777,6 +778,7 @@
     time.textContent = formatDuration(ms);
     footer.appendChild(time);
 
+    footer.appendChild(createSpeakButton(assistantEl, rawContent));
     footer.appendChild(createAnswerSaveControl(assistantEl, rawContent));
 
     assistantEl.appendChild(footer);
@@ -877,6 +879,7 @@
   // visibility — the delete paths below need exactly this and must not
   // close the panel out from under someone tidying up several chats.
   async function startFreshSession() {
+    stopPlayback();
     const session = await createSession();
     state.sessionId = session.id;
     localStorage.setItem("orangu-session-id", session.id);
@@ -911,6 +914,7 @@
   }
 
   function renderSession(session) {
+    stopPlayback();
     state.sessionId = session.id;
     localStorage.setItem("orangu-session-id", session.id);
     transcript.innerHTML = "";
@@ -1382,6 +1386,9 @@
   // are that question's files, which the server keeps.
   async function sendMessage(text, attachments, mode = "send", shownAttachments = null) {
     attachments = attachments || [];
+    stopPlayback();
+    const heard = takeHeard(text);
+    const replyLanguage = answerLanguage();
     if (!state.sessionId) {
       await newChat();
     }
@@ -1399,6 +1406,7 @@
     const userEl = addMessage("user", text, shownAttachments || attachments);
     const assistantEl = addMessage("assistant", "🤖");
     assistantEl.classList.add("pending");
+    assistantEl.speech = { language: replyLanguage, heard };
     setBusy(true);
     const controller = new AbortController();
     state.abortController = controller;
@@ -1437,6 +1445,7 @@
           content: text,
           attachments: attachments.map((a) => ({ name: a.name, mime: a.mime, data: a.data })),
           mode,
+          reply_language: replyLanguage,
         }),
         signal: controller.signal,
       });
@@ -1551,6 +1560,9 @@
               state.versions = payload.versions || 0;
               state.activeVersion = payload.active_version || 0;
               turnFinished = true;
+              if (voice.canSpeak && audioPrefs().output === "speech") {
+                playAnswer(assistantEl, payload.content ?? "");
+              }
             }
             transcript.scrollTop = transcript.scrollHeight;
           } else if (payload.type === "error") {
@@ -3577,9 +3589,11 @@
 
   function renderAudioProps(props) {
     const audio = props.audio;
-    audioTab.classList.toggle("unavailable", !audio);
-    audioTab.title = audio ? "" : "Not a speech model";
-    audioNone.hidden = !!audio;
+    const available = !!(audio || props.speech);
+    audioTab.classList.toggle("unavailable", !available);
+    audioTab.title = available ? "" : "No speech models";
+    audioNone.hidden = available;
+    fillVoiceForm(props);
     audioForm.hidden = !audio;
     if (!audio) {
       audioModelEl.textContent = props.model || "";
@@ -3589,7 +3603,7 @@
     fillSelect(audioLanguage, audio.languages, (lang) => (lang === "auto" ? "Auto — from the text" : capitalised(lang)));
     const voices = audio.voices.length;
     audioModelEl.textContent = [
-      props.model,
+      ...(props.speech_only ? [props.model] : []),
       `${voices} voice${voices === 1 ? "" : "s"}`,
       `${Math.round(audio.sample_rate / 1000)} kHz`,
     ].join(" · ");
@@ -3635,6 +3649,370 @@
     fillAudioForm(audioProps.configured);
     audioStatus.textContent = "Reset to the configuration — Save to apply.";
   });
+
+  // ------------------------------------------------------------ voice --
+  // The microphone beside "+", and answers read aloud. What the reader
+  // chose is kept in this browser.
+  const micBtn = document.getElementById("mic-btn");
+  const INPUT_PLACEHOLDER = input.placeholder;
+  const AUDIO_PREFS_KEY = "orangu-audio";
+  const SPEECH_RATE = 16000;
+  // The server takes 25 MB, about 13 minutes.
+  const LONGEST_RECORDING_MS = 600000;
+  const voice = { mic: "idle", canSpeak: false, canChat: true, capture: null, heard: null, playback: null };
+
+  function audioPrefs() {
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(AUDIO_PREFS_KEY)) || {};
+    } catch {
+      // Nothing usable saved.
+    }
+    return { output: "text", speech_language: "auto", reply_language: "same", auto_send: true, ...saved };
+  }
+
+  function answerLanguage() {
+    const language = audioPrefs().reply_language;
+    return language === "same" ? undefined : language;
+  }
+
+  const voiceForm = document.getElementById("voice-form");
+  const voiceFields = {
+    output: document.getElementById("voice-output"),
+    speech_language: document.getElementById("voice-speech-language"),
+    reply_language: document.getElementById("voice-reply-language"),
+    auto_send: document.getElementById("voice-auto-send"),
+  };
+
+  function showVoice(props) {
+    voice.canSpeak = !!props.tts && !props.speech_only && !props.image && !props.video;
+    voice.canChat = !props.speech_only || !!props.audio;
+    document.body.classList.toggle("can-speak", voice.canSpeak);
+    micBtn.hidden = !props.speech;
+    setMic(voice.mic);
+  }
+
+  function fillVoiceForm(props) {
+    voiceForm.hidden = props.speech_only || !(props.speech || props.audio);
+    if (voiceForm.hidden) return;
+    const names = new Map(props.languages.map((l) => [l.code, l.name]));
+    const byName = (a, b) => names.get(a).localeCompare(names.get(b));
+    const heard = (props.speech?.languages || []).filter((code) => names.has(code)).sort(byName);
+    fillSelect(voiceFields.speech_language, ["auto", ...heard], (code) => names.get(code) || "Auto — from the sound");
+    fillSelect(voiceFields.reply_language, ["same", ...[...names.keys()].sort(byName)], (code) => names.get(code) || "Same — up to the model");
+    document.getElementById("voice-output-field").hidden = !voice.canSpeak;
+    document.getElementById("voice-speech-language-field").hidden = !props.speech;
+    document.getElementById("voice-auto-send-field").hidden = !props.speech;
+    const prefs = audioPrefs();
+    voiceFields.output.value = prefs.output;
+    voiceFields.speech_language.value = prefs.speech_language;
+    voiceFields.reply_language.value = prefs.reply_language;
+    voiceFields.auto_send.checked = prefs.auto_send;
+  }
+
+  function saveVoiceForm() {
+    if (voiceForm.hidden) return;
+    const prefs = {
+      output: voiceFields.output.value || "text",
+      speech_language: voiceFields.speech_language.value || "auto",
+      reply_language: voiceFields.reply_language.value || "same",
+      auto_send: voiceFields.auto_send.checked,
+    };
+    try {
+      localStorage.setItem(AUDIO_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // A private window; the defaults stay.
+    }
+  }
+  voiceForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveSettings();
+  });
+
+  // Browsers hand out the microphone on https and localhost only.
+  function micRefusal() {
+    if (window.isSecureContext && navigator.mediaDevices?.getUserMedia) return null;
+    return "The microphone needs https or localhost: browsers refuse it on a plain http address";
+  }
+
+  function setMic(mode, placeholder) {
+    voice.mic = mode;
+    const refusal = micRefusal();
+    const label = {
+      idle: refusal || "Speak a message",
+      starting: "Waiting for the microphone",
+      recording: "Stop recording",
+      transcribing: "Transcribing",
+    }[mode];
+    micBtn.disabled = !!refusal || mode === "starting" || mode === "transcribing";
+    micBtn.classList.toggle("recording", mode === "recording");
+    micBtn.classList.toggle("transcribing", mode === "transcribing");
+    micBtn.setAttribute("aria-label", label);
+    micBtn.title = label;
+    input.placeholder = placeholder || INPUT_PLACEHOLDER;
+  }
+
+  async function startRecording() {
+    stopPlayback();
+    setMic("starting");
+    const capture = { stream: null, context: null, chunks: [], timer: null };
+    try {
+      capture.stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      capture.context = new AudioContext();
+      await capture.context.audioWorklet.addModule("/static/recorder.js");
+      const recorder = new AudioWorkletNode(capture.context, "recorder");
+      const listening = new Promise((resolve) => {
+        recorder.port.onmessage = (event) => {
+          capture.chunks.push(event.data);
+          resolve();
+        };
+      });
+      capture.context.createMediaStreamSource(capture.stream).connect(recorder);
+      recorder.connect(capture.context.destination);
+      await capture.context.resume();
+      // The first words are lost if "Listening" shows before sound arrives.
+      await Promise.race([listening, new Promise((resolve) => setTimeout(resolve, 5000))]);
+    } catch (err) {
+      releaseCapture(capture);
+      setMic("idle");
+      showNotice("Microphone", {
+        NotAllowedError: "The browser did not allow the microphone.",
+        NotFoundError: "No microphone was found.",
+      }[err.name] || err.message);
+      return;
+    }
+    voice.capture = capture;
+    const started = performance.now();
+    const tick = () => {
+      const elapsed = performance.now() - started;
+      if (elapsed >= LONGEST_RECORDING_MS) finishRecording();
+      else setMic("recording", `Listening, ${Math.floor(elapsed / 1000)} s`);
+    };
+    tick();
+    capture.timer = setInterval(tick, 500);
+  }
+
+  function releaseCapture(capture) {
+    clearInterval(capture.timer);
+    for (const track of capture.stream?.getTracks() || []) track.stop();
+    capture.context?.close();
+  }
+
+  function takeCapture() {
+    const capture = voice.capture;
+    voice.capture = null;
+    if (capture) releaseCapture(capture);
+    return capture;
+  }
+
+  function cancelRecording() {
+    takeCapture();
+    setMic("idle");
+  }
+
+  async function finishRecording() {
+    const capture = takeCapture();
+    if (!capture) return;
+    // A muted microphone gives zeros, in which a model still finds words.
+    if (!capture.chunks.some((chunk) => chunk.some((s) => Math.abs(s) > 1e-4))) {
+      setMic("idle", "The microphone gave no sound");
+      return;
+    }
+    setMic("transcribing", "Transcribing…");
+    let note;
+    try {
+      const sound = resample(capture.chunks, capture.context.sampleRate, SPEECH_RATE);
+      if (!spoken(sound)) {
+        setMic("idle", "No speech was heard");
+        return;
+      }
+      const prefs = audioPrefs();
+      const form = new FormData();
+      form.append("file", wavBlob(sound, SPEECH_RATE), "speech.wav");
+      form.append("response_format", "json");
+      if (prefs.speech_language !== "auto") form.append("language", prefs.speech_language);
+      const res = await fetch("/api/transcriptions", { method: "POST", body: form });
+      if (!res.ok) throw new Error(await apiError(res));
+      const { text, language } = await res.json();
+      if (text) takeTranscript(text.trim(), language, prefs.auto_send);
+      else note = "No speech was heard";
+    } catch (err) {
+      showNotice("Could not transcribe", err.message);
+    }
+    setMic("idle", note);
+  }
+
+  function takeTranscript(text, language, send) {
+    const typed = input.value.trimEnd();
+    input.value = typed ? `${typed} ${text}` : text;
+    voice.heard = { text, language };
+    if (send && voice.canChat && !state.busy) composer.requestSubmit();
+    else input.focus();
+  }
+
+  // The language the message was spoken in, when it holds the transcript.
+  function takeHeard(message) {
+    if (!voice.heard || !message.includes(voice.heard.text)) return undefined;
+    const { language } = voice.heard;
+    voice.heard = null;
+    return language || undefined;
+  }
+
+  async function apiError(res) {
+    const body = await res.text();
+    try {
+      return JSON.parse(body).error.message;
+    } catch {
+      return body || `failed (${res.status})`;
+    }
+  }
+
+  // `chunks` joined at `to` Hz: a Hann-windowed sinc whose cutoff is the
+  // lower of the two rates' limits, so nothing folds back as noise.
+  function resample(chunks, from, to) {
+    const sound = new Float32Array(chunks.reduce((n, chunk) => n + chunk.length, 0));
+    let at = 0;
+    for (const chunk of chunks) {
+      sound.set(chunk, at);
+      at += chunk.length;
+    }
+    if (from === to) return sound;
+    const cutoff = Math.min(1, to / from);
+    const reach = 16 / cutoff;
+    const out = new Float32Array(Math.floor((sound.length * to) / from));
+    for (let i = 0; i < out.length; i++) {
+      const center = (i * from) / to;
+      const last = Math.min(sound.length - 1, Math.floor(center + reach));
+      let sum = 0;
+      let total = 0;
+      for (let j = Math.max(0, Math.ceil(center - reach)); j <= last; j++) {
+        const x = (j - center) * cutoff * Math.PI;
+        const weight = (x === 0 ? 1 : Math.sin(x) / x) * (0.5 + 0.5 * Math.cos((Math.PI * (j - center)) / reach));
+        sum += sound[j] * weight;
+        total += weight;
+      }
+      out[i] = total ? sum / total : 0;
+    }
+    return out;
+  }
+
+  // Whether anything stands out from the room, a soft voice included: a
+  // model finds words in a recording of nothing but noise.
+  function spoken(sound) {
+    const size = SPEECH_RATE / 50;
+    const levels = [];
+    for (let at = 0; at + size <= sound.length; at += size) {
+      levels.push(Math.sqrt(sound.subarray(at, at + size).reduce((sum, s) => sum + s * s, 0) / size));
+    }
+    const floor = [...levels].sort((a, b) => a - b)[Math.floor(levels.length / 10)];
+    const threshold = Math.min(Math.max(floor * 3, 0.0015), 0.03);
+    return levels.filter((level, i) => i > 0 && level > threshold && levels[i - 1] > threshold).length >= 8;
+  }
+
+  // 16-bit mono WAV.
+  function wavBlob(sound, rate) {
+    const view = new DataView(new ArrayBuffer(44 + sound.length * 2));
+    const ascii = (at, text) => [...text].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+    ascii(0, "RIFF");
+    view.setUint32(4, 36 + sound.length * 2, true);
+    ascii(8, "WAVEfmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    ascii(36, "data");
+    view.setUint32(40, sound.length * 2, true);
+    sound.forEach((s, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+    return new Blob([view], { type: "audio/wav" });
+  }
+
+  micBtn.addEventListener("click", () => {
+    if (voice.mic === "recording") finishRecording();
+    else if (voice.mic === "idle") startRecording();
+  });
+
+  function createSpeakButton(assistantEl, content) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "speak-btn";
+    button.addEventListener("click", () => {
+      if (voice.playback?.el === assistantEl) stopPlayback();
+      else playAnswer(assistantEl, content ?? "");
+    });
+    setSpeakButton(button, false);
+    return button;
+  }
+
+  function setSpeakButton(button, active, preparing = false) {
+    if (!button) return;
+    const label = active ? "Stop" : "Play answer";
+    button.innerHTML = active && !preparing ? STOP_ICON : SPEAK_ICON;
+    button.classList.toggle("preparing", preparing);
+    button.setAttribute("aria-label", label);
+    button.title = preparing ? "Preparing speech — click to stop" : label;
+  }
+
+  // Reads an answer aloud; the clip is made once and kept for the next time.
+  async function playAnswer(el, content) {
+    stopPlayback();
+    const playback = { el, controller: new AbortController(), audio: null };
+    voice.playback = playback;
+    const button = el.querySelector(".speak-btn");
+    setSpeakButton(button, true, true);
+    el.querySelector(".speech-note")?.remove();
+    try {
+      if (!el.clip) {
+        const res = await fetch("/api/speech", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content, ...el.speech }),
+          signal: playback.controller.signal,
+        });
+        if (!res.ok) throw new Error(`Not spoken: ${await apiError(res)}.`);
+        el.cutShort = res.headers.get("x-orangu-finished") === "false";
+        el.clip = await res.blob();
+      }
+      if (voice.playback !== playback) return;
+      playback.audio = new Audio(URL.createObjectURL(el.clip));
+      playback.audio.addEventListener("ended", () => {
+        if (voice.playback === playback) stopPlayback();
+      });
+      setSpeakButton(button, true);
+      if (el.cutShort) {
+        addSpeechNote(el, "The speech stopped at its length limit (Settings > Audio); the rest is not read aloud.");
+      }
+      await playback.audio.play();
+    } catch (err) {
+      if (voice.playback !== playback) return;
+      stopPlayback();
+      addSpeechNote(el, err.name === "NotAllowedError" ? "The browser blocked playback; press Play." : err.message);
+    }
+  }
+
+  function addSpeechNote(el, text) {
+    const note = document.createElement("p");
+    note.className = "speech-note";
+    note.textContent = text;
+    el.querySelector(".speech-note")?.remove();
+    el.appendChild(note);
+  }
+
+  function stopPlayback() {
+    const playback = voice.playback;
+    if (!playback) return;
+    voice.playback = null;
+    playback.controller.abort();
+    if (playback.audio) {
+      playback.audio.pause();
+      URL.revokeObjectURL(playback.audio.src);
+    }
+    setSpeakButton(playback.el.querySelector(".speak-btn"), false);
+  }
 
   // ------------------------monitor -----------------------------------
   // live CPU / GPU / NPU inventory. Polled from /api/monitor
@@ -3957,6 +4335,7 @@
         return;
       }
     }
+    saveVoiceForm();
     let written = null;
     if (mcpsDirty()) {
       try {
@@ -4112,6 +4491,7 @@
       const res = await fetch("/api/props");
       if (!res.ok) return;
       const props = await res.json();
+      showVoice(props);
       contextLimit = props.context || null;
       showContextGauge(gaugeStats);
       const defaults = props.chat || {};
@@ -4225,7 +4605,7 @@
     { keys: `${MOD}+.`, what: "This chat's settings" },
     { keys: "/", what: "Type a message" },
     { keys: "↑", what: "Edit the last question (in an empty message box)" },
-    { keys: "Esc", what: "Stop the answer being written, or close what is open" },
+    { keys: "Esc", what: "Drop the recording, stop the answer being written, or close what is open" },
     { keys: "?", what: "This list" },
   ];
   const shortcutsOverlay = document.getElementById("shortcuts-overlay");
@@ -4304,6 +4684,9 @@
       } else if (event.key === "Escape" && !shortcutsOverlay.hidden) {
         event.preventDefault();
         hideShortcuts();
+      } else if (event.key === "Escape" && voice.mic === "recording" && !somethingOpen()) {
+        event.preventDefault();
+        cancelRecording();
       } else if (event.key === "Escape" && state.busy && !somethingOpen()) {
         event.preventDefault();
         stopGeneration();
