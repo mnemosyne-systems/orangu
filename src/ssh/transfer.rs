@@ -18,7 +18,7 @@
 //! cancelled copy never leaves half a file where the real one belongs.
 
 use anyhow::{Context, Result, anyhow};
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{SftpSession, fs::File};
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,14 +53,46 @@ impl std::str::FromStr for Direction {
 struct RemotePart {
     sftp: Arc<SftpSession>,
     path: Option<String>,
+    file: Option<File>,
+}
+
+impl RemotePart {
+    async fn open(
+        sftp: Arc<SftpSession>,
+        path: String,
+        attributes: FileAttributes,
+    ) -> Result<Self> {
+        // The server may create the file before its reply reaches us. Let
+        // the request finish if the upload is cancelled. If its result is
+        // abandoned, the part is dropped and cleans up the file.
+        tokio::spawn(async move {
+            let file = sftp
+                .open_with_flags_and_attributes(
+                    path.clone(),
+                    OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                    attributes,
+                )
+                .await?;
+            Ok(Self {
+                sftp,
+                path: Some(path),
+                file: Some(file),
+            })
+        })
+        .await?
+    }
 }
 
 impl Drop for RemotePart {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
             let sftp = self.sftp.clone();
+            let file = self.file.take();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
+                    if let Some(file) = file {
+                        let _ = file.close().await;
+                    }
                     let _ = sftp.remove_file(path).await;
                 });
             }
@@ -194,23 +226,15 @@ async fn upload(
         None => part_name(),
     };
     let started = std::time::Instant::now();
-    let mut remote_file = sftp
-        .open_with_flags_and_attributes(
-            part_path.clone(),
-            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-            attributes,
-        )
+    let mut part = RemotePart::open(sftp.clone(), part_path.clone(), attributes)
         .await
         .with_context(|| format!("creating a file next to {target} on {label}"))?;
-    let mut part = RemotePart {
-        sftp: sftp.clone(),
-        path: Some(part_path.clone()),
-    };
+    let remote_file = part.file.as_mut().expect("a newly opened part has a file");
     let file = tokio::fs::File::open(&source)
         .await
         .with_context(|| format!("opening {local}"))?;
     let mut reader = BufReader::with_capacity(COPY_BUFFER, file);
-    let bytes = tokio::io::copy_buf(&mut reader, &mut remote_file)
+    let bytes = tokio::io::copy_buf(&mut reader, remote_file)
         .await
         .with_context(|| format!("copying {local} to {label}"))?;
     remote_file
@@ -341,6 +365,106 @@ async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use russh_sftp::protocol::{Handle, SftpHandle, SftpString, Status, StatusCode};
+    use russh_sftp::server;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct OpenGate {
+        created: Notify,
+        reply: Notify,
+        removed: Notify,
+    }
+
+    struct DelayedOpen {
+        gate: Arc<OpenGate>,
+        handle_open: bool,
+    }
+
+    fn ok(id: u32) -> Status {
+        Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        }
+    }
+
+    impl server::Handler for DelayedOpen {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: SftpString,
+            flags: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            assert_eq!(filename, ".orangu-part-test");
+            assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE));
+            self.handle_open = true;
+            self.gate.created.notify_one();
+            self.gate.reply.notified().await;
+            Ok(Handle {
+                id,
+                handle: "part-handle".into(),
+            })
+        }
+
+        async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+            assert_eq!(handle.as_bytes(), b"part-handle");
+            assert!(self.handle_open);
+            self.handle_open = false;
+            Ok(ok(id))
+        }
+
+        async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+            assert_eq!(filename, ".orangu-part-test");
+            assert!(
+                !self.handle_open,
+                "close the handle before removing the part"
+            );
+            self.gate.removed.notify_one();
+            Ok(ok(id))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_open_closes_and_removes_the_remote_part() {
+        let gate = Arc::new(OpenGate::default());
+        let (client, peer) = tokio::io::duplex(1024);
+        tokio::spawn(server::run(
+            peer,
+            DelayedOpen {
+                gate: gate.clone(),
+                handle_open: false,
+            },
+        ));
+        let sftp = Arc::new(SftpSession::new(client).await.unwrap());
+        let mut opening = Box::pin(RemotePart::open(
+            sftp,
+            ".orangu-part-test".to_string(),
+            FileAttributes::empty(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = gate.created.notified() => {}
+                _ = &mut opening => panic!("OPEN finished before the server replied"),
+            }
+            drop(opening);
+            gate.reply.notify_one();
+            gate.removed.notified().await;
+        })
+        .await
+        .expect("abandoned OPEN must close and remove the temporary file");
+    }
 
     #[test]
     fn a_tilde_means_the_home_directory() {
