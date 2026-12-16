@@ -259,6 +259,21 @@ impl Config {
     pub fn parameters(&self) -> usize {
         Layout::new(self).total
     }
+
+    /// The model's parameters and those a token passes through, without a
+    /// multi-token-prediction head.
+    pub fn counts(&self) -> crate::sizing::Counts {
+        let total = Config {
+            mtp: false,
+            ..self.clone()
+        }
+        .parameters();
+        let expert = 3 * self.hidden * self.expert_ffn;
+        crate::sizing::Counts {
+            total,
+            active: total - (self.experts - self.experts_used) * expert * self.layers,
+        }
+    }
 }
 
 /// A named training size: the shape of the network, without the vocabulary
@@ -1468,9 +1483,15 @@ impl Model {
     /// start between 1 and 16 (`A_log = ln A`), its time steps between
     /// 0.001 and 0.1 (through the inverse of `softplus`), and its
     /// convolution at the scale of its kernel.
+    #[cfg(test)]
     pub fn new(cfg: Config, seed: u64) -> Self {
+        Model::create(cfg, seed).expect("memory for the weights")
+    }
+
+    /// An untrained model of `cfg`, where the run's state is kept.
+    pub fn create(cfg: Config, seed: u64) -> anyhow::Result<Self> {
         let layout = Layout::new(&cfg);
-        let mut params = Aligned::zeros(layout.total);
+        let mut params = Aligned::state(layout.total, Aligned::zeros)?;
         let mut rng = Rng::new(seed);
         let residual = 1.0 / ((2 * cfg.layers) as f32).sqrt();
         for spec in &layout.specs {
@@ -1529,11 +1550,11 @@ impl Model {
                     }
                 });
         }
-        Model {
+        Ok(Model {
             cfg,
             layout,
             params,
-        }
+        })
     }
 
     fn tensor(&self, offset: usize, len: usize) -> &[f32] {
@@ -3962,7 +3983,20 @@ impl Model {
         // A block's intermediates are kept for its backward while the
         // process's budget for them has room; the rest are recomputed.
         let mut kept: Vec<Option<Kept>> = Vec::with_capacity(cfg.layers);
+        // Where the weights are in a file, a block's are asked for while the
+        // one before it runs.
+        let on_disk = if crate::aligned::on_disk() {
+            crate::train::ranges_by_block(&self.layout.specs)
+        } else {
+            Vec::new()
+        };
+        let ask = |l: usize| {
+            if let Some(block) = on_disk.get(l) {
+                crate::aligned::will_need(&self.params[block.clone()]);
+            }
+        };
         for l in 0..cfg.layers {
+            ask(l + 1);
             inputs.push(std::mem::take(&mut x));
             let mut c = self.layer_forward(l, &inputs[l], tokens, t);
             aux += c.moe.aux;
@@ -4050,6 +4084,9 @@ impl Model {
             if model::under_pressure() && kept.iter().any(Option::is_some) {
                 kept.iter_mut().for_each(|k| *k = None);
                 crate::aligned::give_back_pooled();
+            }
+            if l > 0 {
+                ask(l - 1);
             }
             let cache = kept.pop().flatten();
             dx = self.layer_backward(
@@ -5445,14 +5482,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`tiny_of`] with the head counts a size like `7B-A1B` is given, which
+    /// are no powers of two.
+    pub(crate) fn many_headed(arch: Arch) -> Config {
+        Config {
+            hidden: 40,
+            heads: 10,
+            kv_heads: 2,
+            ssm_k_heads: 10,
+            ssm_v_heads: 20,
+            mtp: true,
+            ..tiny_of(arch)
+        }
+    }
+
     /// Every shape a run trains: either architecture, without a
-    /// multi-token-prediction head and with one.
+    /// multi-token-prediction head and with one, and with many heads.
     pub(crate) fn every_tiny() -> impl Iterator<Item = Config> {
         Arch::ALL.into_iter().flat_map(|arch| {
-            [false, true].map(|mtp| Config {
+            let [without, with] = [false, true].map(|mtp| Config {
                 mtp,
                 ..tiny_of(arch)
-            })
+            });
+            [without, with, many_headed(arch)]
         })
     }
 
@@ -6235,11 +6287,11 @@ pub(crate) mod tests {
     /// by.
     #[test]
     fn the_engine_runs_the_head_that_was_trained() {
-        for arch in Arch::ALL {
+        for tiny in every_tiny().filter(|c| c.mtp) {
+            let arch = tiny.arch;
             let cfg = Config {
-                mtp: true,
-                idx_top_k: tiny_of(arch).idx_top_k.min(2),
-                ..tiny_of(arch)
+                idx_top_k: tiny.idx_top_k.min(2),
+                ..tiny
             };
             let mut model = Model::new(cfg.clone(), 43);
             let tokens: Vec<u32> = vec![1, 2, 3, 1, 2, 3, 10, 4, 5, 6];
@@ -6489,7 +6541,12 @@ pub(crate) mod tests {
                     ..cfg.clone()
                 }
                 .parameters();
-                println!("{} {}: {p}, with a head {with}", arch.name(), size.key);
+                println!(
+                    "{} {}: {p}, with a head {with}, {}",
+                    arch.name(),
+                    size.key,
+                    cfg.counts().label()
+                );
                 // A head is a block and what joins it, not a second model.
                 assert!(with > p && with - p < 2 * p / cfg.layers, "{with} {p}");
                 if size.key == "1b" {

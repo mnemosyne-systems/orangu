@@ -114,6 +114,7 @@ pub fn trainee(kind: u32, config: &[u8]) -> Result<Box<dyn Trainee>> {
     }
     let cfg = Model::read_config(kind, &mut &config[..])?;
     let len = Model::parameters(&cfg);
+    crate::state::node_holds(len)?;
     Ok(Box::new(Held {
         model: Model::assemble(cfg, Aligned::zeros(len)),
         grads: Aligned::zeros(len),

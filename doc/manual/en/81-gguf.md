@@ -18,6 +18,8 @@ user-facing chapter is *Building a model*.
 | `vocab.rs` | Byte-level BPE: training the merges, and encoding with them. |
 | `pack.rs` | Corpus text to a token stream on disk, and reading windows back. |
 | `moe.rs` | The manifest's `moe` and `--moe`: which parts of a size's mixture of experts they change, and what is refused. |
+| `sizing.rs` | Sizes by their name: reading `35B-A4B`, the shape that has those counts, and what counts as active. |
+| `state.rs` | The manifest's `state`: in memory or in files of the work directory, and what is refused. |
 | `model4.rs` | The two architectures, `qwen4exp` and `qwen35moe`: sizes, parameter layout, forward, backward. |
 | `model.rs` | What both are computed with: the processor's matrix products, attention, RMSNorm, and the activation cache with its memory reserve. |
 | `vector.rs` | Eight `f32` lanes with one recipe on every processor, so the elementwise loops round the same everywhere. |
@@ -25,7 +27,7 @@ user-facing chapter is *Building a model*.
 | `gpu.rs` | Finding the GPUs and their order, and the GPU matrix product measured against the processor's. |
 | `accel.rs` | Training's products on a GPU: the kernels, the staging buffers, the weights kept on the card, and whether the routed experts are divided with it. |
 | `npu.rs` | Training's products on a Rockchip NPU. |
-| `aligned.rs` | The cache-line-aligned `f32` buffer, and the pools that hand freed buffers out again. |
+| `aligned.rs` | The cache-line-aligned `f32` buffer, the pools that hand freed buffers out again, and the buffers kept in files. |
 | `train.rs` | AdamW, the schedule, the loop, the fold of a batch's gradients, and the checkpoint. |
 | `cotrain.rs` | A step's sequences spread over the gguf nodes of a `[workers]` channel. |
 | `stages.rs` | `ORANGU_GGUF_STAGES`: elapsed time by stage. |
@@ -448,6 +450,46 @@ the accelerators the machine has:
 | `ORANGU_GGUF_MAPPED_POOL_MIB` | Freed buffers of 2 MiB and more kept for reuse by any thread, in MiB. The default is half the machine's memory; while free memory is below `ORANGU_GGUF_RESERVE_MIB` the pool is emptied and keeps nothing. |
 | `ORANGU_GGUF_PREFAULT_BLOCKS` | How many blocks ahead of a sequence's backward pass its gradient memory is made ready, on a thread of its own; `0` leaves that to the backward pass. The default is 2. |
 
+## Sizes by name
+
+`sizing::sized` goes over the widths, depths, expert widths, experts used and
+shared widths, works out how many experts each needs for the total, and keeps
+the shapes whose two counts are within `CLOSE` of the name. The count without
+experts is a straight line in the depth, so two layouts for each width give all
+of them. `unlikeness` ranks what is left: how near the counts are, the depth
+usual for the width, the share of a token's parameters that are experts, and
+how many and how wide those are.
+
+The result is part of what a checkpoint is checked against, so a change to the
+search breaks `resume` for runs already started. `a_name_keeps_its_shape` pins
+a few for that reason. The search adds, multiplies and divides, and calls no
+library function whose rounding differs between systems.
+
+`Config::counts` is the one definition of *active*: everything but the routed
+experts a token is not sent to, and no multi-token-prediction head.
+`inspect::counts` is the same over a file's tensors.
+
+## State in files
+
+The weights, the gradient and the two moments are each an `Aligned::state`. It
+is a shared mapping of an unlinked file once `aligned::keep_state_in` has been
+called, and otherwise the buffer its caller names, so nothing that computes
+knows where they are. `state::settle` calls it for a manifest whose
+`state` is `disk`, and refuses a state that does not fit before the corpus is
+fetched. It does not move one to disk by itself: the load is heavy enough to
+take an external drive offline.
+
+Three things differ with the state in files. The optimizer goes through each
+tensor a window at a time and asks for the next one, so every core works where
+the disk is being read. A pass asks for a block's weights while the block before
+it runs. And the gradient is not zeroed before a step that copies the first
+sequence's over it. None of them changes a value: on the processor alone, the
+model is the same bit for bit.
+
+Per-sequence gradients stay in memory. Each is as long as the model but holds
+only the blocks not yet folded, and is mapped without reserving its whole
+length.
+
 ## The writer's invariant
 
 Every tensor's data offset follows from the types and shapes alone, so the
@@ -472,8 +514,8 @@ are numerically fine and completely meaningless.
 
 ## Extending it
 
-- **A new size**: add a `Size` to `SIZES` in `model4.rs`; both
-  architectures take it. The head count must divide by the key/value head
+- **A new named size**: add a `Size` to `SIZES` in `model4.rs`; both
+  architectures take it. Any other size needs none, as `sizing.rs` finds it. The head count must divide by the key/value head
   count, and the hidden and both expert widths by 256 —
   `the_sizes_are_what_they_say` checks both. `tiny` and `smoke` are not two names for the same idea:
   `tiny` is the shape the unit tests use, and `smoke` is the shape a

@@ -36,8 +36,9 @@
 # One repository per *training size*, named `<model>-<size>-GGUF`, with every
 # quantization of that size inside it — which is the shape a published GGUF
 # repository has, and which makes `list` show the three files as three rows
-# of one model rather than as three unrelated models. A `smoke` build and a
-# `1b` build are different models and get different repositories.
+# of one model rather than as three unrelated models. A trained model's size
+# is `35B-A4B`: all its parameters, and those active for a token. Two sizes
+# are different models and get different repositories.
 #
 # Usage:
 #   ./install.sh                    every *.gguf here and in ./smoke/
@@ -145,20 +146,23 @@ fi
 # The repository a file belongs to.
 #
 # `orangu-gguf` names what it writes `<manifest name>-<size>-<FORMAT>.gguf`,
-# so the size is the last field once the format is off the end. The format
+# so the size is what ends the name once the format is off it: `35B-A4B`,
+# or the last field where there is no such pair. The format
 # is the run of capitals, digits and underscores after the final `-` or `.`,
 # which is the same tag `list` reads back out of the filename for its QUANT
 # column — so stripping exactly that leaves exactly the size, and `0.5b`
 # survives it because the tag has to be upper case.
 #
-# `orangu-code-smoke-BF16.gguf` and `orangu-code-smoke-Q4_K_M.gguf` are
-# therefore two files of `orangu-smoke-GGUF`.
+# `orangu-code-35B-A4B-BF16.gguf` and `orangu-code-35B-A4B-Q4_K_M.gguf` are
+# therefore two files of `orangu-35B-A4B-GGUF`, and the smoke stage's
+# `orangu-code-smoke-BF16.gguf` is one of `orangu-smoke-GGUF`.
 size_of() {
     stem=$(basename "$1" .gguf)
     base=$(printf '%s' "$stem" | sed -E 's/[-.][A-Z0-9_]+$//')
     [ -n "$base" ] || base="$stem"
+    pair=$(printf '%s' "$base" | sed -nE 's/^(.*-)?([0-9.]+[MBT]-A[0-9.]+[MBT])$/\2/p')
     # The last `-`-separated field, or the whole name if there is only one.
-    printf '%s' "${base##*-}"
+    printf '%s' "${pair:-${base##*-}}"
 }
 
 # One name per line: this is read through `sort -u`, and a `printf` without

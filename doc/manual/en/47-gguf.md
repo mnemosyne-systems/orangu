@@ -53,11 +53,13 @@ a run takes and how much memory it uses depend on the machine (see
 [Which size for what](#which-size-for-what)). `smoke` exists to
 prove the whole pipeline works on your machine before you commit a week to
 it; `tiny` is a smaller shape again, for when
-the question is only whether the tool runs at all. Then serve what came
-out:
+the question is only whether the tool runs at all. Any other size is named by
+its parameters, as in `35B-A4B`; see
+[Example: XB-AYB / MoE / MTP](#example-xb-ayb-moe-mtp). Then serve what came
+out, whose file name carries the size:
 
 ```sh
-orangu-server ./my-model-smoke-BF16.gguf
+orangu-server ./my-model-*-BF16.gguf
 ```
 
 ## Supported formats
@@ -193,7 +195,7 @@ outcome than a parse failure.
 | Field | Default | Meaning |
 |:---|:---|:---|
 | `architecture` | `qwen4exp` | `qwen4exp` or `qwen35moe`; see [Sizes](#sizes) |
-| `training_size` | `1b` | `tiny`, `smoke` or `1b`, for either architecture |
+| `training_size` | `1b` | `tiny`, `smoke`, `1b`, or any size by its name, such as `35B-A4B`, for either architecture; see [Any size, by its name](#any-size-by-its-name) |
 | `moe` | *(per size)* | The mixture of experts, where it differs from the size's own; see [Mixture of experts](#mixture-of-experts) |
 | `mtp` | `true` | Train a multi-token-prediction head in the model; see [Multi-token prediction](#multi-token-prediction) |
 | `context_size` | `256k` | The context length the model declares. Accepts `8192`, `8k`, `1M` |
@@ -267,6 +269,7 @@ step counts: those are work the run does, not a report on it.
 |:---|:---|:---|
 | `work_dir` | `~/.orangu/gguf/<manifest>` | Corpus, tokenizer, packed tokens and checkpoints |
 | `output` | `<name>-<size>-<format>.gguf` | Where to write the model |
+| `state` | `memory` | Where the weights, the gradient and the optimizer's moments are while training: `memory`, or `disk` for files in the work directory; see [Larger than memory](#larger-than-memory) |
 
 ### The training material
 
@@ -525,7 +528,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 |:---|:---|
 | `-m`, `--model` | Convert this file, listed model, checkpoint directory or Hugging Face repository instead of training |
 | `-a`, `--architecture` | Override the manifest's architecture for this run: `qwen4exp` or `qwen35moe` |
-| `-ts`, `--training-size` | Override the manifest's size for this run |
+| `-ts`, `--training-size` | Override the manifest's size for this run: `smoke`, or `35B-A4B` |
 | `--moe KEY=VALUE,...` | Override parts of the manifest's mixture of experts: `experts=16,used=4`; see [Mixture of experts](#mixture-of-experts) |
 | `--mtp`, `--no-mtp` | Train the model with or without a multi-token-prediction head, whatever the manifest says. With `-m`, `--no-mtp` leaves the source's head out of the file written; see [Multi-token prediction](#multi-token-prediction) |
 | `-q`, `--quantization` | Override the weight format written |
@@ -556,7 +559,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 The overrides exist for the one-off — trying `smoke` before committing
 to `1b`, or writing a second quantization of a model you already have.
 Anything you want to keep belongs in the manifest, where the next run will
-still find it. The file name carries the size but not the architecture, the mixture or the
+still find it. The file name carries the size but not the architecture or the
 multi-token-prediction head, so give `-a`, `--moe` and `--no-mtp` runs of one
 manifest an `-o` of their own. `-ts` and `-cs` are two letters behind a single dash, which
 most tools read as two separate short flags; they are accepted here anyway,
@@ -675,8 +678,13 @@ orangu-gguf --compare SmolLM2-360M-Instruct-F16 bartowski/SmolLM2-360M-Instruct-
 
 ## Sizes
 
-Both architectures come in the same three sizes; all share one vocabulary,
-so a tokenizer trained once carries across them. The parameter counts are for the
+Both architectures come in the same three named sizes, and in
+[any other size](#any-size-by-its-name) by its parameter counts; all share one
+vocabulary, so a tokenizer trained once carries across them. Every model is a
+mixture of experts, so it has two counts: all its parameters, and the ones
+**active** for a token, which leave out the experts the token is not sent to.
+A model's name gives both, `35B-A4B` being 35 billion parameters of which 4
+billion are active. The parameter counts in the tables are for the
 default 32,768-token vocabulary; a smaller one takes two tensors down with
 it, which is most of what `tiny` is. They leave out the
 [multi-token-prediction head](#multi-token-prediction), which adds about one
@@ -707,13 +715,10 @@ one attention block, with routed experts in every feed-forward:
   hashed into a table, gated into the streams.
 
 | Size | Hidden | Streams | Blocks | Heads | KV heads | Experts (used) | Expert width | Parameters |
-|:---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `tiny` | 256 | 2 | 4 | 4 | 2 | 8 (2) | 256 | ~28M |
-| `smoke` | 768 | 2 | 8 | 6 | 2 | 16 (4) | 512 | ~0.25B |
-| `1b` | 1024 | 4 | 16 | 8 | 2 | 32 (4) | 512 | ~1.07B |
-
-A token passes through only the experts it is routed to, so the parameters
-it uses are a fraction of the count: about a third at `1b`.
+|:---|---:|---:|---:|---:|---:|---:|---:|:---|
+| `tiny` | 256 | 2 | 4 | 4 | 2 | 8 (2) | 256 | 28M-A23M |
+| `smoke` | 768 | 2 | 8 | 6 | 2 | 16 (4) | 512 | 246M-A133M |
+| `1b` | 1024 | 4 | 16 | 8 | 2 | 32 (4) | 512 | 1.1B-A368M |
 
 ### `qwen35moe`
 
@@ -726,10 +731,53 @@ embedding, so an attention block always reads every earlier position. The
 delta rule's output gate is a SiLU, where `qwen4exp`'s is a sigmoid.
 
 | Size | Hidden | Blocks | Heads | KV heads | Experts (used) | Expert width | Parameters |
-|:---|---:|---:|---:|---:|---:|---:|---:|
-| `tiny` | 256 | 4 | 4 | 2 | 8 (2) | 256 | ~25M |
-| `smoke` | 768 | 8 | 6 | 2 | 16 (4) | 512 | ~0.23B |
-| `1b` | 1024 | 16 | 8 | 2 | 32 (4) | 512 | ~1.04B |
+|:---|---:|---:|---:|---:|---:|---:|:---|
+| `tiny` | 256 | 4 | 4 | 2 | 8 (2) | 256 | 25M-A20M |
+| `smoke` | 768 | 8 | 6 | 2 | 16 (4) | 512 | 234M-A121M |
+| `1b` | 1024 | 16 | 8 | 2 | 32 (4) | 512 | 1B-A335M |
+
+### Any size, by its name
+
+`training_size` also takes the size itself, for either architecture: all the
+parameters, then `-A` and the active ones, each with `M`, `B` or `T`.
+
+```yaml
+training_size: 35B-A4B
+```
+
+| Written | Trains |
+|:---|:---|
+| `35B-A4B` | 35 billion parameters, 4 billion active for a token |
+| `1.5B-A400M` | 1.5 billion, 400 million active |
+| `7B` | 7 billion, with the active count a model of that size usually has |
+| `35b-a4b`, `35B-A4B-GGUF` | The same as `35B-A4B` |
+
+The trainer finds the width, the depth and the mixture of experts that have
+those counts, each within 1.5%. Of the shapes that do, it takes the one most
+like other models of that size, with the parameters that belong together kept
+in proportion. The same name, architecture and vocabulary give the same shape
+every time. What `moe` names is kept as it is and the rest is found around it.
+A size that no shape has is refused, and the nearest one that has is named:
+the vocabulary and the smallest blocks set a floor of some twenty million
+parameters, and a small active count needs a large share of the model to be
+experts.
+
+The run's header prints the shape before anything is fetched:
+
+```
+model       35B-A4B qwen4exp, context 262144
+parameters  34906551680, 3952588160 of them active for a token
+blocks      40 of them 2048 wide, 16 heads
+experts     8 of 131 a token, 1024 wide, beside a shared one 2048 wide
+```
+
+The counts leave out the [multi-token-prediction head](#multi-token-prediction),
+so a model has one name with and without it. The name becomes part of
+`general.name` and of the file, `<name>-35B-A4B-BF16.gguf`, and is
+`general.size_label`. `--dump` counts any GGUF file the same way.
+
+A corpus too small for the vocabulary asked for leaves the model with fewer
+tokens, and the shape is then found over those.
 
 ### Mixture of experts
 
@@ -751,6 +799,9 @@ size's value:
 | `width` | 256 | 512 | 512 | A routed expert's hidden width, a multiple of 256 |
 | `shared_width` | 256 | 512 | 1024 | The shared expert's hidden width, a multiple of 256 |
 | `balance` | 0.001 | 0.001 | 0.001 | The weight of the load-balancing term; `0` turns it off |
+
+With a size given by its name, such as `35B-A4B`, a key left out is chosen to
+reach the counts.
 
 `--moe` changes the same keys for one run, over whatever the manifest says:
 
@@ -869,6 +920,8 @@ the two small ones on a corpus large enough to be worth it.
 They need memory to match. Training holds
 four numbers per parameter (the weight, its gradient, and the optimizer's
 two moments), so a 1B-parameter run needs roughly 16 GB before activations.
+A run whose state does not fit in the memory that is free is refused at the
+start; see [Larger than memory](#larger-than-memory).
 Each sequence of the batch that runs at once adds up to one more gradient.
 Memory beyond that is used to keep activations, which makes a step faster,
 and an eighth of the machine's memory is left free for everything else. On a
@@ -877,6 +930,159 @@ machine with little memory, `ORANGU_GGUF_CACHE_MIB=0`,
 `ORANGU_GGUF_MAPPED_POOL_MIB=0` use the least, for slower steps.
 `checkpoint_every` and `resume` exist because a run that long will be
 interrupted.
+
+### Larger than memory
+
+Before anything is fetched, the run compares what its state takes, 16 bytes
+for every parameter, with the memory that is free, and is refused when it does
+not fit. The manifest can have the state kept in files in the work directory
+instead, which the system reads and writes as training goes through them:
+
+```yaml
+state: disk
+work_dir: /data/my-model
+```
+
+The trained model is the same either way, and the header says which it is:
+
+```
+state       560.0 GB in files under /data/my-model
+```
+
+**This is hard on the disk, so it is never chosen for you.** Every step reads
+and writes the whole state, without pause for as long as the run lasts:
+
+- Use a fast internal disk. An external USB drive may not stand the load: one
+  that drops its connection takes its filesystem offline, and everything else
+  on it with it.
+- It wears a solid state disk, by about 12 bytes for each parameter in every
+  step, and checkpoints come on top.
+- The disk sets the pace. A larger `batch` makes more of each step, since the
+  optimizer runs once for all its sequences.
+
+The disk has to hold the state and the checkpoints, 12 bytes a parameter each,
+of which there are two while one replaces another; a run the disk has no room
+for is refused at the start too. The files have no names and are gone when the
+run ends, however it ends. What survives an interruption, or a disk that fails
+under the run, is the last checkpoint. `state: disk` is not available on
+Windows.
+
+A gguf node that helps a run holds the weights and one gradient in its memory,
+8 bytes a parameter, and is left out when it has less free.
+
+### Example: XB-AYB / MoE / MTP
+
+A model with all three, active parameters by name, a mixture of experts and a
+multi-token-prediction head, is one YAML file. `X` is all its parameters and
+`Y` the ones active for a token:
+
+```yaml
+# model.yaml
+name: my-model
+license: Apache-2.0
+
+architecture: qwen4exp        # or qwen35moe
+training_size: 35B-A4B        # XB-AYB
+mtp: true                     # the multi-token-prediction head
+context_size: 256k
+quantization: bf16
+
+vocab_size: 32768
+sequence_length: 2048
+batch: 4
+epochs: 1
+checkpoint_every: 200
+work_dir: /data/my-model      # room for the corpus and the checkpoints
+# state: disk                 # when the memory is too small; see above
+
+repositories:
+  - url: https://github.com/owner/repo
+    license: MIT
+```
+
+```sh
+orangu-gguf model.yaml                                          # my-model-35B-A4B-BF16.gguf
+orangu-gguf -m my-model-35B-A4B-BF16.gguf -q q4_k_m             # my-model-35B-A4B-Q4_K_M.gguf
+orangu-server my-model-35B-A4B-Q4_K_M.gguf
+```
+
+The mixture needs no line of its own: `X` and `Y` decide it. To choose parts of
+it yourself, name them, and the rest is found around them:
+
+```yaml
+moe:
+  experts: 128                # routed experts in each block
+  used: 8                     # of which a token is sent to
+```
+
+The finished file belongs in a repository named for it,
+`my-model-35B-A4B-GGUF`. `contrib/orangu-model/install.sh` lays it out under
+such a name for `orangu-server list`.
+
+**How X and Y come about.** Every token goes through the model's *backbone*:
+the embeddings, the attention and delta-rule blocks, the routers and the shared
+experts. It is sent to `used` of the routed experts in each block and passes the
+others by:
+
+```
+one expert  = 3 × hidden × width
+Y (active)  = backbone + blocks × used    × one expert
+X (total)   = backbone + blocks × experts × one expert
+```
+
+For the `qwen4exp` `35B-A4B` above, an expert is 3 × 2048 × 1024, or 6.3M
+parameters. With 40 blocks, the 8 experts used are 2.0B and the 131 there are
+33.0B; the backbone is the other 1.9B.
+
+**Choosing X**, what the model can hold. Take the largest that all of these
+allow:
+
+| Limit | What X takes | 35B |
+|:---|:---|---:|
+| Text | At least 20 tokens of corpus for each parameter | 700B tokens |
+| Training state, in memory, or on disk with `state: disk` | 16 GB for each billion | 560 GB |
+| Checkpoints on disk | 12 GB for each billion, twice | 840 GB |
+| The file served, `bf16` | 2 GB for each billion | 70 GB |
+| The file served, `q4_k_m` | About 0.6 GB for each billion | 21 GB |
+
+Text is usually the first to run out. The run prints how many tokens it packed;
+a twentieth of that is the X it supports. With an MTP head the first three grow
+by about one block: 1/40 for a model of 40.
+
+**Choosing Y**, what each token costs. The work of a token, in training and in
+serving, follows `Y` and hardly `X`, so `Y` is the speed you need on the
+machine that will serve the model: as fast as a model of `Y` parameters without
+a mixture, where memory holds all `X`. At the same `X`, a larger `Y` is the
+more capable model. These proportions are a good start, and what `training_size: 35B` without
+an `-A` picks by itself:
+
+| X | Y | Share active |
+|:---|:---|---:|
+| 250M | 110M | 45% |
+| 1B | 330M | 33% |
+| 7B | 1.4B | 20% |
+| 35B | 4B | 11.5% |
+| 235B | 21B | 9% |
+
+- **`Y` too close to `X`** leaves few experts to choose from, and the model
+  costs almost what one without a mixture does.
+- **`Y` too small for `X`** leaves a thin backbone and a great many experts,
+  each seeing little of the text. At the extreme no shape has those counts, and
+  the run names the nearest that does.
+
+**Trying it first.** Before committing to a size, train a small one of the same
+kind and then a few steps of the real one:
+
+```sh
+orangu-gguf model.yaml -ts 300M-A90M -o trial.gguf
+```
+
+The header of each run shows the shape and what its state takes. The lines it
+prints give the tokens it trains a second, and 20 × `X` tokens at that rate is
+the time the real run wants. Use a `work_dir` of its own for the trial, or
+delete its `checkpoint.bin` before the real run.
+
+### How much text
 
 A model is only as good as the token budget it saw. Below roughly 20 tokens
 of training data per parameter, a run is not worth evaluating; the sizes

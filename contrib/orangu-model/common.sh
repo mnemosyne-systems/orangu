@@ -53,7 +53,7 @@ echo
 #
 # Found rather than constructed, because its name comes from the manifest —
 # rebuilding it here would mean keeping a copy of the manifest's `name` and
-# `training_size` in the shell, which is exactly the duplication the
+# the model's size in the shell, which is exactly the duplication the
 # manifest format exists to remove. The smoke stage keeps its own output in
 # `smoke/`, so it never makes this ambiguous.
 find_bf16() {

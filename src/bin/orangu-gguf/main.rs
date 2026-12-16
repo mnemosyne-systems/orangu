@@ -71,9 +71,11 @@ mod pack;
 mod quant;
 mod shards;
 mod shell;
+mod sizing;
 mod speed;
 mod spread;
 mod stages;
+mod state;
 mod train;
 mod vector;
 mod vocab;
@@ -911,8 +913,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             ftype.name()
         );
     }
-    let (arch, size) = shape_named(&manifest.architecture, &manifest.training_size)?;
-    let size = manifest.moe.applied_to(size)?;
+    let (arch, size, name) = shape(&manifest, manifest.vocab_size)?;
     let context = parse_context(&manifest.context_size)?;
 
     let work = match &manifest.work_dir {
@@ -942,19 +943,52 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         );
     }
     println!("work        {}", work.display());
+    let expected = Config {
+        mtp: manifest.mtp,
+        ..Config::from_size(arch, &size, manifest.vocab_size, 0, context)
+    };
+    let counts = expected.counts();
+    println!("model       {name} {}, context {context}", arch.name());
     println!(
-        "model       {} {}, context {context}",
-        size.key,
-        arch.name()
+        "parameters  {}, {} of them active for a token",
+        counts.total, counts.active
+    );
+    println!(
+        "blocks      {} of them {} wide, {} heads",
+        size.layers, size.hidden, size.heads
     );
     println!(
         "experts     {} of {} a token, {} wide, beside a shared one {} wide",
         size.experts_used, size.experts, size.expert_ffn, size.shared_ffn
     );
     if manifest.mtp {
-        println!("MTP head    one more block, in the model's own file");
+        println!(
+            "MTP head    one more block of {} parameters, in the model's own file",
+            expected.parameters() - counts.total
+        );
     }
     println!("output      {}", ftype.name());
+    // Before anything is fetched: what cannot be held cannot be trained.
+    let repeated = manifest.checkpoint_every > 0
+        && manifest
+            .steps
+            .is_none_or(|steps| steps > manifest.checkpoint_every);
+    state::settle(
+        &state::Need {
+            parameters: expected.parameters(),
+            blocks: expected.blocks(),
+            training: !manifest.export_only,
+            checkpoints: if manifest.export_only {
+                0
+            } else if repeated && !checkpoint_path.exists() {
+                2
+            } else {
+                1
+            },
+        },
+        manifest.state,
+        &work,
+    )?;
     // The devices this machine offers, in the order this tool would use
     // them. Training sends its large matrix products to the discrete card
     // (`accel`) and runs the rest on the CPU.
@@ -975,7 +1009,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
     // manifest with no steps left to run profiles corpus preparation and one
     // with steps profiles training — which is how the two are told apart
     // without a second flag that could disagree with the manifest.
-    let recorder = start_profile(args, size.key)?;
+    let recorder = start_profile(args, &name)?;
     let outcome = (|| -> Result<()> {
         // The channel is searched for nodes to share the steps while the
         // corpus, the tokenizer and the model are made ready.
@@ -1113,7 +1147,22 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         let tokens = pack::Tokens::open(&tokens_path)?;
         println!("packed: {} tokens", tokens.len());
 
-        // 4. The model.
+        // 4. The model, over the vocabulary there is, which a small corpus
+        // leaves short of the one asked for.
+        let (arch, size, label) = shape(&manifest, vocabulary.len())?;
+        let shape = Config {
+            mtp: manifest.mtp,
+            ..Config::from_size(arch, &size, vocabulary.len(), vocabulary.eos, context)
+        };
+        if vocabulary.len() != manifest.vocab_size {
+            let counts = shape.counts();
+            println!(
+                "model: {label}, {} parameters and {} active over {} tokens",
+                counts.total,
+                counts.active,
+                vocabulary.len()
+            );
+        }
         let sequence = manifest.sequence_length.min(context);
         let steps = match manifest.steps {
             Some(steps) => steps,
@@ -1136,12 +1185,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             checkpoint_every: manifest.checkpoint_every,
         };
         let output = manifest.output.clone().unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "{}-{}-{}.gguf",
-                manifest.name,
-                size.key,
-                ftype.name()
-            ))
+            PathBuf::from(format!("{}-{label}-{}.gguf", manifest.name, ftype.name()))
         });
         let run = Run {
             manifest: &manifest,
@@ -1152,15 +1196,11 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             vocabulary: &vocabulary,
             options: &options,
             ftype,
-            size: size.key,
+            label: &label,
             wikipedia_source: wikipedia_source.as_deref(),
             output: &output,
         };
         stages::phase("corpus, tokenizer and tokens ready");
-        let shape = Config {
-            mtp: manifest.mtp,
-            ..Config::from_size(arch, &size, vocabulary.len(), vocabulary.eos, context)
-        };
         let written = train_and_write(&run, shape)?;
         println!(
             "\nwrote {} ({}) in {}",
@@ -1174,22 +1214,38 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
     outcome
 }
 
-/// The architecture a manifest names, and its size.
-fn shape_named(architecture: &str, size: &str) -> Result<(Arch, &'static model4::Size)> {
+/// The architecture a manifest names and the shape of its size, over a
+/// vocabulary of `vocab` tokens: one of the named sizes, or the one found for
+/// a size like `35B-A4B`, with the manifest's mixture of experts. Last the
+/// size as the model's name gives it.
+fn shape(manifest: &Manifest, vocab: usize) -> Result<(Arch, model4::Size, String)> {
+    let (architecture, size) = (&manifest.architecture, &manifest.training_size);
     let arch = Arch::named(architecture).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown architecture {architecture:?} — one of: {}",
             Arch::ALL.map(Arch::name).join(", ")
         )
     })?;
-    let size = model4::size_named(size).ok_or_else(|| {
-        let keys: Vec<&str> = model4::SIZES.iter().map(|s| s.key).collect();
-        anyhow::anyhow!(
-            "unknown {architecture} training size {size:?} — one of: {}",
-            keys.join(", ")
-        )
-    })?;
-    Ok((arch, size))
+    let asked = match model4::size_named(size) {
+        Some(_) => None,
+        None => sizing::Asked::parse(size),
+    };
+    let found = match (model4::size_named(size), asked) {
+        (Some(named), _) => *named,
+        (None, Some(asked)) => sizing::sized(arch, &asked, vocab, &manifest.moe)?,
+        (None, None) => {
+            let keys: Vec<&str> = model4::SIZES.iter().map(|s| s.key).collect();
+            bail!(
+                "unknown {architecture} training size {size:?} — one of: {}, or a size \
+                 such as 35B-A4B",
+                keys.join(", ")
+            )
+        }
+    };
+    let size = manifest.moe.applied_to(&found)?;
+    let counts = Config::from_size(arch, &size, vocab, 0, 8192).counts();
+    let name = asked.map_or_else(|| counts.label(), |asked| asked.name(&counts));
+    Ok((arch, size, name))
 }
 
 /// What one build's training and export read.
@@ -1202,7 +1258,8 @@ struct Run<'a> {
     vocabulary: &'a vocab::Vocab,
     options: &'a train::Options,
     ftype: Ftype,
-    size: &'static str,
+    /// The model's size as its name gives it: `35B-A4B`.
+    label: &'a str,
     wikipedia_source: Option<&'a str>,
     output: &'a Path,
 }
@@ -1241,9 +1298,9 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
                 }
                 println!("replacing the finished checkpoint at step {reached}");
             }
-            let network = Model::new(cfg, manifest.seed);
+            let network = Model::create(cfg, manifest.seed)?;
             stages::phase("model initialized");
-            let optimizer = train::Optimizer::new(network.cfg.parameters());
+            let optimizer = train::Optimizer::create(network.cfg.parameters())?;
             stages::phase("optimizer state allocated");
             (network, optimizer, 0)
         };
@@ -1294,9 +1351,8 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
         let mut out = model_metadata(
             manifest,
             network.cfg.arch.name(),
-            parameters,
             ftype,
-            run.size,
+            run.label,
             run.wikipedia_source,
         );
         out.extend(architecture_metadata(&network));
@@ -1320,7 +1376,7 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
                 Some(text) => {
                     let full = run
                         .work
-                        .join(format!("{}-{}-BF16.gguf", manifest.name, run.size));
+                        .join(format!("{}-{}-BF16.gguf", manifest.name, run.label));
                     export(
                         &full,
                         &network,
@@ -1448,9 +1504,8 @@ fn export(
 fn model_metadata(
     manifest: &Manifest,
     arch: &str,
-    parameters: usize,
     ftype: Ftype,
-    size: &str,
+    label: &str,
     wikipedia_source: Option<&str>,
 ) -> Vec<(String, GgufValue)> {
     let mut out: Vec<(String, GgufValue)> = vec![
@@ -1461,12 +1516,9 @@ fn model_metadata(
         ("general.type".into(), GgufValue::String("model".into())),
         (
             "general.name".into(),
-            GgufValue::String(format!("{}-{size}", manifest.name)),
+            GgufValue::String(format!("{}-{label}", manifest.name)),
         ),
-        (
-            "general.size_label".into(),
-            GgufValue::String(write::size_label(parameters)),
-        ),
+        ("general.size_label".into(), GgufValue::String(label.into())),
         (
             "general.file_type".into(),
             GgufValue::U32(ftype.file_type()),
@@ -2193,8 +2245,7 @@ mod tests {
                 Manifest::parse(r#"{"repositories": [{"url": "u", "license": "MIT"}]}"#).unwrap();
             assert_eq!(manifest.architecture, "qwen4exp");
             override_manifest(&mut manifest, &args);
-            let (arch, size) =
-                shape_named(&manifest.architecture, &manifest.training_size).unwrap();
+            let (arch, size, _) = shape(&manifest, 32768).unwrap();
             assert_eq!((arch, size.key), (Arch::Qwen35Moe, "1b"), "{given:?}");
         }
         assert!(Args::try_parse_from(["orangu-gguf", "-m", "a.gguf", "-a", "qwen35moe"]).is_err());
@@ -2211,13 +2262,13 @@ mod tests {
         )
         .unwrap();
         override_manifest(&mut manifest, &args);
-        let (arch, size) = shape_named(&manifest.architecture, &manifest.training_size).unwrap();
-        let size = manifest.moe.applied_to(size).unwrap();
+        let (arch, size, name) = shape(&manifest, 32768).unwrap();
         let cfg = Config::from_size(arch, &size, 32768, 0, 8192);
         assert_eq!(
             (cfg.experts, cfg.experts_used, cfg.expert_ffn, cfg.aux_coef),
             (24, 2, 512, 0.01)
         );
+        assert_eq!(name, cfg.counts().label());
         for refused in [
             ["orangu-gguf", "-m", "a.gguf", "--moe", "used=2"].as_slice(),
             &["orangu-gguf", "m.json", "--moe", "16"],
@@ -2339,7 +2390,7 @@ mod tests {
         .unwrap();
         for arch in Arch::ALL {
             let network = Model::new(model4::tests::tiny_of(arch), 1);
-            let mut metadata = model_metadata(&manifest, arch.name(), 0, Ftype::Bf16, "tiny", None);
+            let mut metadata = model_metadata(&manifest, arch.name(), Ftype::Bf16, "28M-A9M", None);
             metadata.extend(architecture_metadata(&network));
             let keys: Vec<&str> = metadata.iter().map(|(k, _)| k.as_str()).collect();
             for required in [
@@ -2386,16 +2437,25 @@ mod tests {
     /// another.
     #[test]
     fn a_manifest_names_one_of_the_two_architectures() {
+        let of = |architecture: &str, size: &str| {
+            let mut manifest =
+                Manifest::parse(r#"{"repositories": [{"url": "u", "license": "MIT"}]}"#).unwrap();
+            manifest.architecture = architecture.into();
+            manifest.training_size = size.into();
+            shape(&manifest, 32768)
+        };
         for arch in Arch::ALL {
-            let (got, size) = shape_named(arch.name(), "smoke").unwrap();
+            let (got, size, _) = of(arch.name(), "smoke").unwrap();
             assert_eq!((got, size.key), (arch, "smoke"));
+            let (got, _, name) = of(arch.name(), "35b-a4b").unwrap();
+            assert_eq!((got, name.as_str()), (arch, "35B-A4B"));
         }
-        let err = shape_named("qwen3", "tiny").unwrap_err().to_string();
+        let err = of("qwen3", "tiny").unwrap_err().to_string();
         assert!(
             err.contains("qwen3") && err.contains("qwen4exp, qwen35moe"),
             "{err}"
         );
-        let err = shape_named("qwen35moe", "2b").unwrap_err().to_string();
+        let err = of("qwen35moe", "large").unwrap_err().to_string();
         assert!(err.contains("tiny, smoke, 1b"), "{err}");
     }
 }

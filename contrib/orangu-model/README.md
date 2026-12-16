@@ -142,7 +142,10 @@ orangu-server --model mnemosynesystems/orangu-smoke-GGUF:Q4_K_M
 ```
 
 One repository per *training size*, with every quantization of that size
-inside it, so a `smoke` build and a `1b` build never land in the same one.
+inside it, so two sizes never land in the same one. The smoke stage names its
+files itself; any other model's name carries its size, so a
+`"training_size": "35B-A4B"` build is installed as
+`mnemosynesystems/orangu-35B-A4B-GGUF`.
 `ORANGU_MODEL_ORG` and `ORANGU_MODEL_NAME` change the two halves of the
 name; `./install.sh a.gguf b.gguf` installs only what you name.
 
@@ -195,7 +198,8 @@ all: to run one stage, invoke that stage; to skip one, do not invoke it.
 PATH, or in `target/release/` when this is a checkout.
 
 Where the files land follows from the manifest: the model is written to
-`<name>-<training_size>-<format>.gguf` in the current directory, and the
+`<name>-<size>-<format>.gguf` in the current directory, where the size is
+all its parameters and those active for a token (`35B-A4B`), and the
 corpus, tokenizer, packed tokens and checkpoints to
 `~/.orangu/gguf/<manifest name>/`. Both are settable in the manifest
 (`output`, `work_dir`) if you want them elsewhere. The smoke stage keeps

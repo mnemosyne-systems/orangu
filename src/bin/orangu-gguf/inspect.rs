@@ -89,6 +89,17 @@ pub fn dump(path: &Path) -> Result<()> {
         file.tensors.len(),
         file.alignment
     );
+    let counts = counts(file);
+    println!(
+        "{} parameters, {} active for a token: {}",
+        counts.total,
+        counts.active,
+        if counts.active < counts.total {
+            counts.label()
+        } else {
+            crate::sizing::count_label(counts.total)
+        }
+    );
     println!();
     for (key, value) in &file.metadata {
         println!("{key:<48} {}", value.display(8));
@@ -103,6 +114,50 @@ pub fn dump(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The parameters of a file's model and those a token passes through, all
+/// but the routed experts it is not sent to. A multi-token-prediction head,
+/// in the blocks past the model's own, is in neither.
+fn counts(file: &GgufFile) -> crate::sizing::Counts {
+    let number = |suffix: &str| {
+        let key = file
+            .metadata
+            .iter()
+            .find(|(k, _)| k == "general.architecture")
+            .and_then(|(_, v)| match v {
+                GgufValue::String(arch) => Some(format!("{arch}.{suffix}")),
+                _ => None,
+            })?;
+        let (_, value) = file.metadata.iter().find(|(k, _)| *k == key)?;
+        value.as_u64().map(|v| v as usize)
+    };
+    let own = number("block_count").unwrap_or(0) - number("nextn_predict_layers").unwrap_or(0);
+    let (experts, used) = (
+        number("expert_count").unwrap_or(0),
+        number("expert_used_count").unwrap_or(0),
+    );
+    let mut counts = crate::sizing::Counts {
+        total: 0,
+        active: 0,
+    };
+    for tensor in &file.tensors {
+        let block = tensor
+            .name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split('.').next()?.parse::<usize>().ok());
+        if own > 0 && block.is_some_and(|b| b >= own) {
+            continue;
+        }
+        let elements = tensor.element_count() as usize;
+        counts.total += elements;
+        counts.active += if tensor.name.contains("_exps.") && experts > 0 {
+            elements / experts * used
+        } else {
+            elements
+        };
+    }
+    counts
 }
 
 /// `--hash`: a SHA-256 of each tensor's stored bytes, in file order.

@@ -364,14 +364,23 @@ pub fn planned_bytes(tensors: &[TensorPlan]) -> u64 {
         .sum()
 }
 
-/// A human-readable size for `general.size_label`.
+/// A count of parameters as a model's name gives it, for
+/// `general.size_label`: `35B`, `1.1B`, `343M`.
 pub fn size_label(parameters: usize) -> String {
-    let billions = parameters as f64 / 1e9;
-    if billions >= 1.0 {
-        format!("{billions:.1}B")
-    } else {
-        format!("{:.0}M", parameters as f64 / 1e6)
+    let count = parameters as f64;
+    for (unit, name) in [(1e12, "T"), (1e9, "B")] {
+        let value = count / unit;
+        // From where the unit below would round up to a thousand.
+        if value >= 0.9995 {
+            let rounded = if value < 9.95 {
+                (value * 10.0).round() / 10.0
+            } else {
+                value.round()
+            };
+            return format!("{rounded}{name}");
+        }
     }
+    format!("{:.0}M", count / 1e6)
 }
 
 /// One tensor's record in a header: its offset is relative to the start of
@@ -627,7 +636,18 @@ mod tests {
 
     #[test]
     fn size_labels_read_the_way_a_model_name_does() {
-        assert_eq!(size_label(2_020_000_000), "2.0B");
-        assert_eq!(size_label(10_000_000), "10M");
+        for (count, label) in [
+            (10_000_000, "10M"),
+            (343_400_000, "343M"),
+            (999_700_000, "1B"),
+            (1_070_000_000, "1.1B"),
+            (2_020_000_000, "2B"),
+            (9_960_000_000, "10B"),
+            (34_660_606_976, "35B"),
+            (999_600_000_000, "1T"),
+            (1_040_000_000_000, "1T"),
+        ] {
+            assert_eq!(size_label(count), label);
+        }
     }
 }

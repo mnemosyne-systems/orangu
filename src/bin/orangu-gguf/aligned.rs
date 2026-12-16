@@ -197,11 +197,21 @@ mod map {
             // SAFETY: a fresh private anonymous mapping; the slack before
             // the aligned start and after its end is unmapped again.
             unsafe {
+                // A gradient buffer of a model larger than memory is only
+                // ever filled a few blocks at a time.
+                #[cfg(target_os = "linux")]
+                let lazily = if super::on_disk() {
+                    libc::MAP_NORESERVE
+                } else {
+                    0
+                };
+                #[cfg(not(target_os = "linux"))]
+                let lazily = 0;
                 let raw = libc::mmap(
                     std::ptr::null_mut(),
                     span,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | lazily,
                     -1,
                     0,
                 );
@@ -230,6 +240,58 @@ mod map {
                     bytes,
                 }
             }
+        }
+    }
+
+    impl Mapping {
+        /// A zeroed mapping of at least `bytes` of a file of its own in
+        /// `dir`, which has no name and ends with the mapping. The space is
+        /// taken now, so a disk that fills up cannot fail a later write.
+        pub fn in_file(dir: &std::path::Path, bytes: usize) -> std::io::Result<Mapping> {
+            use std::os::fd::AsRawFd;
+            let bytes = bytes.next_multiple_of(PAGE);
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let name = format!(
+                "state-{}-{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let path = dir.join(name);
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            std::fs::remove_file(&path)?;
+            file.set_len(bytes as u64)?;
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: the descriptor is open for as long as `file` is.
+                let failed =
+                    unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, bytes as libc::off_t) };
+                if failed != 0 {
+                    return Err(std::io::Error::from_raw_os_error(failed));
+                }
+            }
+            // SAFETY: a fresh shared mapping of a file only this process can
+            // reach; it keeps the file open past the descriptor.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Mapping {
+                ptr: NonNull::new(raw.cast()).expect("mmap returned a mapping"),
+                bytes,
+            })
         }
     }
 
@@ -326,6 +388,39 @@ enum Store {
     Lines(Vec<Line>),
     #[cfg(unix)]
     Mapped(map::Mapping),
+    /// Freed with the buffer, never kept for another.
+    #[cfg(unix)]
+    File(#[allow(dead_code)] map::Mapping),
+}
+
+/// Where the weights, their gradient and the optimizer's moments are kept
+/// when memory does not hold them.
+static STATE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps every [`Aligned::state`] made from here on in files under `dir`.
+pub fn keep_state_in(dir: &std::path::Path) {
+    let _ = STATE_DIR.set(dir.to_path_buf());
+}
+
+/// Whether the state is kept in files.
+pub fn on_disk() -> bool {
+    STATE_DIR.get().is_some()
+}
+
+/// Asks for the pages of `values` ahead of their use, where the state is in
+/// files; nothing otherwise.
+pub fn will_need(values: &[f32]) {
+    #[cfg(unix)]
+    if on_disk() && !values.is_empty() {
+        const PAGE: usize = 4 << 10;
+        let start = values.as_ptr() as usize;
+        let end = start + std::mem::size_of_val(values);
+        let first = start / PAGE * PAGE;
+        // SAFETY: advice about pages this process has mapped.
+        unsafe { libc::madvise(first as *mut libc::c_void, end - first, libc::MADV_WILLNEED) };
+    }
+    #[cfg(not(unix))]
+    let _ = values;
 }
 
 // A `f32` buffer whose start is 64-byte aligned.
@@ -370,6 +465,36 @@ impl Aligned {
             }
         }
         out
+    }
+
+    /// `len` zeros of the run's state: in a file when [`keep_state_in`] says
+    /// so, and what `otherwise` makes when not.
+    pub fn state(len: usize, otherwise: fn(usize) -> Self) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        if let Some(dir) = STATE_DIR.get()
+            && len > 0
+        {
+            return Aligned::in_file(dir, len);
+        }
+        Ok(otherwise(len))
+    }
+
+    #[cfg(unix)]
+    fn in_file(dir: &std::path::Path, len: usize) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let bytes = len.div_ceil(Line::FLOATS) * size_of::<Line>();
+        let mapping = map::Mapping::in_file(dir, bytes).with_context(|| {
+            format!(
+                "keeping {} MiB of training state in {}",
+                bytes >> 20,
+                dir.display()
+            )
+        })?;
+        Ok(Aligned {
+            ptr: mapping.ptr.cast(),
+            len,
+            store: Store::File(mapping),
+        })
     }
 
     /// `len` floats for a caller that writes every one before reading any:
@@ -541,6 +666,8 @@ impl Drop for Aligned {
             Store::Lines(buffer) => give(buffer),
             #[cfg(unix)]
             Store::Mapped(mapping) => map::give(mapping),
+            #[cfg(unix)]
+            Store::File(mapping) => drop(mapping),
         }
     }
 }
@@ -593,6 +720,24 @@ mod tests {
             );
             assert!(buffer.iter().all(|&v| v == 0.0));
         }
+    }
+
+    /// A buffer in a file is the zeros, the alignment and the storage of one
+    /// in memory, and leaves nothing in its directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_buffer_in_a_file_is_one_like_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = Aligned::in_file(dir.path(), 1_000_003).unwrap();
+        assert_eq!(buffer.len(), 1_000_003);
+        assert_eq!(buffer.as_ptr() as usize % 64, 0);
+        assert!(buffer.iter().all(|&v| v == 0.0));
+        for (i, v) in buffer.iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        assert!(buffer.iter().enumerate().all(|(i, &v)| v == i as f32));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(Aligned::in_file(&dir.path().join("missing"), 16).is_err());
     }
 
     // Every eight-float load inside it is aligned too, which is the

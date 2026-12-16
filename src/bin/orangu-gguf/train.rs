@@ -84,11 +84,22 @@ pub struct Optimizer {
 }
 
 impl Optimizer {
+    #[cfg(test)]
     pub fn new(parameters: usize) -> Self {
+        Optimizer::create(parameters).expect("memory for the moments")
+    }
+
+    /// A run's first step: both moments zero, where the run's state is kept.
+    pub fn create(parameters: usize) -> Result<Self> {
+        let moments = || Aligned::state(parameters, Aligned::resident);
+        Ok(Optimizer::resumed(moments()?, moments()?, 0))
+    }
+
+    fn resumed(first: Aligned, second: Aligned, step: u64) -> Self {
         Optimizer {
-            first: Aligned::resident(parameters),
-            second: Aligned::resident(parameters),
-            step: 0,
+            first,
+            second,
+            step,
             beta1: 0.9,
             // 0.95 rather than 0.999: a pretraining run's gradient
             // statistics move fast enough that a slower second moment lags
@@ -135,9 +146,24 @@ impl Optimizer {
         let correction2 = 1.0 - self.beta2.powi(self.step as i32);
         let (beta1, beta2, eps) = (self.beta1, self.beta2, self.eps);
 
-        for spec in specs {
-            let range = spec.offset..spec.offset + spec.len();
+        // A tensor at a time, or a window of one where the state is in files:
+        // every core then works where the disk is being read.
+        let window = if crate::aligned::on_disk() {
+            STATE_WINDOW
+        } else {
+            usize::MAX
+        };
+        for (spec, range) in specs.iter().flat_map(|spec| {
+            let end = spec.offset + spec.len();
+            (spec.offset..end)
+                .step_by(window)
+                .map(move |at| (spec, at..end.min(at.saturating_add(window))))
+        }) {
             let decay = if spec.is_matrix() { weight_decay } else { 0.0 };
+            for state in [&*params, grads, &self.first, &self.second] {
+                let after = range.end..(range.end + range.len()).min(state.len());
+                crate::aligned::will_need(&state[after]);
+            }
             params[range.clone()]
                 .par_iter_mut()
                 .zip(grads[range.clone()].par_iter())
@@ -154,6 +180,9 @@ impl Optimizer {
         }
     }
 }
+
+/// Floats of each part of the state worked on at once where it is in files.
+const STATE_WINDOW: usize = 1 << 24;
 
 /// The learning rate at `step`: linear warmup, then a cosine decay to a
 /// tenth of the peak. The floor matters — a rate that reaches zero stops
@@ -726,7 +755,7 @@ pub fn run<N: Network>(
     let train_limit = validation_start - need;
 
     let len: usize = model.specs().iter().map(TensorSpec::len).sum();
-    let mut grads = Aligned::resident(len);
+    let mut grads = Aligned::state(len, Aligned::resident)?;
     let at_once = sequences_at_once(options.batch, len);
     // A model folded a block at a time gives every sequence a buffer that
     // holds only its blocks not yet added, so it is not made resident.
@@ -798,7 +827,11 @@ pub fn run<N: Network>(
     // The step whose checkpoint is still to be written.
     let mut pending: Option<u64> = None;
     for step in start_step..options.steps {
-        time(Stage::GradientZero, || grads.fill(0.0));
+        // Folded a block at a time, the first window's gradient is copied
+        // over the last step's, so one in a file is not written twice.
+        if !(by_block && links.is_empty() && crate::aligned::on_disk()) {
+            time(Stage::GradientZero, || grads.fill(0.0));
+        }
         // The step's gradient is each sequence's own, taken from zero, added
         // up in sequence order: the same sum however many run at once.
         let starts: Vec<usize> = (0..options.batch)
@@ -1138,22 +1171,13 @@ pub fn load<N: Network>(path: &Path, expected: &N::Config) -> Result<(N, Optimiz
             path.display()
         );
     }
-    let params = read_floats(&mut input)?;
-    let first = read_floats(&mut input)?;
-    let second = read_floats(&mut input)?;
-
     let total = N::parameters(&cfg);
-    if params.len() != total || first.len() != total || second.len() != total {
-        bail!("{} is truncated", path.display());
-    }
-    let model = N::assemble(cfg, Aligned::from_slice(&params));
-    let optimizer = Optimizer {
-        first: Aligned::from_slice(&first),
-        second: Aligned::from_slice(&second),
-        step,
-        ..Optimizer::new(0)
+    let mut floats = || {
+        read_floats(&mut input, total)?.with_context(|| format!("{} is truncated", path.display()))
     };
-    Ok((model, optimizer, step))
+    let params = floats()?;
+    let optimizer = Optimizer::resumed(floats()?, floats()?, step);
+    Ok((N::assemble(cfg, params), optimizer, step))
 }
 
 fn write_floats(out: &mut impl Write, values: &[f32]) -> Result<()> {
@@ -1176,24 +1200,22 @@ fn write_floats(out: &mut impl Write, values: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn read_floats(input: &mut impl Read) -> Result<Vec<f32>> {
-    let count = read_u64(input)? as usize;
-    let mut values = Vec::with_capacity(count);
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut left = count;
-    while left > 0 {
-        let take = left.min(buffer.len() / 4);
-        input.read_exact(&mut buffer[..take * 4])?;
-        values.extend(
-            buffer[..take * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b)),
-        );
-        left -= take;
+/// The `expected` floats that come next, read where the run's state is kept;
+/// `None` when the checkpoint has another number of them there.
+fn read_floats(input: &mut impl Read, expected: usize) -> Result<Option<Aligned>> {
+    if read_u64(input)? as usize != expected {
+        return Ok(None);
     }
-    Ok(values)
+    let mut values = Aligned::state(expected, Aligned::zeros)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    for part in values.chunks_mut(buffer.len() / 4) {
+        let bytes = &mut buffer[..part.len() * 4];
+        input.read_exact(bytes)?;
+        for (value, b) in part.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *value = f32::from_le_bytes(*b);
+        }
+    }
+    Ok(Some(values))
 }
 
 pub(crate) fn read_bytes<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {

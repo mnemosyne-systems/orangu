@@ -75,6 +75,7 @@
 
 use crate::{
     moe::Moe,
+    state::Place,
     wikipedia::{self, Wikipedia},
 };
 use anyhow::{Context, Result, bail};
@@ -224,7 +225,8 @@ pub struct Manifest {
     /// The architecture trained: `qwen4exp` or `qwen35moe`.
     #[serde(default = "default_architecture")]
     pub architecture: String,
-    /// One of the training sizes: `tiny`, `smoke` or `1b`.
+    /// `tiny`, `smoke`, `1b`, or any size by its name: `35B-A4B` is 35 billion
+    /// parameters with 4 billion of them active for a token.
     #[serde(default = "default_training_size")]
     pub training_size: String,
     /// The mixture of experts, where it differs from the size's own.
@@ -306,6 +308,10 @@ pub struct Manifest {
     #[serde(default = "default_chat_template")]
     pub chat_template: String,
 
+    /// Where the weights, their gradient and the optimizer's moments are kept
+    /// while training: `memory`, or `disk` for files in the work directory.
+    #[serde(default)]
+    pub state: Place,
     /// Corpus, tokenizer, packed tokens and checkpoints. Absent derives
     /// `~/.orangu/gguf/<manifest name>`.
     #[serde(default)]
