@@ -187,6 +187,8 @@ fn lines(mut rx: UnboundedReceiver<StreamEvent>, every: Duration) -> axum::body:
     axum::body::Body::from_stream(async_stream::stream! {
         loop {
             let event = tokio::select! {
+                // A ready event or a closed channel takes precedence over a due keep-alive.
+                biased;
                 event = rx.recv() => Some(event),
                 _ = beat.tick() => None,
             };
