@@ -576,6 +576,8 @@ pub fn keep_freed(keep: bool) {
     if map::KEEP.swap(keep, Relaxed) && !keep {
         map::empty();
     }
+    #[cfg(not(unix))]
+    let _ = keep;
 }
 
 /// Zeroes `values` and gives their whole pages back to the kernel, which
