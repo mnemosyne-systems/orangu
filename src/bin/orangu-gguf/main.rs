@@ -50,27 +50,36 @@ use std::{
 mod accel;
 mod aligned;
 mod auto;
+mod chat;
 mod choose;
 mod corpus;
 mod cotrain;
+mod eval;
 mod gemm;
 mod gpu;
 mod hf;
 mod imatrix;
+mod init;
 mod inspect;
+mod interval;
 mod jobs;
 mod kl;
+mod lora;
 mod manifest;
 mod model;
 mod model4;
 mod moe;
+mod moments;
 mod node;
 mod npu;
 mod optimize;
 mod pack;
+mod pipeline;
+mod place;
 mod quant;
 mod shards;
 mod shell;
+mod similar;
 mod sizing;
 mod speed;
 mod spread;
@@ -80,6 +89,8 @@ mod train;
 mod vector;
 mod vocab;
 mod wikipedia;
+mod windows;
+mod wire;
 mod write;
 
 use manifest::Manifest;
@@ -112,6 +123,7 @@ Options:
        --list-quantizations    List the weight formats a manifest's quantization accepts
        --max-size <SIZE>       With -q auto, the most bytes of weights the file may take
        --max-kl <NATS>         With -q auto, the most KL from the source over the calibration text
+       --kl-chunks <N>         With -q auto or --kl, the 512-token chunks of the text KL is measured over
        --tensor-type <PATTERN=TYPE>
                                Write tensors whose name matches PATTERN as TYPE (repeatable)
        --dump <FILE>           Print a model file's metadata and tensor table
@@ -131,6 +143,11 @@ Options:
        --channel               List the nodes of the [workers] channel, servers and gguf nodes
        --config <FILE>         Read [workers] from this file instead of orangu-gguf.conf
        --perplexity <TEXT>     Print the perplexity of the -m model over this text
+       --kl <SOURCE> <CANDIDATE>
+                               Print how far CANDIDATE's predictions are from SOURCE's over --text
+       --text <FILE>           With --kl, the text both models read
+       --device <DEVICE>       Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name
+       --kl-save               With --kl, record the result in CANDIDATE's metadata
        --flamegraph <PATH>     Record a CPU flamegraph of the run and render it here
        --flamegraph-freq <HZ>  Sampling frequency in Hz for --flamegraph [default: 999]
        --flamegraph-call-graph <MODE>
@@ -222,6 +239,10 @@ struct Args {
     #[arg(long = "max-kl", value_name = "NATS")]
     max_kl: Option<f64>,
 
+    /// With -q auto or --kl, the 512-token chunks of the text KL is measured over.
+    #[arg(long = "kl-chunks", value_name = "N", value_parser = clap::value_parser!(u32).range(2..))]
+    kl_chunks: Option<u32>,
+
     /// Write tensors whose name matches PATTERN as TYPE (repeatable).
     #[arg(long = "tensor-type", value_name = "PATTERN=TYPE")]
     tensor_type: Vec<String>,
@@ -289,6 +310,22 @@ struct Args {
     /// Print the perplexity of the -m model over this text.
     #[arg(long, value_name = "TEXT", requires = "model")]
     perplexity: Option<PathBuf>,
+
+    /// Print how far CANDIDATE's predictions are from SOURCE's over --text.
+    #[arg(long, num_args = 2, value_names = ["SOURCE", "CANDIDATE"], requires = "text")]
+    kl: Option<Vec<PathBuf>>,
+
+    /// Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name.
+    #[arg(long, value_name = "DEVICE")]
+    device: Option<String>,
+
+    /// With --kl, the text both models read.
+    #[arg(long, value_name = "FILE", requires = "kl")]
+    text: Option<PathBuf>,
+
+    /// With --kl, record the result in CANDIDATE's metadata.
+    #[arg(long = "kl-save", requires = "kl")]
+    kl_save: bool,
 
     /// Record a CPU flamegraph of the run and render it here.
     #[arg(long, value_name = "PATH")]
@@ -358,14 +395,33 @@ fn main() -> Result<()> {
                 .as_deref()
                 .context("--perplexity needs -m MODEL")?,
         )?;
+        let place = place::Place::choose(args.device.as_deref().unwrap_or("auto"))?;
         let links = jobs::claim_for("perplexity");
-        let tally = jobs::perplexity(&model, text, kl::CHUNK, links)?;
+        let tally = jobs::perplexity(&model, text, kl::CHUNK, &place, links)?;
         let (perplexity, error) = tally.perplexity();
         println!(
             "perplexity {perplexity:.4} +/- {error:.5}, {} tokens scored in windows of {}",
             tally.count,
             kl::CHUNK
         );
+        return Ok(());
+    }
+    if let (Some(pair), Some(text)) = (&args.kl, &args.text) {
+        let (source, candidate) = (listed(&pair[0])?, listed(&pair[1])?);
+        let place = place::Place::choose(args.device.as_deref().unwrap_or("auto"))?;
+        let request = eval::Request {
+            source: &source,
+            candidate: &candidate,
+            text,
+            chunks: args.kl_chunks.map(|n| n as usize),
+            place: &place,
+        };
+        let compared = request.run()?;
+        eval::print(&compared);
+        if args.kl_save {
+            request.save(&compared)?;
+            println!("recorded in        {}", candidate.display());
+        }
         return Ok(());
     }
     if args.worker || args.channel {
@@ -410,6 +466,8 @@ fn main() -> Result<()> {
                     .map(optimize::parse_size)
                     .transpose()?,
                 max_kl: args.max_kl,
+                kl_chunks: args.kl_chunks.map(|n| n as usize),
+                device: args.device.clone(),
                 text: args.calibration.clone(),
                 overrides: args
                     .tensor_type
@@ -417,8 +475,12 @@ fn main() -> Result<()> {
                     .map(|t| optimize::parse_override(t))
                     .collect::<Result<_>>()?,
             };
-            if auto.is_none() && (options.max_bytes.is_some() || options.max_kl.is_some()) {
-                bail!("--max-size and --max-kl go with -q auto");
+            if auto.is_none()
+                && (options.max_bytes.is_some()
+                    || options.max_kl.is_some()
+                    || options.kl_chunks.is_some())
+            {
+                bail!("--max-size, --max-kl and --kl-chunks go with -q auto");
             }
             match (auto, &args.imatrix, &args.calibration) {
                 (Some(()), _, None) => bail!(
@@ -442,11 +504,14 @@ fn main() -> Result<()> {
                 .transpose()?;
             // A matrix given with --imatrix is used as it is; the text is
             // then only what -q auto measures KL over.
+            let place = || place::Place::choose(args.device.as_deref().unwrap_or("auto"));
             let calibrated = |source: &Path| -> Result<Option<imatrix::Loaded>> {
                 args.calibration
                     .as_deref()
                     .filter(|_| args.imatrix.is_none())
-                    .map(|text| imatrix::Loaded::open(&imatrix::measure(source, text, None)?))
+                    .map(|text| {
+                        imatrix::Loaded::open(&imatrix::measure(source, text, None, &place()?)?)
+                    })
                     .transpose()
             };
             // `--imatrix-out`: measure into that file and stop.
@@ -454,7 +519,7 @@ fn main() -> Result<()> {
                 let (Some(out), Some(text)) = (&args.imatrix_out, &args.calibration) else {
                     return Ok(None);
                 };
-                let written = imatrix::measure(source, text, Some(out))?;
+                let written = imatrix::measure(source, text, Some(out), &place()?)?;
                 println!("wrote {}", written.display());
                 Ok(Some(()))
             };
@@ -792,7 +857,7 @@ fn parse_context(value: &str) -> Result<usize> {
 /// has a token. A round trip that does not come back identical means the
 /// merge table and the encoder disagree, which shows up later only as a
 /// model that was trained on token sequences no prompt will ever produce.
-fn verify_round_trip(encoder: &vocab::Encoder<'_>, files: &[PathBuf]) -> Result<()> {
+fn verify_round_trip(encoder: &dyn pack::Encode, files: &[PathBuf]) -> Result<()> {
     let sampled: Vec<&PathBuf> = files
         .iter()
         .step_by((files.len() / 16).max(1))
@@ -813,7 +878,8 @@ fn verify_round_trip(encoder: &vocab::Encoder<'_>, files: &[PathBuf]) -> Result<
         .collect();
     if let Some(path) = failed.first() {
         bail!(
-            "the tokenizer does not reproduce {} — the vocabulary and the merge table disagree",
+            "the tokenizer does not reproduce {}: its vocabulary and merge table disagree, or it \
+             changes the text it reads",
             path.display()
         );
     }
@@ -913,8 +979,20 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             ftype.name()
         );
     }
-    let (arch, size, name) = shape(&manifest, manifest.vocab_size)?;
-    let context = parse_context(&manifest.context_size)?;
+    let init = manifest.init.as_deref().map(init::Init::open).transpose()?;
+    let (expected, name) = match &init {
+        Some(init) => (init.cfg.clone(), init.label()),
+        None => {
+            let (arch, size, name) = shape(&manifest, manifest.vocab_size)?;
+            let context = parse_context(&manifest.context_size)?;
+            let cfg = Config {
+                mtp: manifest.mtp,
+                ..Config::from_size(arch, &size, manifest.vocab_size, 0, context)
+            };
+            (cfg, name)
+        }
+    };
+    let context = expected.context;
 
     let work = match &manifest.work_dir {
         Some(dir) => dir.clone(),
@@ -924,8 +1002,15 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         .with_context(|| format!("creating the work directory {}", work.display()))?;
     let corpus_dir = work.join("corpus");
     let vocab_path = work.join("tokenizer.json");
-    let tokens_path = work.join("tokens.bin");
+    let mut streams = pack::Streams::of(&work);
+    if let Some(init) = &init {
+        streams.tokenizer = init.stamp();
+        if !manifest.conversations.is_empty() {
+            streams.tokenizer += &format!(":{}", chat_stamp(&manifest, init)?);
+        }
+    }
     let checkpoint_path = work.join("checkpoint.bin");
+    let near = manifest.near_duplicates;
 
     println!("manifest    {}", manifest_path.display());
     println!(
@@ -943,25 +1028,27 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         );
     }
     println!("work        {}", work.display());
-    let expected = Config {
-        mtp: manifest.mtp,
-        ..Config::from_size(arch, &size, manifest.vocab_size, 0, context)
-    };
     let counts = expected.counts();
-    println!("model       {name} {}, context {context}", arch.name());
+    if let Some(init) = &init {
+        println!("from        {}", init.path.display());
+    }
+    println!(
+        "model       {name} {}, context {context}",
+        expected.arch.name()
+    );
     println!(
         "parameters  {}, {} of them active for a token",
         counts.total, counts.active
     );
     println!(
         "blocks      {} of them {} wide, {} heads",
-        size.layers, size.hidden, size.heads
+        expected.layers, expected.hidden, expected.heads
     );
     println!(
         "experts     {} of {} a token, {} wide, beside a shared one {} wide",
-        size.experts_used, size.experts, size.expert_ffn, size.shared_ffn
+        expected.experts_used, expected.experts, expected.expert_ffn, expected.shared_ffn
     );
-    if manifest.mtp {
+    if expected.mtp {
         println!(
             "MTP head    one more block of {} parameters, in the model's own file",
             expected.parameters() - counts.total
@@ -978,7 +1065,9 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             parameters: expected.parameters(),
             blocks: expected.blocks(),
             training: !manifest.export_only,
-            checkpoints: if manifest.export_only {
+            moments: manifest.moments,
+            adapted: manifest.lora.is_some(),
+            checkpoints: if manifest.export_only || manifest.lora.is_some() {
                 0
             } else if repeated && !checkpoint_path.exists() {
                 2
@@ -1014,175 +1103,257 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         // The channel is searched for nodes to share the steps while the
         // corpus, the tokenizer and the model are made ready.
         jobs::claim_ahead("train");
-        // 1. The corpus. A PDF's text is extracted once, into the work
-        // directory.
-        corpus::keep_pdf_text(work.join("pdf-text"));
-        let mut roots: Vec<corpus::Root> = if manifest.offline {
-            vec![corpus::Root::repository(
-                corpus_dir.clone(),
-                manifest.max_file_size,
-            )]
+        let (wikipedia_source, vocabulary, vocab_len) = if let Some(init) =
+            init.as_ref().filter(|_| !manifest.conversations.is_empty())
+        {
+            let size = pack_chat(&manifest, init, &streams)?;
+            (None, None, size)
         } else {
-            corpus::fetch_all(&manifest, &corpus_dir, manifest.jobs)?
-                .into_iter()
-                .map(|path| corpus::Root::repository(path, manifest.max_file_size))
-                .collect()
-        };
-
-        // Prose, if the manifest asked for it. It lands inside the corpus
-        // directory as plain text, so every stage after this one treats it as
-        // one more source and nothing downstream needs to know where it came
-        // from.
-        let mut wikipedia_source: Option<String> = None;
-        if let Some(settings) = &manifest.wikipedia {
-            // Beside the clones, not inside them: it is not a repository, and
-            // keeping it separate is what lets it be walked under its own
-            // rules.
-            let dir = work.join("wikipedia");
-            if manifest.offline {
-                println!(
-                    "\nwikipedia: offline — using what is already in {}",
-                    dir.display()
-                );
+            // 1. The corpus. A PDF's text is extracted once, into the work
+            // directory.
+            corpus::keep_pdf_text(work.join("pdf-text"));
+            let mut roots: Vec<corpus::Root> = if manifest.offline {
+                vec![corpus::Root::repository(
+                    corpus_dir.clone(),
+                    manifest.max_file_size,
+                )]
             } else {
-                println!(
-                    "\nwikipedia: {}wiki, up to {} of article text",
-                    settings.language,
-                    bytes(settings.max_bytes)
-                );
-                let report = wikipedia::fetch(&dir, settings, &|report| {
-                    print!(
-                        "\r  {} articles, {} across {} shards    ",
+                corpus::fetch_all(&manifest, &corpus_dir, manifest.jobs)?
+                    .into_iter()
+                    .map(|path| corpus::Root::repository(path, manifest.max_file_size))
+                    .collect()
+            };
+
+            // Prose, if the manifest asked for it. It lands inside the corpus
+            // directory as plain text, so every stage after this one treats it as
+            // one more source and nothing downstream needs to know where it came
+            // from.
+            let mut wikipedia_source: Option<String> = None;
+            if let Some(settings) = &manifest.wikipedia {
+                // Beside the clones, not inside them: it is not a repository, and
+                // keeping it separate is what lets it be walked under its own
+                // rules.
+                let dir = work.join("wikipedia");
+                if manifest.offline {
+                    println!(
+                        "\nwikipedia: offline — using what is already in {}",
+                        dir.display()
+                    );
+                } else {
+                    println!(
+                        "\nwikipedia: {}wiki, up to {} of article text",
+                        settings.language,
+                        bytes(settings.max_bytes)
+                    );
+                    let report = wikipedia::fetch(&dir, settings, &|report| {
+                        print!(
+                            "\r  {} articles, {} across {} shards    ",
+                            report.articles,
+                            bytes(report.bytes),
+                            report.shards
+                        );
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                    })?;
+                    println!(
+                        "\nwikipedia: {} articles, {} across {} shards",
                         report.articles,
                         bytes(report.bytes),
                         report.shards
                     );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                })?;
-                println!(
-                    "\nwikipedia: {} articles, {} across {} shards",
-                    report.articles,
-                    bytes(report.bytes),
-                    report.shards
-                );
-                wikipedia_source = Some(report.source);
+                    wikipedia_source = Some(report.source);
+                }
+                roots.push(corpus::Root::generated(dir));
             }
-            roots.push(corpus::Root::generated(dir));
-        }
-        let (files, report) = corpus::scan(&roots, &corpus::Exclude::new(&manifest.exclude)?);
-        println!(
-            "\ncorpus: {} files ({} skipped by name, {} too large, {} excluded)",
-            report.kept, report.skipped_extension, report.skipped_large, report.excluded
-        );
-        if files.is_empty() {
-            bail!("the corpus has no files to train on");
-        }
-        stages::phase("corpus walked");
-        if !vocab_path.exists() || !tokens_path.exists() || manifest.rebuild {
-            corpus::extract_pdfs(&files);
-            stages::phase("PDF text extracted");
-        }
+            let (files, report) = corpus::scan(&roots, &corpus::Exclude::new(&manifest.exclude)?);
+            println!(
+                "\ncorpus: {} files ({} skipped by name, {} too large, {} excluded)",
+                report.kept, report.skipped_extension, report.skipped_large, report.excluded
+            );
+            if files.is_empty() {
+                if let Some(why) = streams.stale(near).filter(|_| streams.tokens.exists()) {
+                    bail!(
+                        "{} cannot be used ({why}) and has to be packed again, but the corpus has no \
+                         files: put it back in {}, or fetch it with \"offline\": false",
+                        streams.tokens.display(),
+                        corpus_dir.display()
+                    );
+                }
+                bail!("the corpus has no files to train on");
+            }
+            stages::phase("corpus walked");
+            if (init.is_none() && !vocab_path.exists())
+                || streams.stale(near).is_some()
+                || manifest.rebuild
+            {
+                corpus::extract_pdfs(&files);
+                stages::phase("PDF text extracted");
+            }
 
-        // 2. The tokenizer.
-        let vocabulary = if vocab_path.exists() && !manifest.rebuild {
-            println!("tokenizer: reusing {}", vocab_path.display());
-            vocab::Vocab::load(&vocab_path)?
-        } else {
-            println!(
-                "tokenizer: sampling up to {} of corpus text",
-                bytes(manifest.tokenizer_sample)
-            );
-            let started = std::time::Instant::now();
-            let sample = pack::sample(&files, manifest.tokenizer_sample);
-            let sampled: u64 = sample.iter().map(|s| s.len() as u64).sum();
-            println!(
-                "tokenizer: training {} tokens on {} from {} documents, read in {:.1} s",
-                manifest.vocab_size,
-                bytes(sampled),
-                sample.len(),
-                started.elapsed().as_secs_f64()
-            );
-            let started = std::time::Instant::now();
-            let vocabulary =
-                vocab::train(sample.into_iter(), manifest.vocab_size, &|done, total| {
+            // 2. The tokenizer: the model file's, or one trained here.
+            let file_tokenizer = init.as_ref().map(init::Init::tokenizer).transpose()?;
+            let trained = file_tokenizer.is_none() && (manifest.rebuild || !vocab_path.exists());
+            let vocabulary = if file_tokenizer.is_some() {
+                None
+            } else if !trained {
+                println!("tokenizer: reusing {}", vocab_path.display());
+                Some(vocab::Vocab::load(&vocab_path)?)
+            } else {
+                println!(
+                    "tokenizer: sampling up to {} of corpus text",
+                    bytes(manifest.tokenizer_sample)
+                );
+                let started = std::time::Instant::now();
+                let sample = pack::sample(&files, manifest.tokenizer_sample);
+                let sampled: u64 = sample.iter().map(|s| s.len() as u64).sum();
+                println!(
+                    "tokenizer: training {} tokens on {} from {} documents, read in {:.1} s",
+                    manifest.vocab_size,
+                    bytes(sampled),
+                    sample.len(),
+                    started.elapsed().as_secs_f64()
+                );
+                let started = std::time::Instant::now();
+                let vocabulary = vocab::train(&sample, manifest.vocab_size, &|done, total| {
                     print!("\r  merges {done}/{total}");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 })?;
-            println!();
-            println!(
-                "tokenizer: merges learned in {:.1} s",
-                started.elapsed().as_secs_f64()
-            );
-            vocabulary.save(&vocab_path)?;
-            stages::phase("tokenizer trained");
-            vocabulary
-        };
-        println!("tokenizer: {} tokens", vocabulary.len());
-        let encoder = vocabulary.encoder()?;
-        verify_round_trip(&encoder, &files)?;
-
-        // 3. The packed token stream.
-        if !tokens_path.exists() || manifest.rebuild {
-            let started = std::time::Instant::now();
-            let report = pack::pack(&files, &encoder, &tokens_path, &|report, seen| {
-                print!(
-                    "\r  packing {}/{} files, {} tokens",
-                    seen.min(files.len()),
-                    files.len(),
-                    report.tokens
+                println!();
+                println!(
+                    "tokenizer: merges learned in {:.1} s",
+                    started.elapsed().as_secs_f64()
                 );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-            })?;
-            println!(
-                "\npacked: {} documents, {} tokens ({} duplicates, {} unreadable) in {:.1} s",
-                report.documents,
-                report.tokens,
-                report.duplicates,
-                report.unreadable,
-                started.elapsed().as_secs_f64()
-            );
-        } else {
-            println!("packed: reusing {}", tokens_path.display());
+                vocabulary.save(&vocab_path)?;
+                stages::phase("tokenizer trained");
+                Some(vocabulary)
+            };
+            let vocab_encoder = vocabulary.as_ref().map(vocab::Vocab::encoder).transpose()?;
+            let (encoder, vocab_len): (&dyn pack::Encode, usize) =
+                match (&vocab_encoder, &file_tokenizer, &vocabulary) {
+                    (Some(e), _, Some(v)) => (e, v.len()),
+                    (_, Some(f), _) => (f, f.len()),
+                    _ => unreachable!("a tokenizer is trained, reused or the file's"),
+                };
+            match &init {
+                Some(init) => println!(
+                    "tokenizer: {} tokens, from {}",
+                    vocab_len,
+                    init.path.display()
+                ),
+                None => println!("tokenizer: {vocab_len} tokens"),
+            }
+            verify_round_trip(encoder, &files)?;
+
+            // 3. The packed token streams. Ids mean nothing under another
+            // vocabulary, so a new one packs them again too.
+            let stale = if trained {
+                Some("the tokenizer is new")
+            } else {
+                streams.stale(near)
+            };
+            if let Some(why) = stale {
+                println!("packing: {why}");
+                let started = std::time::Instant::now();
+                let documents =
+                    pack::documents(&files, &roots, &corpus_dir, &work.join("wikipedia"));
+                let report = pack::pack(&documents, encoder, &streams, near, &|line| {
+                    print!("\r  {line}    ");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                })?;
+                println!(
+                    "\npacked: {} documents, {} tokens ({} duplicates, {} near-duplicates of {}, {} \
+                     unreadable) in {:.1} s",
+                    report.documents,
+                    report.tokens,
+                    report.duplicates,
+                    report.near_duplicates,
+                    bytes(report.near_bytes),
+                    report.unreadable,
+                    started.elapsed().as_secs_f64()
+                );
+            } else {
+                println!("packed: reusing {}", streams.tokens.display());
+            }
+            drop(vocab_encoder);
+            (wikipedia_source, vocabulary, vocab_len)
+        };
+        let (tokens, parts, validation) = streams.open()?;
+        let (mix, shares) = pack::mix(&parts, &manifest, &corpus_dir)?;
+        let held: Vec<String> = validation
+            .groups
+            .iter()
+            .map(|(group, range)| format!("{} of {}", range.len(), group.name()))
+            .collect();
+        println!(
+            "packed: {} tokens to train on, {}",
+            tokens.len(),
+            if held.is_empty() {
+                "too few to hold any back for validation".to_string()
+            } else {
+                format!("held back for validation: {}", held.join(", "))
+            }
+        );
+        for line in shares {
+            println!("  {line}");
         }
-        let tokens = pack::Tokens::open(&tokens_path)?;
-        println!("packed: {} tokens", tokens.len());
 
         // 4. The model, over the vocabulary there is, which a small corpus
         // leaves short of the one asked for.
-        let (arch, size, label) = shape(&manifest, vocabulary.len())?;
-        let shape = Config {
-            mtp: manifest.mtp,
-            ..Config::from_size(arch, &size, vocabulary.len(), vocabulary.eos, context)
+        let (shape, label, learning_rate) = match (&init, &vocabulary) {
+            (Some(init), _) => (init.cfg.clone(), init.label(), init::LEARNING_RATE),
+            (None, Some(vocabulary)) => {
+                let (arch, size, label) = shape(&manifest, vocabulary.len())?;
+                let cfg = Config {
+                    mtp: manifest.mtp,
+                    ..Config::from_size(arch, &size, vocabulary.len(), vocabulary.eos, context)
+                };
+                (cfg, label, size.peak_lr())
+            }
+            (None, None) => unreachable!("a tokenizer is trained or reused"),
         };
-        if vocabulary.len() != manifest.vocab_size {
+        if init.is_none() && vocab_len != manifest.vocab_size {
             let counts = shape.counts();
             println!(
                 "model: {label}, {} parameters and {} active over {} tokens",
-                counts.total,
-                counts.active,
-                vocabulary.len()
+                counts.total, counts.active, vocab_len
             );
         }
         let sequence = manifest.sequence_length.min(context);
+        if mix.tokens() < (sequence + 1) * 4 {
+            bail!(
+                "the corpus is {} tokens — too few to train a sequence of {sequence} on",
+                mix.tokens()
+            );
+        }
         let steps = match manifest.steps {
             Some(steps) => steps,
             None => {
                 let per_step = (manifest.batch * sequence) as f64;
-                ((tokens.len() as f64 * manifest.epochs) / per_step).ceil() as u64
+                ((mix.tokens() as f64 * manifest.epochs) / per_step).ceil() as u64
             }
         };
         let options = train::Options {
             steps,
             batch: manifest.batch,
             sequence,
-            peak_lr: manifest.learning_rate.unwrap_or_else(|| size.peak_lr()),
-            warmup: (steps / 20).clamp(1, 2000),
+            peak_lr: manifest.learning_rate.unwrap_or(learning_rate),
+            // Trained weights are moved from the start; random ones are
+            // warmed into.
+            warmup: match init {
+                Some(_) => (steps / 100).clamp(1, 100),
+                None => (steps / 20).clamp(1, 2000),
+            },
             weight_decay: 0.1,
             grad_clip: 1.0,
             seed: manifest.seed,
             log_every: manifest.log_every,
             eval_every: manifest.eval_every,
-            checkpoint_every: manifest.checkpoint_every,
+            // A LoRA run keeps no checkpoint: its optimizer holds the pairs'.
+            checkpoint_every: if manifest.lora.is_some() {
+                0
+            } else {
+                manifest.checkpoint_every
+            },
+            validate_first: init.is_some(),
         };
         let output = manifest.output.clone().unwrap_or_else(|| {
             PathBuf::from(format!("{}-{label}-{}.gguf", manifest.name, ftype.name()))
@@ -1193,7 +1364,14 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             work: &work,
             checkpoint: &checkpoint_path,
             tokens: &tokens,
-            vocabulary: &vocabulary,
+            mix: &mix,
+            validation: &validation,
+            tokenizer: match (&init, &vocabulary) {
+                (Some(init), _) => init.tokenizer_metadata(),
+                (None, Some(vocabulary)) => tokenizer_metadata(vocabulary, &manifest.chat_template),
+                (None, None) => unreachable!("a tokenizer is trained or reused"),
+            },
+            init: init.as_ref(),
             options: &options,
             ftype,
             label: &label,
@@ -1212,6 +1390,87 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
     })();
     finish_profile(recorder);
     outcome
+}
+
+/// Where a LoRA run writes its pairs: beside the model, named after it.
+fn lora_dir(output: &Path) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    output.with_file_name(format!("{stem}-lora"))
+}
+
+/// The chat template conversations are rendered with: the model file's, or
+/// the manifest's where it has none.
+fn chat_template(manifest: &Manifest, init: &init::Init) -> String {
+    init.chat_template()
+        .unwrap_or_else(|| manifest.chat_template.clone())
+}
+
+/// What tells these conversations, rendered this way, from others.
+fn chat_stamp(manifest: &Manifest, init: &init::Init) -> Result<String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    chat_template(manifest, init).hash(&mut hasher);
+    for file in &manifest.conversations {
+        fs::read(file)
+            .with_context(|| format!("reading {}", file.display()))?
+            .hash(&mut hasher);
+    }
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+/// Packs the manifest's conversations, unless they are packed already: the
+/// tokens the model takes.
+fn pack_chat(manifest: &Manifest, init: &init::Init, streams: &pack::Streams) -> Result<usize> {
+    let tokenizer = init.tokenizer()?;
+    let template = chat_template(manifest, init);
+    if template.is_empty() {
+        bail!(
+            "{} has no chat template to render conversations with: give the manifest a \
+             \"chat_template\"",
+            init.path.display()
+        );
+    }
+    println!(
+        "tokenizer: {} tokens, from {}",
+        tokenizer.len(),
+        init.path.display()
+    );
+    let Some(why) = streams.stale(1.0) else {
+        println!("packed: reusing {}", streams.tokens.display());
+        return Ok(tokenizer.len());
+    };
+    println!("packing: {why}");
+    let renderer = chat::Renderer::new(
+        &template,
+        tokenizer.spelling(init.token_id("bos")),
+        tokenizer.spelling(init.token_id("eos")),
+    );
+    let started = Instant::now();
+    let report = pack::pack_conversations(
+        &manifest.conversations,
+        &|line| renderer.pieces(line),
+        &|text| tokenizer.encode_markup(text),
+        pack::Encode::eos(&tokenizer),
+        streams,
+    )?;
+    println!(
+        "packed: {} conversations, {} tokens of which {} are learned, {} held back, in {:.1} s",
+        report.conversations,
+        report.tokens,
+        report.learned,
+        report.held,
+        started.elapsed().as_secs_f64()
+    );
+    if let Some(why) = &report.first_refusal {
+        println!(
+            "packed: {} lines left out, the first: {why}",
+            report.refused
+        );
+    }
+    Ok(tokenizer.len())
 }
 
 /// The architecture a manifest names and the shape of its size, over a
@@ -1255,7 +1514,12 @@ struct Run<'a> {
     work: &'a Path,
     checkpoint: &'a Path,
     tokens: &'a pack::Tokens,
-    vocabulary: &'a vocab::Vocab,
+    mix: &'a windows::Mix,
+    validation: &'a pack::Validation,
+    /// The model file's `tokenizer.*` keys.
+    tokenizer: Vec<(String, GgufValue)>,
+    /// The model file the weights start from.
+    init: Option<&'a init::Init>,
     options: &'a train::Options,
     ftype: Ftype,
     /// The model's size as its name gives it: `35B-A4B`.
@@ -1277,7 +1541,8 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
     }
     let (mut network, mut optimizer, start_step) =
         if (manifest.resume || manifest.export_only) && run.checkpoint.exists() {
-            let (network, optimizer, step) = train::load::<Model>(run.checkpoint, &cfg)?;
+            let (network, optimizer, step) =
+                train::load::<Model>(run.checkpoint, &cfg, manifest.moments)?;
             println!("resuming from step {step}");
             (network, optimizer, step)
         } else {
@@ -1298,13 +1563,52 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
                 }
                 println!("replacing the finished checkpoint at step {reached}");
             }
-            let network = Model::create(cfg, manifest.seed)?;
+            let network = match run.init {
+                Some(init) => {
+                    let network = init.load()?;
+                    println!("weights from {}", init.path.display());
+                    network
+                }
+                None => Model::create(cfg, manifest.seed)?,
+            };
             stages::phase("model initialized");
-            let optimizer = train::Optimizer::create(network.cfg.parameters())?;
+            let trained = match &manifest.lora {
+                Some(_) => 0,
+                None => network.cfg.parameters(),
+            };
+            let optimizer = train::Optimizer::create(trained, manifest.moments)?;
             stages::phase("optimizer state allocated");
             (network, optimizer, 0)
         };
     let parameters = network.cfg.parameters();
+    let mut adapter = match &manifest.lora {
+        Some(settings) => {
+            let lora =
+                lora::Lora::new(&network.cfg, &network.layout.specs, settings, manifest.seed)?;
+            optimizer = train::Optimizer::create(lora.len(), manifest.moments)?;
+            println!(
+                "lora: rank {}, alpha {}, {} parameters beside {parameters} that stay as they are",
+                settings.rank,
+                settings.alpha,
+                lora.len()
+            );
+            Some(lora)
+        }
+        None => None,
+    };
+    let mut order = windows::Windows::new(options.seed, options.sequence, run.mix.clone());
+    if start_step > 0 && !manifest.export_only {
+        let carried_on = match train::drawn(run.checkpoint)? {
+            Some(cursor) => order.resume(cursor),
+            None => false,
+        };
+        if !carried_on {
+            println!(
+                "the checkpoint's windows were drawn from other tokens or with other weights: a new \
+                 epoch starts"
+            );
+        }
+    }
 
     if manifest.export_only {
         println!("\nexporting {parameters} parameters as they stand\n");
@@ -1337,14 +1641,22 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
             &mut network,
             &mut optimizer,
             run.tokens,
+            run.validation,
+            &mut order,
             options,
             run.checkpoint,
             start_step,
+            adapter.as_mut(),
         )?;
+        if let Some(lora) = &adapter {
+            let dir = lora_dir(run.output);
+            lora.save(&dir)?;
+            println!("lora: written to {}", dir.display());
+        }
     }
     // The last checkpoint: on its own thread, beside the model file, since
     // neither changes the weights.
-    let final_checkpoint = !manifest.export_only;
+    let final_checkpoint = !manifest.export_only && adapter.is_none();
 
     // 5. The model file.
     let metadata = |ftype| {
@@ -1359,17 +1671,17 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
         out
     };
     std::thread::scope(|scope| {
-        let saver = final_checkpoint
-            .then(|| scope.spawn(|| train::save(run.checkpoint, &network, &optimizer, steps)));
+        let saver = final_checkpoint.then(|| {
+            scope.spawn(|| train::save(run.checkpoint, &network, &optimizer, steps, order.cursor()))
+        });
         let written = (|| -> Result<u64> {
             match &manifest.calibration {
                 None => export(
                     run.output,
                     &network,
-                    run.vocabulary,
+                    &run.tokenizer,
                     metadata(run.ftype),
                     run.ftype,
-                    &manifest.chat_template,
                 ),
                 // Measured as BF16 in the work directory, then written at the
                 // manifest's format fitted to what it measured.
@@ -1380,15 +1692,15 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
                     export(
                         &full,
                         &network,
-                        run.vocabulary,
+                        &run.tokenizer,
                         metadata(Ftype::Bf16),
                         Ftype::Bf16,
-                        &manifest.chat_template,
                     )?;
                     let measured = imatrix::measure(
                         &full,
                         text,
                         Some(&run.work.join("calibration.imatrix.gguf")),
+                        &place::Place::trained()?,
                     )?;
                     let matrix = imatrix::Loaded::open(&measured)?;
                     convert(
@@ -1426,12 +1738,11 @@ fn architecture_metadata(network: &Model) -> Vec<(String, GgufValue)> {
 fn export(
     path: &Path,
     network: &Model,
-    vocabulary: &vocab::Vocab,
+    tokenizer: &[(String, GgufValue)],
     mut metadata: Vec<(String, GgufValue)>,
     ftype: Ftype,
-    chat_template: &str,
 ) -> Result<u64> {
-    metadata.extend(tokenizer_metadata(vocabulary, chat_template));
+    metadata.extend(tokenizer.iter().cloned());
 
     let model = quant::Model::from_metadata(&metadata);
     let specs = network.file_specs();
@@ -1653,7 +1964,7 @@ fn tokenizer_metadata(vocabulary: &vocab::Vocab, chat_template: &str) -> Vec<(St
 
 /// Rewrites an existing model at another weight format.
 /// Chunks of the calibration text `-q auto` measures KL over.
-const KL_CHUNKS: usize = 2;
+const KL_CHUNKS: usize = 16;
 
 /// How a written file is laid out and labelled, beyond its weight format.
 #[derive(Debug, Default)]
@@ -1735,6 +2046,8 @@ fn convert(
             k != "general.file_type"
                 && k != "general.quantization_version"
                 && !k.starts_with("quantize.imatrix.")
+                && !k.starts_with("quantize.auto.")
+                && !k.starts_with(eval::PREFIX)
         })
         .cloned()
         .collect();
@@ -1749,12 +2062,7 @@ fn convert(
         .tensors
         .iter()
         .map(|t| t.ggml_type)
-        .filter(|&t| {
-            !matches!(
-                t,
-                quant::GGML_TYPE_F32 | quant::GGML_TYPE_F16 | quant::GGML_TYPE_BF16
-            )
-        })
+        .filter(|&t| !quant::is_unquantized(t))
         .collect();
     quantized.sort_unstable();
     quantized.dedup();
@@ -1836,7 +2144,22 @@ fn convert(
             .text
             .as_deref()
             .context("-q auto needs --calibration TEXT")?;
-        let text = kl::Text::open(source, text, KL_CHUNKS)?;
+        let wanted = options.kl_chunks.unwrap_or(KL_CHUNKS);
+        let text = kl::Text::open(source, text, wanted)?;
+        // One chunk says nothing about how far the next would differ.
+        if text.chunks() < 2 {
+            bail!(
+                "-q auto needs a calibration text of at least two chunks of {} tokens",
+                kl::CHUNK
+            );
+        }
+        if text.chunks() < wanted {
+            println!(
+                "note: the calibration text has {} chunks of the {wanted} to measure KL over: \
+                 fewer choices can be shown to be within the limit\n",
+                text.chunks()
+            );
+        }
         let summary = optimize::select(
             &file,
             source,
@@ -1844,9 +2167,11 @@ fn convert(
             &mut plans,
             |name| matrix.and_then(|m| m.matrix.get(name)).map(<[f32]>::to_vec),
             read,
+            &place::Place::choose(options.device.as_deref().unwrap_or("auto"))?,
             options,
         )?;
         optimize::print(&summary, &plans);
+        metadata.extend(summary.metadata());
         if let Some((_, value)) = metadata.iter_mut().find(|(k, _)| k == "general.file_type") {
             *value = GgufValue::U32(optimize::file_type(&plans));
         }
@@ -1913,50 +2238,66 @@ fn convert(
         let path = shards::shard_path(&output, no, count);
         let keys = shards::shard_metadata(&metadata, no, count, plans.len());
         let part: Vec<write::TensorPlan> = group.iter().map(|&i| plans[i].clone()).collect();
-        written += write::write_with(
-            &path,
-            &keys,
-            &part,
-            |plan, sink| {
-                let reading = Instant::now();
-                let values = read(plan)?;
-                if values.len() != plan.elements() {
-                    bail!(
-                        "{} weights for a tensor of {}",
-                        values.len(),
-                        plan.elements()
-                    );
-                }
-                let importance = matrix.and_then(|m| m.for_plan(plan));
-                match spread.as_mut() {
-                    Some(spread) => spread.tensor(
-                        plan,
-                        &values,
-                        importance,
-                        reading.elapsed().as_secs_f64(),
-                        sink,
-                    ),
-                    None => sink(&match importance {
-                        Some(w) => orangu::quantize::encode_weighted(
-                            plan.ggml_type,
+        let progress = |n: usize, total: usize, plan: &write::TensorPlan| {
+            print!(
+                "\r  writing {}/{total} {} as {}    ",
+                n + 1,
+                plan.name,
+                quant::type_name(plan.ggml_type)
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        };
+        let importance = |plan: &write::TensorPlan| matrix.and_then(|m| m.for_plan(plan));
+        written += match spread.as_mut() {
+            // The nodes are timed against whole tensors, read here whole.
+            Some(spread) => {
+                write::write_with(
+                    &path,
+                    &keys,
+                    &part,
+                    |plan, sink| {
+                        let reading = Instant::now();
+                        let values = read(plan)?;
+                        if values.len() != plan.elements() {
+                            bail!(
+                                "{} weights for a tensor of {}",
+                                values.len(),
+                                plan.elements()
+                            );
+                        }
+                        spread.tensor(
+                            plan,
                             &values,
-                            plan.ncols(),
-                            w,
-                        ),
-                        None => orangu::quantize::encode(plan.ggml_type, &values, plan.ncols()),
-                    }),
+                            importance(plan),
+                            reading.elapsed().as_secs_f64(),
+                            sink,
+                        )
+                    },
+                    &progress,
+                )?
+                .bytes
+            }
+            None => {
+                let sources: Vec<usize> = part.iter().map(|p| index[p.name.as_str()]).collect();
+                let (bytes, times) = pipeline::write(
+                    &path,
+                    &keys,
+                    &part,
+                    &pipeline::Input {
+                        set: &set,
+                        tensors: &sources,
+                        requantize: layout.requantize,
+                        slab: pipeline::SLAB,
+                    },
+                    &importance,
+                    &progress,
+                )?;
+                if stages::enabled() {
+                    println!("\n{times}");
                 }
-            },
-            &|n, total, plan| {
-                print!(
-                    "\r  writing {}/{total} {} as {}    ",
-                    n + 1,
-                    plan.name,
-                    quant::type_name(plan.ggml_type)
-                );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-            },
-        )?;
+                bytes
+            }
+        };
         if count > 1 {
             println!("\n  wrote {}", path.display());
         }

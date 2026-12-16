@@ -178,6 +178,12 @@ const SPLIT_PATTERN_DEEPSEEK3: &str = r"[!-/:-@\[-`{-~][A-Za-z]+|[^\r\n\p{L}\p{P
 /// then CJK runs.
 const DEEPSEEK3_STAGES: &[&str] = &[r"\p{N}{1,3}", r"[一-龥぀-ゟ゠-ヿ]+"];
 
+/// The Kimi pre-tokenizer (`tokenizer.ggml.pre = "kimi-k2"`, which Kimi K2
+/// and K3 ship): [`SPLIT_PATTERN_GPT4O`] with a run of Han characters a word
+/// of its own, kept out of the letter runs around it, and no `/` after
+/// punctuation.
+const SPLIT_PATTERN_KIMI: &str = r"\p{Han}+|[^\r\n\p{L}\p{N}]?[[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]&&[^\p{Han}]]*[[\p{Ll}\p{Lm}\p{Lo}\p{M}]&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]&&[^\p{Han}]]+[[\p{Ll}\p{Lm}\p{Lo}\p{M}]&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+";
+
 /// The Flint pre-tokenizer (`tokenizer.ggml.pre = "flint"`). It runs after [`DEEPSEEK3_STAGES`] —
 /// the same digit and CJK runs — and then splits letters on case
 /// boundaries as [`SPLIT_PATTERN_GPT4O`] does, but with no digit
@@ -335,6 +341,9 @@ fn split_pattern_for_pre(pre: &str) -> (&'static str, bool) {
     }
     if pre == "qwen35" {
         return (SPLIT_PATTERN_QWEN35, false);
+    }
+    if pre == "kimi-k2" {
+        return (SPLIT_PATTERN_KIMI, false);
     }
     if pre == "flint" {
         return (SPLIT_PATTERN_FLINT, false);
@@ -2413,6 +2422,21 @@ mod tests {
         assert_eq!(words_for_pre("flint", "a, b"), ["a", ",", " b"]);
         assert_eq!(words_for_pre("flint", "x\n\ny"), ["x", "\n\n", "y"]);
         assert_eq!(words_for_pre("flint", "a   b"), ["a", "  ", " b"]);
+    }
+
+    #[test]
+    fn the_kimi_split_keeps_han_runs_out_of_letter_runs() {
+        assert_eq!(words_for_pre("kimi-k2", "x12345"), ["x", "123", "45"]);
+        assert_eq!(words_for_pre("kimi-k2", "a中文b"), ["a", "中文", "b"]);
+        // Kana are letters like any other; only Han is a run of its own.
+        assert_eq!(words_for_pre("kimi-k2", "漢字かな"), ["漢字", "かな"]);
+        assert_eq!(words_for_pre("kimi-k2", "camelCase"), ["camel", "Case"]);
+        assert_eq!(words_for_pre("kimi-k2", "don't I'LL"), ["don't", " I'LL"]);
+        assert_eq!(words_for_pre("kimi-k2", "a, b"), ["a", ",", " b"]);
+        // A slash after punctuation is not part of the run before a newline.
+        assert_eq!(words_for_pre("kimi-k2", ";\n/x"), [";\n", "/x"]);
+        assert_eq!(words_for_pre("kimi-k2", "x\n\ny"), ["x", "\n\n", "y"]);
+        assert_eq!(words_for_pre("kimi-k2", "a   b"), ["a", "  ", " b"]);
     }
 
     fn words_for_pre(pre: &str, text: &str) -> Vec<String> {

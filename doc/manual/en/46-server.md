@@ -2109,7 +2109,7 @@ shown.
 | `vision_tokens`         | `280`                                      | the most prompt tokens one chat picture becomes, `70` to `1120`; a larger picture is read at a smaller size |
 | `image_lora`            | `auto`                                     | the adapter applied to the picture transformer: `auto` the Lightning file under `models` (fetched with the model; a picture in 8 unguided steps), `none` the base model, or a `.safetensors` (or 4-step variant, rougher)                                                                                                                                                                                                                                                                            |
 | `image_lora_merge`      | `yes`                                      | fold the adapter into the weights at startup (a few minutes once, then no cost per pass); `no` applies it in `f32` every pass                                                                                                                                                                                                                                                                                                                                                                        |
-| `text_lora`             | `none`                                     | a `peft` LoRA merged into the chat model's weights at startup: `adapter_model.safetensors` or the directory holding it, absolute or under `models`; attention and feed-forward projections and `lm_head`, cached under `models/orangu-merged/` |
+| `text_lora`             | `none`                                     | a `peft` LoRA merged into the chat model's weights at startup: `adapter_model.safetensors` or the directory holding it, absolute or under `models`; attention, delta-rule, feed-forward and expert projections and `lm_head`, cached under `models/orangu-merged/` |
 | `image_weights`         | `auto`                                     | how a `qwen_image_2_1` transformer's linears are held: `auto` per-row `int8` on the 8 × 8 `int8` tile (`i8mm`, `dotprod` or `AVX2`) when the transformer runs on the CPU and total memory is at least three times the 7 GB copy, `int8` whenever it runs on the CPU, `file` the file's K-quants (no copy); a transformer on a GPU keeps the file's; ~1.4–1.9× a step                                                                                                                                 |
 | `vae_precision`         | `int8`                                     | the VAE's convolutions as `Q6_K` on the `int8` kernel (3–4× faster decode), or `f32` as stored (exact); an `ltxv` model's video VAE follows it too                                                                                                                                                                                                                                                                                                                                                   |
 | `image_cache`           | `easy`                                     | whether a step may reuse the last transformer pass rather than run one (EasyCache): `easy` (the default, threshold 0.08) or `easy:<threshold>` a step whose predicted change since the last pass stays under the threshold takes the last two passes' residual extrapolated to it, and `off` runs every step; at 0.08 about 2.4× a 40-step 1024² picture and 3.6× a 512² edit, the picture close to the uncached one but not identical; 0.05 is closer at 2×, 0.1 and above start to ghost lettering |
@@ -2413,7 +2413,14 @@ bit-exact copy of the `peft` model.
 
 What is adapted: the attention projections (`q_proj`, `k_proj`, `v_proj`,
 `o_proj`), the feed-forward ones (`gate_proj`, `up_proj`, `down_proj`) and
-`lm_head` — the `target_modules` a `peft` run usually names. The scale is
+`lm_head` — the `target_modules` a `peft` run usually names. On `qwen35`,
+`qwen35moe` and `qwen4exp` also the delta rule's `linear_attn.in_proj_qkv`,
+`in_proj_z` and `out_proj`, the shared expert's projections
+(`mlp.shared_expert.gate_proj` and the rest), and routed experts one at a time
+(`mlp.experts.<n>.gate_proj`, `up_proj`, `down_proj`), each merged into its
+slice of the file's stacked expert tensor. An adapter with routed experts is
+merged at every start, not read from `orangu-merged/`. `orangu-gguf` writes
+adapters of this kind (see its `lora`). The scale is
 `lora_alpha / r` from `adapter_config.json` (`lora_alpha / √r` with
 `use_rslora`). Anything that cannot be merged exactly is refused at
 startup with the reason, rather than half-applied:

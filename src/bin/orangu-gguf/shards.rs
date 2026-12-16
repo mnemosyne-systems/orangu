@@ -33,6 +33,7 @@ use anyhow::{Context, Result, bail};
 use memmap2::Mmap;
 use orangu::gguf::{GgufFile, GgufValue, TensorInfo};
 use orangu::gguf_write as write;
+use rayon::prelude::*;
 use std::{
     fs::{self, File},
     io::{BufWriter, Seek, SeekFrom, Write},
@@ -108,6 +109,9 @@ pub struct Source {
     maps: Vec<Mmap>,
     first: GgufFile,
 }
+
+/// Values of a quantized tensor one thread reads back at a time.
+const DEQUANTIZE_CHUNK: usize = 1 << 16;
 
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
@@ -189,12 +193,91 @@ impl Source {
     pub fn values(&self, i: usize, requantize: bool) -> Result<Vec<f32>> {
         let tensor = &self.tensors[i];
         let elements = tensor.element_count() as usize;
-        if requantize {
+        if requantize && !crate::quant::is_unquantized(tensor.ggml_type) {
             orangu::dequantize::dequantize(tensor.ggml_type, self.bytes(i), elements)
         } else {
             crate::quant::decode(tensor.ggml_type, self.bytes(i), elements)
         }
         .with_context(|| tensor.name.clone())
+    }
+
+    /// The stored bytes of one row of tensor `i`, when its rows are stored
+    /// one after another and can be read on their own.
+    pub fn row_bytes(&self, i: usize) -> Option<usize> {
+        let tensor = &self.tensors[i];
+        let ncols = *tensor.dims.first()?;
+        let rows = tensor.element_count().checked_div(ncols)?;
+        let bytes = orangu::dequantize::tensor_byte_size(tensor.ggml_type, ncols).ok()?;
+        (bytes > 0 && bytes * rows == self.extents[i].1 as u64).then_some(bytes as usize)
+    }
+
+    /// Rows `first..first + count` of tensor `i` into `out`, over every
+    /// core: the same values [`Source::values`] reads there. Only for a
+    /// tensor that has [`Source::row_bytes`].
+    pub fn rows_into(
+        &self,
+        i: usize,
+        first: usize,
+        count: usize,
+        requantize: bool,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
+        let tensor = &self.tensors[i];
+        let width = self
+            .row_bytes(i)
+            .with_context(|| format!("{} is not stored row by row", tensor.name))?;
+        let ncols = tensor.dims[0] as usize;
+        let bytes = &self.bytes(i)[first * width..(first + count) * width];
+        out.resize(count * ncols, 0.0);
+        if !requantize || crate::quant::is_unquantized(tensor.ggml_type) {
+            return crate::quant::decode_into(tensor.ggml_type, bytes, out)
+                .with_context(|| tensor.name.clone());
+        }
+        let group = (DEQUANTIZE_CHUNK / ncols).max(1);
+        out.par_chunks_mut(group * ncols)
+            .zip(bytes.par_chunks(group * width))
+            .try_for_each_init(Vec::new, |values, (out, bytes)| {
+                orangu::dequantize::dequantize_into(tensor.ggml_type, bytes, out.len(), values)?;
+                out.copy_from_slice(values);
+                anyhow::Ok(())
+            })
+            .with_context(|| tensor.name.clone())
+    }
+
+    /// Asks for rows `first..first + count` of tensor `i` to be read from
+    /// the disk ahead of their use. Only advice: nothing depends on it.
+    pub fn prefetch(&self, i: usize, first: usize, count: usize) {
+        #[cfg(unix)]
+        if let Some((start, len)) = self.row_extent(i, first, count) {
+            let map = &self.maps[self.shard_of[i]];
+            let _ = map.advise_range(memmap2::Advice::WillNeed, start, len);
+        }
+        #[cfg(not(unix))]
+        let _ = (i, first, count);
+    }
+
+    /// Takes rows `first..first + count` of tensor `i` out of this
+    /// process's memory. They stay in the page cache, and are mapped again
+    /// if they are read again.
+    pub fn release(&self, i: usize, first: usize, count: usize) {
+        #[cfg(unix)]
+        if let Some((start, len)) = self.row_extent(i, first, count) {
+            let map = &self.maps[self.shard_of[i]];
+            // SAFETY: the map is a shared, read-only one of a file, so its
+            // pages hold nothing the file does not and come back unchanged.
+            let _ = unsafe {
+                map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len)
+            };
+        }
+        #[cfg(not(unix))]
+        let _ = (i, first, count);
+    }
+
+    /// Where rows of tensor `i` are in its shard: start and length.
+    #[cfg(unix)]
+    fn row_extent(&self, i: usize, first: usize, count: usize) -> Option<(usize, usize)> {
+        let width = self.row_bytes(i)?;
+        (count > 0).then(|| (self.extents[i].0 + first * width, count * width))
     }
 
     /// The index of the tensor called `name`.
@@ -615,9 +698,17 @@ pub fn apply(metadata: &mut Vec<(String, GgufValue)>, edits: &[Edit]) -> Result<
 /// otherwise the file is rewritten beside itself and renamed over, the
 /// tensor data copied unchanged. Returns whether it was in place.
 pub fn edit(path: &Path, edits: &[Edit]) -> Result<bool> {
+    edit_with(path, |metadata| apply(metadata, edits))
+}
+
+/// [`edit`], with the metadata changed by `change`.
+pub fn edit_with(
+    path: &Path,
+    change: impl FnOnce(&mut Vec<(String, GgufValue)>) -> Result<()>,
+) -> Result<bool> {
     let file = GgufFile::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut metadata = file.metadata.clone();
-    apply(&mut metadata, edits)?;
+    change(&mut metadata)?;
     let entries: Vec<write::HeaderTensor<'_>> = file
         .tensors
         .iter()

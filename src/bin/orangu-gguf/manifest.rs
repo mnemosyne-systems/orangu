@@ -75,6 +75,9 @@
 
 use crate::{
     moe::Moe,
+    moments::Moments,
+    pack::Group,
+    similar,
     state::Place,
     wikipedia::{self, Wikipedia},
 };
@@ -93,6 +96,7 @@ use std::{
 /// local repository, a plain directory of files, or an archive — and each
 /// is brought into reach its own way.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Repository {
     /// A Git remote, a local repository, a directory of files, or an
     /// archive (`.tar.gz`, `.tar.bz2`, `.tar`, `.zip`), local or remote.
@@ -103,6 +107,32 @@ pub struct Repository {
     /// Git sources only.
     #[serde(default)]
     pub branch: Option<String>,
+    /// How often its text is trained on, relative to the others'.
+    #[serde(default = "default_weight")]
+    pub weight: f64,
+}
+
+/// The share of the training sequences each kind of text gets. Only their
+/// proportions matter.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mixture {
+    pub code: Option<f64>,
+    pub prose: Option<f64>,
+    pub pdf: Option<f64>,
+}
+
+impl Mixture {
+    /// The share of one kind, if it is named.
+    pub fn share(&self, group: Group) -> Option<f64> {
+        match group {
+            Group::Code => self.code,
+            Group::Prose => self.prose,
+            Group::Pdf => self.pdf,
+            // Conversations are trained on alone, and have no share.
+            Group::Chat => None,
+        }
+    }
 }
 
 impl Repository {
@@ -172,6 +202,12 @@ fn default_epochs() -> f64 {
 }
 fn default_seed() -> u64 {
     1
+}
+fn default_weight() -> f64 {
+    1.0
+}
+fn default_near_duplicates() -> f64 {
+    0.8
 }
 fn default_jobs() -> usize {
     4
@@ -312,6 +348,23 @@ pub struct Manifest {
     /// while training: `memory`, or `disk` for files in the work directory.
     #[serde(default)]
     pub state: Place,
+    /// How the optimizer's two moments are kept: `f32`, or `bf16` or `8bit` for
+    /// less memory and smaller checkpoints.
+    #[serde(default)]
+    pub moments: Moments,
+    /// A model file to start from: its shape, weights and tokenizer take the
+    /// place of `architecture`, `training_size`, `vocab_size` and
+    /// `context_size`.
+    #[serde(default)]
+    pub init: Option<PathBuf>,
+    /// JSONL files of conversations to train on, in place of the
+    /// repositories: the loss is taken on the assistant's turns only.
+    #[serde(default)]
+    pub conversations: Vec<PathBuf>,
+    /// Train low-rank pairs beside the projections of the `init` model
+    /// instead of its weights, and write them as a `peft` directory too.
+    #[serde(default)]
+    pub lora: Option<crate::lora::Settings>,
     /// Corpus, tokenizer, packed tokens and checkpoints. Absent derives
     /// `~/.orangu/gguf/<manifest name>`.
     #[serde(default)]
@@ -334,6 +387,7 @@ pub struct Manifest {
     /// The training material. After parsing this holds the repositories
     /// that are actually trained on; anything excluded moves to
     /// [`Manifest::excluded`].
+    #[serde(default)]
     pub repositories: Vec<Repository>,
 
     /// Glob patterns of files left out of every source: one without a `/`
@@ -341,6 +395,15 @@ pub struct Manifest {
     /// the source.
     #[serde(default)]
     pub exclude: Vec<String>,
+
+    /// How alike two files are from which only one is trained on: the share
+    /// of their runs of five words they have in common.
+    #[serde(default = "default_near_duplicates")]
+    pub near_duplicates: f64,
+    /// How much of the training is code, prose and PDFs. Absent takes each by
+    /// its size.
+    #[serde(default)]
+    pub mixture: Option<Mixture>,
 
     /// Repositories left out of the corpus because their licence is not an
     /// OSI-approved one. Reported by the run rather than dropped quietly.
@@ -385,7 +448,7 @@ impl Manifest {
         let mut manifest: Manifest = serde_json::from_value(value)?;
         manifest.check_structure()?;
         manifest.exclude_unapproved();
-        if manifest.repositories.is_empty() {
+        if manifest.repositories.is_empty() && manifest.conversations.is_empty() {
             bail!(
                 "every repository was excluded for its licence:\n  {}\n\
                  Only OSI-approved licences (<https://opensource.org/license>) are trained \
@@ -424,8 +487,28 @@ impl Manifest {
     /// checked here, at parse time, rather than hours in when the value is
     /// first used.
     fn check_structure(&self) -> Result<()> {
-        if self.repositories.is_empty() {
+        if self.repositories.is_empty() && self.conversations.is_empty() {
             bail!("no repositories listed — there is nothing to train on");
+        }
+        if self.lora.is_some() && self.init.is_none() {
+            bail!("\"lora\" adapts a trained model: name it in \"init\"");
+        }
+        if self.lora.is_some() && self.resume {
+            bail!("a \"lora\" run starts over: it keeps no checkpoint to resume from");
+        }
+        if !self.conversations.is_empty() {
+            if self.init.is_none() {
+                bail!(
+                    "\"conversations\" are rendered with a model's chat template and tokenizer: \
+                     name the model in \"init\""
+                );
+            }
+            if !self.repositories.is_empty() || self.wikipedia.is_some() {
+                bail!(
+                    "\"conversations\" are trained on alone: leave out \"repositories\" and \
+                     \"wikipedia\""
+                );
+            }
         }
         if self.vocab_size == 0 || self.sequence_length == 0 || self.batch == 0 {
             bail!("vocab_size, sequence_length and batch have to be nonzero");
@@ -436,10 +519,32 @@ impl Manifest {
 
         crate::corpus::Exclude::new(&self.exclude)?;
 
+        if !(similar::LEAST..=1.0).contains(&self.near_duplicates) {
+            bail!(
+                "near_duplicates is {}, and has to be from {} to 1",
+                self.near_duplicates,
+                similar::LEAST
+            );
+        }
+        if let Some(mixture) = &self.mixture {
+            let shares: Vec<f64> = Group::ALL
+                .into_iter()
+                .filter_map(|g| mixture.share(g))
+                .collect();
+            if shares.iter().any(|s| !s.is_finite() || *s < 0.0)
+                || shares.iter().sum::<f64>() <= 0.0
+            {
+                bail!("the shares of mixture cannot be negative, and one has to be positive");
+            }
+        }
+
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for repo in &self.repositories {
             if repo.url.trim().is_empty() {
                 bail!("a repository entry has an empty url");
+            }
+            if !repo.weight.is_finite() || repo.weight <= 0.0 {
+                bail!("the weight of {} has to be positive", repo.url);
             }
             if !seen.insert(repo.url.clone()) {
                 bail!("{} is listed twice", repo.url);
@@ -971,5 +1076,44 @@ mod tests {
         assert!(Manifest::parse(&with("epochs", "0")).is_err());
         // With explicit steps, epochs is never read.
         assert!(Manifest::parse(&with("steps", "10")).is_ok());
+    }
+
+    #[test]
+    fn conversations_need_a_model_and_come_alone() {
+        let chat = r#""conversations": ["c.jsonl"]"#;
+        assert!(Manifest::parse(&format!(r#"{{"init": "m.gguf", {chat}}}"#)).is_ok());
+        let err = Manifest::parse(&format!(r#"{{{chat}}}"#)).unwrap_err();
+        assert!(format!("{err:#}").contains("init"), "{err:#}");
+        let err = Manifest::parse(&format!(
+            r#"{{"init": "m.gguf", {chat}, "repositories": [{{"url": "u", "license": "MIT"}}]}}"#
+        ))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("alone"), "{err:#}");
+        assert!(Manifest::parse("{}").is_err());
+    }
+
+    #[test]
+    fn weights_and_shares_that_mean_nothing_are_refused() {
+        let with = |repository: &str, more: &str| {
+            Manifest::parse(&format!(
+                r#"{{"repositories": [{{"url": "u", "license": "MIT"{repository}}}]{more}}}"#
+            ))
+        };
+        let plain = with("", "").unwrap();
+        assert_eq!(plain.repositories[0].weight, 1.0);
+        assert_eq!((plain.near_duplicates, plain.mixture), (0.8, None));
+        assert!(with(r#", "weight": 0.5"#, r#", "mixture": {"code": 1}"#).is_ok());
+        for (repository, more) in [
+            (r#", "weight": 0"#, ""),
+            (r#", "weight": -1"#, ""),
+            (r#", "wieght": 2"#, ""),
+            ("", r#", "near_duplicates": 0.3"#),
+            ("", r#", "near_duplicates": 1.1"#),
+            ("", r#", "mixture": {"code": 0}"#),
+            ("", r#", "mixture": {"code": 2, "prose": -1}"#),
+            ("", r#", "mixture": {"cod": 1}"#),
+        ] {
+            assert!(with(repository, more).is_err(), "{repository}{more}");
+        }
     }
 }

@@ -31,6 +31,11 @@
 //! added in the order the forward pass produced them, so the result does not
 //! depend on the thread count.
 //!
+//! On a card a matmul's input never leaves it, so the card adds the squares
+//! up itself, in `f32` over one chunk's rows, and [`record_sums`] takes one
+//! vector per matrix. Inputs the host hands to the card are counted on the
+//! host ([`record_matmul`], [`record_experts`]).
+//!
 //! Collection is off unless [`enable`] was called, and then only while
 //! [`Recording`] is held: a matmul pays one atomic load when it is off.
 
@@ -56,6 +61,16 @@ struct Span {
     /// Whether a matmul against it is collected. Only the blocks' weights
     /// are; the output head and the embedding table are not.
     collected: bool,
+}
+
+impl Span {
+    /// Whether a matmul against the weights at `address` counts. A matrix
+    /// may hold several projections of one input (Q, K and V, or a gate and
+    /// an up) and be multiplied whole or one projection at a time: the one
+    /// that starts it counts for all, so a row of input counts once.
+    fn collects(&self, address: usize) -> bool {
+        self.collected && (address - self.start).is_multiple_of(self.stride.max(1))
+    }
 }
 
 /// One tensor's accumulators.
@@ -190,6 +205,61 @@ pub fn record<'a>(
     out_dim: usize,
     rows: impl IntoIterator<Item = &'a [f32]>,
 ) {
+    add(address, in_dim, out_dim, |sums| {
+        let mut counted = 0u64;
+        for row in rows {
+            for (sum, &v) in sums.iter_mut().zip(row) {
+                *sum += f64::from(v) * f64::from(v);
+            }
+            counted += 1;
+        }
+        counted
+    });
+}
+
+/// [`record`] for `rows` rows already squared and added up, one sum per
+/// input column.
+pub fn record_sums(address: usize, in_dim: usize, out_dim: usize, squared: &[f32], rows: u64) {
+    add(address, in_dim, out_dim, |sums| {
+        for (sum, &v) in sums.iter_mut().zip(squared) {
+            *sum += f64::from(v);
+        }
+        rows
+    });
+}
+
+/// One projection of a whole expert stack, rows `first_row..` of the
+/// `rows_per_expert` each expert has: each expert of `groups` against the
+/// rows of `x` routed to it.
+pub fn record_experts(
+    stack: &QuantMatrix,
+    rows_per_expert: usize,
+    first_row: usize,
+    x: &[f32],
+    groups: &[(usize, Vec<usize>)],
+) {
+    let in_dim = stack.in_dim;
+    let start = stack.raw_bytes().as_ptr() as usize;
+    for (expert, tokens) in groups {
+        record(
+            start + (expert * rows_per_expert + first_row) * stack.row_bytes(),
+            in_dim,
+            rows_per_expert,
+            tokens.iter().map(|t| &x[t * in_dim..(t + 1) * in_dim]),
+        );
+    }
+}
+
+/// Whether a matmul against the weights at `address` is collected.
+pub fn collects(address: usize) -> bool {
+    COLLECTOR.get().is_some_and(|c| {
+        find(&c.spans.read().unwrap(), address).is_none_or(|span| span.collects(address))
+    })
+}
+
+/// Adds to the sums of the matrix at `address` with `rows`, which returns
+/// how many rows it counted.
+fn add(address: usize, in_dim: usize, out_dim: usize, rows: impl FnOnce(&mut [f64]) -> u64) {
     let Some(collector) = COLLECTOR.get() else {
         return;
     };
@@ -203,7 +273,7 @@ pub fn record<'a>(
             .or_default() += 1;
         return;
     };
-    if !span.collected {
+    if !span.collects(address) {
         return;
     }
     let matrices = (span.end - span.start) / span.stride.max(1);
@@ -225,14 +295,7 @@ pub fn record<'a>(
         return;
     }
     let sums = &mut entry.sums[matrix * in_dim..(matrix + 1) * in_dim];
-    let mut counted = 0u64;
-    for row in rows {
-        for (sum, &v) in sums.iter_mut().zip(row) {
-            *sum += f64::from(v) * f64::from(v);
-        }
-        counted += 1;
-    }
-    entry.counts[matrix] += counted;
+    entry.counts[matrix] += rows(sums);
 }
 
 /// What was collected: per tensor name, its accumulators; and the shapes of
@@ -307,6 +370,58 @@ mod tests {
         assert_eq!(&*find(&spans, 199).unwrap().name, "a");
         assert_eq!(&*find(&spans, 240).unwrap().name, "b");
         assert!(find(&spans, 260).is_none());
+    }
+
+    /// A stack of two experts, each counted over its own tokens, and a vector
+    /// already added up landing where the rows it stands for would.
+    #[test]
+    fn experts_and_sums_land_on_their_own_matrices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.gguf");
+        let name = "blk.0.ffn_up_exps.weight";
+        let plan = crate::gguf_write::TensorPlan {
+            name: name.to_string(),
+            dims: vec![2, 3, 2],
+            ggml_type: crate::quantize::GGML_TYPE_F32,
+        };
+        let mut metadata = vec![(
+            "general.architecture".to_string(),
+            crate::gguf::GgufValue::String("llama".into()),
+        )];
+        for (key, value) in [
+            ("embedding_length", 2),
+            ("block_count", 1),
+            ("attention.head_count", 1),
+            ("feed_forward_length", 3),
+            ("context_length", 8),
+            ("vocab_size", 4),
+        ] {
+            metadata.push((format!("llama.{key}"), crate::gguf::GgufValue::U32(value)));
+        }
+        crate::gguf_write::write(
+            &path,
+            &metadata,
+            &[plan],
+            |_| Ok(vec![0.0; 12]),
+            &|_, _, _| {},
+        )
+        .unwrap();
+        let loaded = LoadedModel::open(&path).unwrap();
+        enable(&loaded);
+        let stack = loaded.expert_matrix(name).unwrap().stack_matrix();
+        let expert_bytes = 3 * stack.row_bytes();
+        let x = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let groups = [(1, vec![0, 2]), (0, vec![1])];
+        record_experts(&stack, 3, 0, &x, &groups);
+        // The experts' other rows read the same input, counted already.
+        record_experts(&stack, 3, 1, &x, &groups);
+        let start = stack.raw_bytes().as_ptr() as usize;
+        assert!(collects(start) && collects(start + expert_bytes));
+        assert!(!collects(start + 8));
+        record_sums(start + expert_bytes, 2, 3, &[0.5, 0.25], 4);
+        let entry = take().remove(name).unwrap();
+        assert_eq!(entry.sums, [9.0, 16.0, 1.0 + 25.0 + 0.5, 4.0 + 36.0 + 0.25]);
+        assert_eq!(entry.counts, [1, 6]);
     }
 
     #[test]

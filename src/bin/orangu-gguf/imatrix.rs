@@ -32,8 +32,10 @@
 //! counted. An expert no calibration row reached gets a flat 1 — no
 //! information, so no preference.
 
+use crate::place::Place;
 use crate::write::TensorPlan;
 use anyhow::{Context, Result, anyhow, bail};
+use orangu::engine::calibrate::DEVICE_KEY;
 use orangu::gguf::{GgufFile, GgufValue};
 use std::{
     collections::HashMap,
@@ -88,7 +90,12 @@ pub fn locate(spec: &Path) -> Result<PathBuf> {
         "downloading the importance matrix of {repo} into {}",
         models.display()
     );
-    let dir = orangu::model_download::download_repo_files(&models, repo, &is_matrix_file, None)?;
+    let dir = orangu::model_download::download_repo_files(
+        &models,
+        repo,
+        &|name, _| is_matrix_file(name),
+        None,
+    )?;
     matrix_in(&dir).ok_or_else(|| anyhow!("{repo} publishes no importance matrix"))
 }
 
@@ -183,10 +190,11 @@ const CHUNK: usize = 512;
 /// calibration text `text`, and returns where it was written: `output`, or
 /// without one `<models>/orangu-converted/<model>.<text>.imatrix.gguf`
 /// (beside `model` without a models directory), where a matrix newer than
-/// both files is reused.
-pub fn measure(model: &Path, text: &Path, output: Option<&Path>) -> Result<PathBuf> {
+/// both files is reused, unless the cores are asked for and it was measured on
+/// a card.
+pub fn measure(model: &Path, text: &Path, output: Option<&Path>, place: &Place) -> Result<PathBuf> {
     if let Some(output) = output {
-        run(model, text, output)?;
+        run(model, text, output, place)?;
         return Ok(output.to_path_buf());
     }
     let stem = |p: &Path| {
@@ -206,17 +214,23 @@ pub fn measure(model: &Path, text: &Path, output: Option<&Path>) -> Result<PathB
         && [model, text]
             .iter()
             .all(|p| modified(p).is_some_and(|t| t <= made))
+        && (!place.is_cpu() || measured_on_the_cores(&out))
     {
         eprintln!("importance matrix {} (measured before)", out.display());
         return Ok(out);
     }
-    run(model, text, &out)?;
+    run(model, text, &out, place)?;
     Ok(out)
+}
+
+/// Whether the matrix file `path` came from the cores alone.
+fn measured_on_the_cores(path: &Path) -> bool {
+    GgufFile::open(path).is_ok_and(|f| !f.metadata.iter().any(|(k, _)| k == DEVICE_KEY))
 }
 
 /// Measures into `out` through a partial file, so an interrupted run leaves
 /// no matrix behind.
-fn run(model: &Path, text: &Path, out: &Path) -> Result<()> {
+fn run(model: &Path, text: &Path, out: &Path, place: &Place) -> Result<()> {
     let partial = out.with_extension("gguf.partial");
     eprintln!(
         "measuring an importance matrix for {} over {}",
@@ -224,7 +238,7 @@ fn run(model: &Path, text: &Path, out: &Path) -> Result<()> {
         text.display()
     );
     let links = crate::jobs::claim_for("imatrix");
-    if let Err(err) = crate::jobs::imatrix(model, text, &partial, CHUNK, links) {
+    if let Err(err) = crate::jobs::imatrix(model, text, &partial, CHUNK, place, links) {
         let _ = std::fs::remove_file(&partial);
         return Err(err);
     }

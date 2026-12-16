@@ -50,12 +50,16 @@ _orangu_gguf() {
     COMPREPLY=()
 
     case "$prev" in
+        --device)
+            COMPREPLY=( $(compgen -W "auto cpu" -- "$cur") )
+            return 0
+            ;;
         -m|--model)
             COMPREPLY=( $(compgen -f -X '!*.gguf' -- "$cur") $(compgen -d -- "$cur") )
             compopt -o filenames 2>/dev/null
             return 0
             ;;
-        -o|--output|--imatrix|--calibration|--imatrix-out|--flamegraph|--dump|--hash|--compare|--merge|--config|--perplexity)
+        -o|--output|--imatrix|--calibration|--imatrix-out|--flamegraph|--dump|--hash|--compare|--merge|--config|--perplexity|--kl|--text)
             COMPREPLY=( $(compgen -f -- "$cur") )
             compopt -o filenames 2>/dev/null
             return 0
@@ -72,15 +76,15 @@ _orangu_gguf() {
             COMPREPLY=( $(compgen -W "fp dwarf" -- "$cur") )
             return 0
             ;;
-        -ts|--training-size|--moe|-cs|--context-size|--flamegraph-freq|--split-max-size|--split-max-tensors|--set|--delete|--override-kv)
+        -ts|--training-size|--moe|-cs|--context-size|--flamegraph-freq|--split-max-size|--split-max-tensors|--kl-chunks|--set|--delete|--override-kv)
             return 0
             ;;
     esac
 
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
-            "-m --model -a --architecture -ts --training-size --moe --mtp --no-mtp -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --tensor-type \
-             --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
+            "-m --model -a --architecture -ts --training-size --moe --mtp --no-mtp -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --kl-chunks --tensor-type \
+             --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --kl --text --device --kl-save --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
 
@@ -127,6 +131,7 @@ _orangu_gguf() {
         '--list-quantizations[List the weight formats a manifest'"'"'s quantization accepts]' \
         '--max-size[With -q auto, the most bytes of weights the file may take]:size:' \
         '--max-kl[With -q auto, the most KL from the source over the calibration text]:nats:' \
+        '--kl-chunks[With -q auto or --kl, the 512-token chunks of the text KL is measured over]:chunks:' \
         '*--tensor-type[Write tensors whose name matches PATTERN as TYPE (repeatable)]:pattern=type:' \
         '--dump[Print a model file'"'"'s metadata and tensor table]:model:_files -g "*.gguf"' \
         '--hash[Print a content hash of every tensor in a model file]:model:_files -g "*.gguf"' \
@@ -144,6 +149,10 @@ _orangu_gguf() {
         '--channel[List the nodes of the \[workers\] channel, servers and gguf nodes]' \
         '--config[Read \[workers\] from this file instead of orangu-gguf.conf]:file:_files' \
         '--perplexity[Print the perplexity of the -m model over this text]:text:_files' \
+        '--kl[Print how far CANDIDATE'"'"'s predictions are from SOURCE'"'"'s over --text]:source:_files -g "*.gguf":candidate:_files -g "*.gguf"' \
+        '--text[With --kl, the text both models read]:text:_files' \
+        '--device[Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name]:device:(auto cpu)' \
+        '--kl-save[With --kl, record the result in CANDIDATE'"'"'s metadata]' \
         '--flamegraph[Record a CPU flamegraph of the run and render it here]:path:_files' \
         '--flamegraph-freq[Sampling frequency in Hz for --flamegraph]:hz:' \
         '--flamegraph-call-graph[Call-graph mode for --flamegraph]:mode:(fp dwarf)' \
@@ -188,6 +197,7 @@ complete -c orangu-gguf      -l imatrix-out        -r -d 'With --calibration, wr
 complete -c orangu-gguf      -l list-quantizations    -d 'List the weight formats a manifest\'s quantization accepts'
 complete -c orangu-gguf      -l max-size           -r -d 'With -q auto, the most bytes of weights the file may take'
 complete -c orangu-gguf      -l max-kl             -r -d 'With -q auto, the most KL from the source over the calibration text'
+complete -c orangu-gguf      -l kl-chunks           -r -d 'With -q auto or --kl, the 512-token chunks of the text KL is measured over'
 complete -c orangu-gguf      -l tensor-type        -r -d 'Write tensors whose name matches PATTERN as TYPE (repeatable)'
 complete -c orangu-gguf      -l dump               -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print a model file\'s metadata and tensor table'
 complete -c orangu-gguf      -l hash               -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print a content hash of every tensor in a model file'
@@ -205,6 +215,10 @@ complete -c orangu-gguf      -l worker                -d 'Join the [workers] cha
 complete -c orangu-gguf      -l channel               -d 'List the nodes of the [workers] channel, servers and gguf nodes'
 complete -c orangu-gguf      -l config             -r -d 'Read [workers] from this file instead of orangu-gguf.conf'
 complete -c orangu-gguf      -l perplexity         -r -d 'Print the perplexity of the -m model over this text'
+complete -c orangu-gguf      -l kl                 -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print how far CANDIDATE\'s predictions are from SOURCE\'s over --text'
+complete -c orangu-gguf      -l text               -r -d 'With --kl, the text both models read'
+complete -c orangu-gguf      -l device             -r -a 'auto cpu' -d 'Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name'
+complete -c orangu-gguf      -l kl-save               -d 'With --kl, record the result in CANDIDATE\'s metadata'
 complete -c orangu-gguf      -l flamegraph         -r -d 'Record a CPU flamegraph of the run and render it here'
 complete -c orangu-gguf      -l flamegraph-freq    -x -d 'Sampling frequency in Hz for --flamegraph'
 complete -c orangu-gguf      -l flamegraph-call-graph -x -a 'fp dwarf' -d 'Call-graph mode for --flamegraph'
@@ -250,6 +264,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('--list-quantizations', 'List the weight formats a manifest''s quantization accepts'),
         @('--max-size', 'With -q auto, the most bytes of weights the file may take'),
         @('--max-kl', 'With -q auto, the most KL from the source over the calibration text'),
+        @('--kl-chunks', 'With -q auto or --kl, the 512-token chunks of the text KL is measured over'),
         @('--tensor-type', 'Write tensors whose name matches PATTERN as TYPE (repeatable)'),
         @('--dump', 'Print a model file''s metadata and tensor table'),
         @('--hash', 'Print a content hash of every tensor in a model file'),
@@ -267,6 +282,10 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('--channel', 'List the nodes of the [workers] channel, servers and gguf nodes'),
         @('--config', 'Read [workers] from this file instead of orangu-gguf.conf'),
         @('--perplexity', 'Print the perplexity of the -m model over this text'),
+        @('--kl', 'Print how far CANDIDATE''s predictions are from SOURCE''s over --text'),
+        @('--text', 'With --kl, the text both models read'),
+        @('--device', 'Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name'),
+        @('--kl-save', 'With --kl, record the result in CANDIDATE''s metadata'),
         @('--flamegraph', 'Record a CPU flamegraph of the run and render it here'),
         @('--flamegraph-freq', 'Sampling frequency in Hz for --flamegraph'),
         @('--flamegraph-call-graph', 'Call-graph mode for --flamegraph: fp or dwarf'),
@@ -291,7 +310,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
 
     switch ($prev) {
         # A path (the manifest, a model, an output): PowerShell's own completion takes over.
-        { $_ -in '-m', '--model', '-o', '--output', '--imatrix', '--calibration', '--imatrix-out', '--flamegraph', '--dump', '--hash', '--compare', '--merge', '--config', '--perplexity' } { return }
+        { $_ -in '-m', '--model', '-o', '--output', '--imatrix', '--calibration', '--imatrix-out', '--flamegraph', '--dump', '--hash', '--compare', '--merge', '--config', '--perplexity', '--kl', '--text' } { return }
         { $_ -in '-q', '--quantization' } { return Offer (Quantizations) }
         { $_ -in '-a', '--architecture' } { return Offer @('qwen4exp', 'qwen35moe') }
         '--flamegraph-call-graph' { return Offer @('fp', 'dwarf') }

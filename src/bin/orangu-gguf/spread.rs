@@ -30,7 +30,7 @@
 //! whenever it changes for a type.
 
 use anyhow::Result;
-use orangu::gguf_write::TensorPlan;
+use orangu::gguf_write::{Sink, TensorPlan};
 use orangu::quantize::type_name;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -162,7 +162,7 @@ impl Spread {
         values: &[f32],
         importance: Option<&[f32]>,
         read: f64,
-        sink: &mut (dyn FnMut(&[u8]) -> Result<()> + Send),
+        sink: &mut Sink<'_>,
     ) -> Result<()> {
         let ty = plan.ggml_type;
         let ncols = plan.ncols().max(1);
@@ -261,7 +261,7 @@ impl Spread {
             None,
             &|i| at(i).encode(),
             &|data| Ok(data.to_vec()),
-            &mut |_, bytes| sink(&bytes),
+            &mut |_, bytes| sink(bytes),
         )?;
         let seconds = started.elapsed().as_secs_f64();
         let measured = self.types.entry(ty).or_default();
@@ -276,12 +276,7 @@ impl Spread {
     }
 
     /// Encodes the whole tensor here, and keeps its pace.
-    fn alone(
-        &mut self,
-        whole: &Piece<'_>,
-        values: &[f32],
-        sink: &mut (dyn FnMut(&[u8]) -> Result<()> + Send),
-    ) -> Result<()> {
+    fn alone(&mut self, whole: &Piece<'_>, values: &[f32], sink: &mut Sink<'_>) -> Result<()> {
         let started = Instant::now();
         let bytes = whole.quantize(values);
         let measured = self.types.entry(whole.ggml_type).or_default();
@@ -289,7 +284,7 @@ impl Spread {
             .here
             .add(values.len() as f64, started.elapsed().as_secs_f64());
         measured.count.1 += 1;
-        sink(&bytes)
+        sink(bytes)
     }
 
     /// This node's pace for a type not encoded yet, timed on a few rows.
@@ -452,7 +447,7 @@ mod tests {
                 let mut out = Vec::new();
                 spread
                     .tensor(p, &v, importance.as_deref(), 0.0, &mut |b| {
-                        out.extend_from_slice(b);
+                        out.extend_from_slice(&b);
                         Ok(())
                     })
                     .unwrap();

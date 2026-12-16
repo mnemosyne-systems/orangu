@@ -27,10 +27,19 @@
 //! sequence order, exactly as on one machine, so the weights a run
 //! produces do not depend on how many nodes took part. A node that is lost
 //! leaves its sequence to this one.
+//!
+//! What travels is coded by [`crate::wire`] when a node can take it (its
+//! `open` answers with the version of the parameters it holds): a node that
+//! holds the last step's parameters is sent their change, where that is
+//! faster on its link than the floats, and every gradient comes back
+//! without its zero blocks. A node that joined late, missed a step or
+//! cannot take a change is sent the floats. [`Coding`] is read from
+//! `ORANGU_GGUF_WIRE`. Either way a node ends the transfer holding the
+//! same bits.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -65,11 +74,18 @@ pub trait Trainee: Send {
     fn run(&mut self, window: &[u32], sequence: usize) -> f32;
     /// Floats `offset..offset + count` of the kept gradient.
     fn gradient(&self, offset: usize, count: usize) -> Result<&[f32]>;
+    /// Applies a coded change to the parameters from `offset`.
+    fn change(&mut self, offset: usize, data: &[u8]) -> Result<()>;
+    /// The version of the parameters held: 0 for none known, or the
+    /// complement of a version whose change is still arriving.
+    fn version(&self) -> u64;
+    fn set_version(&mut self, version: u64);
 }
 
 struct Held<N: Network> {
     model: N,
     grads: Aligned,
+    version: u64,
 }
 
 impl<N: Network + Send> Trainee for Held<N> {
@@ -95,8 +111,8 @@ impl<N: Network + Send> Trainee for Held<N> {
     }
     fn run(&mut self, window: &[u32], sequence: usize) -> f32 {
         self.grads.fill(0.0);
-        self.model
-            .pass(&window[..sequence], &window[1..], Some(&mut self.grads))
+        let (inputs, targets) = crate::train::inputs_and_targets(window, sequence);
+        self.model.pass(&inputs, &targets, Some(&mut self.grads))
     }
     fn gradient(&self, offset: usize, count: usize) -> Result<&[f32]> {
         offset
@@ -104,6 +120,21 @@ impl<N: Network + Send> Trainee for Held<N> {
             .filter(|&end| end <= self.grads.len())
             .map(|end| &self.grads[offset..end])
             .ok_or_else(|| anyhow!("gradient {offset}+{count} is out of range"))
+    }
+    fn change(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        let (params, _) = self.model.parts();
+        let count = crate::wire::change_len(data)?;
+        let end = offset
+            .checked_add(count)
+            .filter(|&end| end <= params.len())
+            .ok_or_else(|| anyhow!("a change of parameters {offset}+{count} does not fit"))?;
+        crate::wire::apply_change(&mut params[offset..end], data)
+    }
+    fn version(&self) -> u64 {
+        self.version
+    }
+    fn set_version(&mut self, version: u64) {
+        self.version = version;
     }
 }
 
@@ -118,6 +149,7 @@ pub fn trainee(kind: u32, config: &[u8]) -> Result<Box<dyn Trainee>> {
     Ok(Box::new(Held {
         model: Model::assemble(cfg, Aligned::zeros(len)),
         grads: Aligned::zeros(len),
+        version: 0,
     }))
 }
 
@@ -129,6 +161,11 @@ static SINCE: std::sync::LazyLock<Mutex<Instant>> =
 /// A node's answer to a training job: `open` (kind and config), `weights`
 /// (an offset and floats), `pass` (a window and the sequence length; the
 /// loss back), `gradient` (an offset and a count; the floats back).
+/// `open` answers with the version of the parameters held. `version` names
+/// the parameters just sent as floats; `change` (the version held, the new
+/// one, an offset and a coded change) turns them into the next step's, and
+/// answers with the seconds it took; `sparse` is `gradient` coded without
+/// its zero blocks.
 pub fn serve(
     held: &mut Option<Box<dyn Trainee>>,
     name: &str,
@@ -148,7 +185,57 @@ pub fn serve(
                     held.as_ref().map_or(0, |t| t.len())
                 );
             }
+            Ok(held
+                .as_ref()
+                .map_or(0, |t| t.version())
+                .to_le_bytes()
+                .to_vec())
+        }
+        "version" => {
+            let t = held
+                .as_mut()
+                .ok_or_else(|| anyhow!("no model is open to train"))?;
+            t.set_version(r.u64()?);
             Ok(Vec::new())
+        }
+        "change" => {
+            let t = held
+                .as_mut()
+                .ok_or_else(|| anyhow!("no model is open to train"))?;
+            let (from, to) = (r.u64()?, r.u64()?);
+            let offset = r.u64()? as usize;
+            let data = r.blob()?;
+            let expected = if offset == 0 { from } else { !to };
+            if t.version() != expected {
+                t.set_version(0);
+                bail!("the parameters held are not the ones this change is from");
+            }
+            let began = Instant::now();
+            if offset == 0 {
+                *SINCE.lock().unwrap() = began;
+            }
+            t.set_version(0);
+            t.change(offset, data)?;
+            let count = crate::wire::change_len(data)?;
+            if offset + count == t.len() {
+                t.set_version(to);
+                eprintln!(
+                    "train: parameters changed, {:.0} MB in {:.1} s after the first piece",
+                    t.len() as f64 * 4.0 / 1e6,
+                    SINCE.lock().unwrap().elapsed().as_secs_f64()
+                );
+            } else {
+                t.set_version(!to);
+            }
+            Ok(began.elapsed().as_secs_f64().to_le_bytes().to_vec())
+        }
+        "sparse" => {
+            let t = held
+                .as_ref()
+                .ok_or_else(|| anyhow!("no model is open to train"))?;
+            let offset = r.u64()? as usize;
+            let count = r.u64()? as usize;
+            Ok(crate::wire::encode_sparse(t.gradient(offset, count)?))
         }
         "weights" => {
             let t = held
@@ -159,6 +246,7 @@ pub fn serve(
             if offset == 0 {
                 *SINCE.lock().unwrap() = Instant::now();
             }
+            t.set_version(0);
             t.load(offset, &values)?;
             if offset + values.len() == t.len() {
                 eprintln!(
@@ -219,33 +307,82 @@ pub fn serve(
 }
 
 /// Sends `model`'s kind, config and parameters to `link`, stopping early if
-/// the link is cut.
-fn send_model<N: Network>(link: &mut Claimed, model: &N, cut: &AtomicBool) -> Result<()> {
+/// the link is cut; whether the node codes what it sends back, and the
+/// bytes sent.
+fn send_model<N: Network>(
+    link: &mut Claimed,
+    model: &N,
+    wire: &Wire,
+    cut: &AtomicBool,
+) -> Result<(bool, u64)> {
     let mut open = Bytes::default();
     open.u64(u64::from(N::kind(model.config())));
     let mut config = Vec::new();
     N::write_config(&mut config, model.config())?;
     open.blob(&config);
-    call_cut(link, "train-open", open.0, cut)?;
+    let answer = call_cut(link, "train-open", open.0, cut)?;
+    // A node that answers with nothing takes floats only.
+    let held = <[u8; 8]>::try_from(answer.as_slice())
+        .ok()
+        .map(u64::from_le_bytes)
+        .filter(|_| wire.coding != Coding::Off);
     let params = model.params();
+    let plain = params.len() as u64 * 4;
+    let began = Instant::now();
+    if held.is_some_and(|h| wire.takes_change(h, &link.found.name)) {
+        let mut sent = 0;
+        for (i, piece) in params.chunks(PIECE).enumerate() {
+            let data = wire.piece(i, piece);
+            let mut w = Bytes::default();
+            w.u64(wire.version);
+            w.u64(wire.next);
+            w.u64((i * PIECE) as u64);
+            w.blob(data);
+            sent += data.len() as u64;
+            let took = call_cut(link, "train-change", w.0, cut)?;
+            if let Ok(secs) = <[u8; 8]>::try_from(took.as_slice()) {
+                wire.decoded(piece.len() as u64 * 4, f64::from_le_bytes(secs));
+            }
+        }
+        wire.count(|t| {
+            t.sent += sent;
+            t.plain_sent += plain;
+            t.changes += 1;
+        });
+        return Ok((true, sent));
+    }
     for (i, piece) in params.chunks(PIECE).enumerate() {
         let mut w = Bytes::default();
         w.u64((i * PIECE) as u64);
         w.floats(piece);
         call_cut(link, "train-weights", w.0, cut)?;
     }
-    Ok(())
+    if held.is_some() {
+        let mut w = Bytes::default();
+        w.u64(wire.next);
+        call_cut(link, "train-version", w.0, cut)?;
+    }
+    wire.moved(&link.found.name, plain, began.elapsed().as_secs_f64());
+    wire.count(|t| {
+        t.sent += plain;
+        t.plain_sent += plain;
+        t.capable += usize::from(held.is_some());
+    });
+    Ok((held.is_some(), plain))
 }
 
-/// Runs `window` on `link` and brings its gradient back in `grads`, with
-/// the seconds the pass and the gradient's transfer took.
+/// Runs `window` on `link` and brings its gradient back in `grads`, coded
+/// if `sparse`, with the seconds the pass and the gradient's transfer took
+/// and the bytes it came back in.
 fn remote_pass(
     link: &mut Claimed,
     window: &[u32],
     sequence: usize,
     mut grads: Aligned,
+    sparse: bool,
+    wire: &Wire,
     cut: &AtomicBool,
-) -> Result<(f32, Aligned, f64, f64)> {
+) -> Result<(f32, Aligned, f64, f64, u64)> {
     let mut w = Bytes::default();
     w.tokens(window);
     w.u64(sequence as u64);
@@ -258,11 +395,22 @@ fn remote_pass(
             .try_into()
             .map_err(|_| anyhow!("a loss came back as {} bytes", loss.len()))?,
     );
+    let mut received = 0;
     for (i, piece) in grads.chunks_mut(PIECE).enumerate() {
         let mut w = Bytes::default();
         w.u64((i * PIECE) as u64);
         w.u64(piece.len() as u64);
-        let data = call_cut(link, "train-gradient", w.0, cut)?;
+        let job = if sparse {
+            "train-sparse"
+        } else {
+            "train-gradient"
+        };
+        let data = call_cut(link, job, w.0, cut)?;
+        received += data.len() as u64;
+        if sparse {
+            crate::wire::decode_sparse(piece, &data)?;
+            continue;
+        }
         if data.len() != piece.len() * 4 {
             bail!("a gradient piece came back as {} bytes", data.len());
         }
@@ -270,7 +418,198 @@ fn remote_pass(
             *g = f32::from_le_bytes(*b);
         }
     }
-    Ok((loss, grads, passed, began.elapsed().as_secs_f64()))
+    let fetched = began.elapsed().as_secs_f64();
+    let plain = grads.len() as u64 * 4;
+    wire.moved(&link.found.name, received, fetched);
+    wire.count(|t| {
+        t.received += received;
+        t.plain_received += plain;
+    });
+    Ok((loss, grads, passed, fetched, received))
+}
+
+/// How parameters and gradients travel: `ORANGU_GGUF_WIRE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coding {
+    /// Floats both ways, as a node that cannot code is sent.
+    Off,
+    /// Gradients sparse; a change where the link is slow enough for coding
+    /// it to pay.
+    Auto,
+    /// Gradients sparse, and a change to every node that holds the last
+    /// parameters.
+    On,
+}
+
+impl Coding {
+    /// `0` or `off`, `1` or `on`, anything else `auto`.
+    pub fn from_env() -> Self {
+        match std::env::var("ORANGU_GGUF_WIRE").as_deref() {
+            Ok("0" | "off") => Coding::Off,
+            Ok("1" | "on") => Coding::On,
+            _ => Coding::Auto,
+        }
+    }
+}
+
+/// What a step moved, in bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Traffic {
+    pub sent: u64,
+    /// What `sent` would have been as floats.
+    pub plain_sent: u64,
+    pub received: u64,
+    pub plain_received: u64,
+    /// Nodes sent a change.
+    pub changes: usize,
+    /// Nodes sent floats that code.
+    pub capable: usize,
+}
+
+/// What a run's coordinator keeps between steps for [`crate::wire`]: the
+/// parameters every node that took the last step holds, and how fast each
+/// link and the coding ran.
+pub struct Wire {
+    pub coding: Coding,
+    /// The parameters as of `version`, while any node codes.
+    last: Option<Aligned>,
+    /// The version of `last`, 0 for none; and the version this step sends.
+    version: u64,
+    next: u64,
+    /// This step's change, coded once per piece for every node.
+    pieces: Vec<OnceLock<Vec<u8>>>,
+    /// Bytes a second each link last moved plain data at.
+    rates: Mutex<HashMap<String, f64>>,
+    /// Bytes coded here, and decoded on the nodes, and the seconds each
+    /// took.
+    coded: Mutex<(u64, f64)>,
+    decoded: Mutex<(u64, f64)>,
+    /// A change's size against the floats', the last time one was coded.
+    ratio: f64,
+    traffic: Mutex<Traffic>,
+}
+
+impl Wire {
+    pub fn new(coding: Coding) -> Self {
+        // Versions start somewhere this run alone uses, below the top bit so
+        // a version's complement is never one.
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64)
+            ^ (u64::from(std::process::id()) << 32);
+        let base = (base >> 2).max(1);
+        Self {
+            coding,
+            last: None,
+            version: 0,
+            next: base,
+            pieces: Vec::new(),
+            rates: Mutex::new(HashMap::new()),
+            coded: Mutex::new((0, 0.0)),
+            decoded: Mutex::new((0, 0.0)),
+            ratio: 0.65,
+            traffic: Mutex::new(Traffic::default()),
+        }
+    }
+
+    /// A new step, sending `len` parameters.
+    fn begin(&mut self, len: usize) {
+        self.pieces = (0..len.div_ceil(PIECE)).map(|_| OnceLock::new()).collect();
+        *self.traffic.lock().unwrap() = Traffic::default();
+    }
+
+    /// The step is over and its nodes hold `params`: kept for the next
+    /// step's change while any node codes.
+    fn end(&mut self, params: &[f32]) -> Traffic {
+        let traffic = *self.traffic.lock().unwrap();
+        let (coded, plain) = self
+            .pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                p.get()
+                    .map(|c| (c.len(), PIECE.min(params.len() - i * PIECE) * 4))
+            })
+            .fold((0, 0), |(c, p), (dc, dp)| (c + dc, p + dp));
+        if plain > 0 {
+            self.ratio = coded as f64 / plain as f64;
+        }
+        self.pieces.clear();
+        if traffic.changes + traffic.capable == 0 {
+            self.last = None;
+            self.version = 0;
+        } else {
+            let last = self
+                .last
+                .get_or_insert_with(|| Aligned::zeros(params.len()));
+            last.par_chunks_mut(1 << 16)
+                .zip(params.par_chunks(1 << 16))
+                .for_each(|(l, p)| l.copy_from_slice(p));
+            self.version = self.next;
+        }
+        self.next = self.next.wrapping_add(1).max(1) & (u64::MAX >> 1);
+        traffic
+    }
+
+    /// Whether a node holding `held` is sent a change over `link`.
+    fn takes_change(&self, held: u64, link: &str) -> bool {
+        if self.last.is_none() || held != self.version || self.version == 0 {
+            return false;
+        }
+        match self.coding {
+            Coding::Off => false,
+            Coding::On => true,
+            Coding::Auto => {
+                let Some(&rate) = self.rates.lock().unwrap().get(link) else {
+                    return false;
+                };
+                // Until measured, about what a few cores reach.
+                let per_byte = |m: &Mutex<(u64, f64)>| {
+                    let (bytes, secs) = *m.lock().unwrap();
+                    if bytes > 0 { secs / bytes as f64 } else { 1e-9 }
+                };
+                self.ratio / rate + per_byte(&self.coded) + per_byte(&self.decoded) < 1.0 / rate
+            }
+        }
+    }
+
+    /// Piece `i` of the change to `piece`, coded by the first node to need
+    /// it.
+    fn piece(&self, i: usize, piece: &[f32]) -> &[u8] {
+        self.pieces[i].get_or_init(|| {
+            let last = self
+                .last
+                .as_ref()
+                .expect("a change is only sent against kept parameters");
+            let at = i * PIECE;
+            let began = Instant::now();
+            let coded = crate::wire::encode_change(&last[at..at + piece.len()], piece);
+            let mut c = self.coded.lock().unwrap();
+            c.0 += piece.len() as u64 * 4;
+            c.1 += began.elapsed().as_secs_f64();
+            coded
+        })
+    }
+
+    fn decoded(&self, bytes: u64, secs: f64) {
+        let mut c = self.decoded.lock().unwrap();
+        c.0 += bytes;
+        c.1 += secs;
+    }
+
+    /// `link` moved `bytes` in `secs`.
+    fn moved(&self, link: &str, bytes: u64, secs: f64) {
+        if secs > 0.0 && bytes > 0 {
+            self.rates
+                .lock()
+                .unwrap()
+                .insert(link.to_string(), bytes as f64 / secs);
+        }
+    }
+
+    fn count(&self, f: impl FnOnce(&mut Traffic)) {
+        f(&mut self.traffic.lock().unwrap());
+    }
 }
 
 struct Shared {
@@ -305,6 +644,7 @@ pub struct Step {
     pub ran: Vec<usize>,
     pub released: Vec<usize>,
     pub lost: Vec<usize>,
+    pub traffic: Traffic,
 }
 
 /// One step's gradient into `grads` (zero on the way in), each of `windows`
@@ -326,8 +666,27 @@ pub fn step<N: Network>(
     spare: &mut Vec<Aligned>,
     at_once: usize,
     counted: &(dyn Fn() + Sync),
+    wire: &mut Wire,
 ) -> Result<Step> {
     let len = grads.len();
+    wire.begin(model.params().len());
+    // Coded before the step's own passes take the cores, when a node is
+    // expected to take it.
+    if links
+        .iter()
+        .any(|l| wire.takes_change(wire.version, &l.found.name))
+    {
+        let began = Instant::now();
+        let params = model.params();
+        for (i, piece) in params.chunks(PIECE).enumerate() {
+            wire.piece(i, piece);
+        }
+        eprintln!(
+            "train: parameters' change coded in {:.1} s",
+            began.elapsed().as_secs_f64()
+        );
+    }
+    let coding: &Wire = wire;
     let keep = spare.len();
     let shared = Mutex::new(Shared {
         next: 0,
@@ -417,7 +776,6 @@ pub fn step<N: Network>(
     // Each link's socket, to cut a link this node has overtaken.
     let sockets: Vec<_> = links.iter().map(|l| l.link.tcp.clone()).collect();
     let cut: Vec<AtomicBool> = (0..links.len()).map(|_| AtomicBool::new(false)).collect();
-    let mb = |floats: usize| floats as f64 * 4.0 / 1e6;
     let mut ran = vec![0usize; links.len() + 1];
     let lost = Mutex::new(vec![false; links.len()]);
     // Per link beaten to a window: how long it had been at it, and how long
@@ -428,6 +786,7 @@ pub fn step<N: Network>(
         for (l, link) in links.iter_mut().enumerate() {
             let (pick, deliver, buffer, shared, lost, cut) =
                 (&pick, &deliver, &buffer, &shared, &lost, &cut);
+            let wire = coding;
             handles.push(scope.spawn(move || {
                 let mut count = 0;
                 let name = link.found.name.clone();
@@ -437,26 +796,30 @@ pub fn step<N: Network>(
                 if let Err(e) = link.link.tcp.set_read_timeout(Some(CUT_POLL)) {
                     eprintln!("train: {name}: cannot set the read timeout: {e:#}");
                 }
-                if let Err(e) = send_model(link, model, &cut[l]) {
-                    eprintln!("train: {name} left out: {e:#}");
-                    lost.lock().unwrap()[l] = true;
-                    return count;
-                }
+                let (sparse, sent) = match send_model(link, model, wire, &cut[l]) {
+                    Ok(sent) => sent,
+                    Err(e) => {
+                        eprintln!("train: {name} left out: {e:#}");
+                        lost.lock().unwrap()[l] = true;
+                        return count;
+                    }
+                };
                 let secs = began.elapsed().as_secs_f64();
                 eprintln!(
                     "train: {name}: parameters sent, {:.0} MB in {secs:.1} s ({:.0} MB/s)",
-                    mb(len),
-                    mb(len) / secs.max(1e-9)
+                    sent as f64 / 1e6,
+                    sent as f64 / 1e6 / secs.max(1e-9)
                 );
                 while let Some(i) = pick(Some(l)) {
-                    match remote_pass(link, &windows[i], sequence, buffer(), &cut[l]) {
-                        Ok((loss, part, passed, fetched)) => {
+                    match remote_pass(link, &windows[i], sequence, buffer(), sparse, wire, &cut[l])
+                    {
+                        Ok((loss, part, passed, fetched, received)) => {
                             let used = deliver(i, loss, part).is_some();
                             eprintln!(
                                 "train: {name}: sequence {i} ran in {passed:.1} s there, \
                                  gradient {:.0} MB back in {fetched:.1} s ({:.0} MB/s){}",
-                                mb(len),
-                                mb(len) / fetched.max(1e-9),
+                                received as f64 / 1e6,
+                                received as f64 / 1e6 / fetched.max(1e-9),
                                 if used { "" } else { "; already done here" }
                             );
                             if used {
@@ -538,11 +901,8 @@ pub fn step<N: Network>(
                 .zip(group.par_iter())
                 .map(|(part, &i)| {
                     // Zero: every buffer the pool holds is.
-                    model.pass(
-                        &windows[i][..sequence],
-                        &windows[i][1..],
-                        Some(&mut part[..]),
-                    )
+                    let (inputs, targets) = crate::train::inputs_and_targets(&windows[i], sequence);
+                    model.pass(&inputs, &targets, Some(&mut part[..]))
                 })
                 .collect();
             eprintln!(
@@ -605,11 +965,23 @@ pub fn step<N: Network>(
             windows.len()
         );
     }
+    let traffic = wire.end(model.params());
+    eprintln!(
+        "train: step traffic: {:.0} of {:.0} MB of parameters sent ({} of {} nodes a change), \
+         {:.0} of {:.0} MB of gradients back",
+        traffic.sent as f64 / 1e6,
+        traffic.plain_sent as f64 / 1e6,
+        traffic.changes,
+        traffic.changes + traffic.capable,
+        traffic.received as f64 / 1e6,
+        traffic.plain_received as f64 / 1e6,
+    );
     Ok(Step {
         losses: s.losses,
         ran,
         released,
         lost: lost_links,
+        traffic,
     })
 }
 
@@ -646,6 +1018,147 @@ pub(crate) mod tests {
         }
     }
 
+    /// The tests that set the pauses above run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// `nodes - 1` claimed in-process nodes.
+    fn nodes(nodes: usize, name: &str) -> Vec<Claimed> {
+        let found: Vec<_> = (0..nodes - 1)
+            .map(|_| {
+                let addr = Worker::start(settings()).unwrap().1;
+                orangu::workers::channel::probe(
+                    addr,
+                    &orangu::workers::channel::channel_hash("cotrain", Some("s")),
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let links = claim(&settings(), name, &found, "train");
+        assert_eq!(links.len(), nodes - 1);
+        links
+    }
+
+    /// Weights after several steps are the same, to the bit, sent as floats
+    /// or as changes, on one, two and three nodes; a node that missed a step
+    /// is sent the floats, and the weights are still the same.
+    #[test]
+    fn weights_are_the_same_coded_or_not() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // This node waits before each of its windows, so the others keep
+        // taking some however loaded the machine is, and none is released.
+        struct Unpause;
+        impl Drop for Unpause {
+            fn drop(&mut self) {
+                LOCAL_PAUSE_MS.store(0, Ordering::Relaxed);
+            }
+        }
+        let _unpause = Unpause;
+        LOCAL_PAUSE_MS.store(300, Ordering::Relaxed);
+        let start = model4::Model::new(model4::tests::tiny(), 11);
+        let vocab = start.cfg.vocab;
+        let sequence = 10;
+        let len = start.params().len();
+        let windows = |step: usize| -> Vec<Vec<u32>> {
+            (0..6)
+                .map(|w| {
+                    (0..=sequence)
+                        .map(|i| ((step * 7 + w * 5 + i * 3 + 1) % vocab) as u32)
+                        .collect()
+                })
+                .collect()
+        };
+        let train = |nodes: usize, coding: Coding, miss: bool| -> (Vec<u32>, Vec<Traffic>) {
+            let mut model = model4::Model::new(model4::tests::tiny(), 11);
+            let mut links = self::nodes(nodes, &format!("w{nodes}{coding:?}{miss}"));
+            let mut wire = Wire::new(coding);
+            let mut traffic = Vec::new();
+            let mut aside = Vec::new();
+            for at in 0..4 {
+                // The last node sits out the second step.
+                if miss && at == 1 {
+                    aside.push(links.pop().unwrap());
+                }
+                if miss && at == 2 {
+                    links.append(&mut aside);
+                }
+                let mut grads = Aligned::zeros(len);
+                let mut spare = vec![Aligned::zeros(len)];
+                let step = step(
+                    &model,
+                    &mut links,
+                    &windows(at),
+                    sequence,
+                    &mut grads,
+                    &mut spare,
+                    1,
+                    &|| {},
+                    &mut wire,
+                )
+                .unwrap();
+                assert!(step.lost.is_empty() && step.released.is_empty());
+                traffic.push(step.traffic);
+                let (params, _) = model.parts();
+                for (p, g) in params.iter_mut().zip(grads.iter()) {
+                    *p -= 0.05 * g;
+                }
+            }
+            (
+                model.params().iter().map(|p| p.to_bits()).collect(),
+                traffic,
+            )
+        };
+        let (alone, _) = train(1, Coding::Off, false);
+        for nodes in [2, 3] {
+            let (plain, traffic) = train(nodes, Coding::Off, false);
+            assert_eq!(plain, alone, "{nodes} nodes, floats");
+            assert!(
+                traffic
+                    .iter()
+                    .all(|t| t.changes == 0 && t.received == t.plain_received)
+            );
+            let (coded, traffic) = train(nodes, Coding::On, false);
+            assert_eq!(coded, alone, "{nodes} nodes, coded");
+            // Floats the first step, a change to every node after it.
+            assert_eq!(traffic[0].changes, 0);
+            assert!(traffic[1..].iter().all(|t| t.changes == nodes - 1));
+            assert!(traffic[1..].iter().all(|t| t.sent < t.plain_sent));
+            let back: (u64, u64) = traffic
+                .iter()
+                .fold((0, 0), |(r, p), t| (r + t.received, p + t.plain_received));
+            // The test model's gradients have no zero block: at most the
+            // bitmap is added.
+            assert!(back.0 <= back.1 + back.1 / 1000, "{back:?}");
+        }
+        let (missed, traffic) = train(3, Coding::On, true);
+        assert_eq!(missed, alone, "a node that missed a step");
+        let changes: Vec<usize> = traffic.iter().map(|t| t.changes).collect();
+        assert_eq!(changes, vec![0, 1, 1, 2]);
+    }
+
+    /// A change goes to a node holding the last parameters, under `auto`
+    /// only over a link slow enough for coding to pay.
+    #[test]
+    fn a_change_goes_where_it_pays() {
+        let mut wire = Wire::new(Coding::Auto);
+        assert!(!wire.takes_change(0, "slow"), "nothing kept yet");
+        wire.begin(4);
+        wire.count(|t| t.capable = 1);
+        wire.end(&[1.0; 4]);
+        let held = wire.version;
+        wire.moved("slow", 100_000_000, 1.0);
+        wire.moved("fast", 5_000_000_000, 1.0);
+        assert!(wire.takes_change(held, "slow"));
+        assert!(!wire.takes_change(held, "fast"));
+        assert!(!wire.takes_change(held, "unmeasured"));
+        assert!(!wire.takes_change(held + 1, "slow"), "another version held");
+        wire.coding = Coding::On;
+        assert!(wire.takes_change(held, "fast"));
+        assert!(!wire.takes_change(held + 1, "fast"));
+        wire.coding = Coding::Off;
+        assert!(!wire.takes_change(held, "slow"));
+    }
+
     fn settings() -> Settings {
         Settings {
             name: "cotrain".to_string(),
@@ -666,6 +1179,7 @@ pub(crate) mod tests {
     /// the same.
     #[test]
     fn a_step_is_the_same_on_one_two_and_three_nodes() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let model = model4::Model::new(model4::tests::tiny(), 7);
         let vocab = model.cfg.vocab;
         let sequence = 12;
@@ -717,6 +1231,7 @@ pub(crate) mod tests {
                 &mut spare,
                 2,
                 &|| {},
+                &mut Wire::new(Coding::On),
             )
             .unwrap();
             assert!(step.lost.is_empty(), "{nodes} nodes lost {:?}", step.lost);
@@ -772,6 +1287,7 @@ pub(crate) mod tests {
             &mut spare,
             2,
             &|| {},
+            &mut Wire::new(Coding::Auto),
         )
         .unwrap();
         assert!(

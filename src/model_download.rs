@@ -687,12 +687,12 @@ pub fn download_repo_file(
     file_path: &str,
     progress: Option<Arc<DownloadProgress>>,
 ) -> Result<PathBuf> {
-    let snapshot = download_repo_files(models_dir, repo, &|path| path == file_path, progress)?;
+    let snapshot = download_repo_files(models_dir, repo, &|path, _| path == file_path, progress)?;
     Ok(snapshot.join(file_path))
 }
 
-/// Fetches every file of a repository that `wanted` accepts into the
-/// hub-cache layout, the way [`download_repo_file`] fetches one — a model
+/// Fetches every file of a repository that `wanted` accepts, given its path
+/// and the paths of all the repository's files, into the hub-cache layout, the way [`download_repo_file`] fetches one — a model
 /// checkpoint that is not GGUF: its `config.json`, tokenizer files and
 /// safetensors shards. Returns the snapshot directory. A file already
 /// complete in the blob store is not fetched again, and a partial one
@@ -700,15 +700,17 @@ pub fn download_repo_file(
 pub fn download_repo_files(
     models_dir: &Path,
     repo: &str,
-    wanted: &dyn Fn(&str) -> bool,
+    wanted: &dyn Fn(&str, &[String]) -> bool,
     progress: Option<Arc<DownloadProgress>>,
 ) -> Result<PathBuf> {
     let client = build_client(None)?;
     let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
     let commit = resolve_commit(&client, repo, token.as_deref())?;
-    let files: Vec<RepoFile> = list_repo_files(&client, repo, &commit, token.as_deref())?
+    let files = list_repo_files(&client, repo, &commit, token.as_deref())?;
+    let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    let files: Vec<RepoFile> = files
         .into_iter()
-        .filter(|f| wanted(&f.path))
+        .filter(|f| wanted(&f.path, &paths))
         .collect();
     if files.is_empty() {
         bail!("{repo} has no file this download wants");

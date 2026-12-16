@@ -117,7 +117,7 @@ Most local AI workflows cobble together disparate clients and engines. **orangu*
 | **`orangu-coordinator`** | On-demand proxy that boots/stops `orangu-server` and swaps models to fit single-GPU VRAM | [Coordinator Guide](doc/COORDINATOR.md) |
 | **`orangu-server`** | Native GGUF inference engine (CPU, Vulkan, Metal, CUDA, ROCm), OpenAI API, web console | [Server Manual](doc/manual/en/46-server.md) |
 | **`orangu-bench`** | Throughput & latency benchmarking harness across OpenAI-compatible servers | [Benchmarking Manual](doc/manual/en/79-bench.md) |
-| **`orangu-gguf`** | Model pretraining, corpus packing, and GGUF quantization tool (`Q6_K` down to `IQ1`) | [Model Building Guide](doc/BUILD_MODEL.md) |
+| **`orangu-gguf`** | Model pretraining, corpus packing, and GGUF quantization tool (`Q8_0` down to `IQ1`) | [Model Building Guide](doc/BUILD_MODEL.md) |
 
 ---
 

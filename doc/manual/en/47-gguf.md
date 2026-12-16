@@ -101,7 +101,7 @@ text layer (scans); and generated or vendored trees (`.git`, `.hg`,
 | Input | Accepted |
 |:---|:---|
 | GGUF | one file, or a shard set named by its first shard; F32, F16 or BF16 weights, or quantized ones with `--allow-requantize` |
-| Hugging Face checkpoint | `*.safetensors` weights in F32, F16, BF16, or FP8 (`F8_E4M3`, `F8_E5M2`) with their scales, one file or a shard set with `model.safetensors.index.json`, beside `config.json`, `tokenizer.json` and `tokenizer_config.json`; a local directory or a repository name |
+| Hugging Face checkpoint | `*.safetensors` weights in F32, F16, BF16, FP8 (`F8_E4M3`, `F8_E5M2`) or packed FP4, the last two with their scales, one file or a shard set with `model.safetensors.index.json` (`consolidated.safetensors.index.json` for Mistral Large 4), beside `config.json`, `tokenizer.json` (`tiktoken.model` for Kimi K3) and `tokenizer_config.json`; a local directory or a repository name |
 | A listed model | a name or `NR` from `orangu-server list` |
 
 The architectures a checkpoint may be are listed under
@@ -194,6 +194,9 @@ outcome than a parse failure.
 
 | Field | Default | Meaning |
 |:---|:---|:---|
+| `init` | *(none)* | A model file to start from instead of random weights; see [Starting from a model](#starting-from-a-model) |
+| `lora` | *(none)* | Train low-rank adapters on the `init` model instead of its weights, written as a `peft` directory too: `{"rank": 16, "alpha": 32}`. See [LoRA](#lora) |
+| `conversations` | *(none)* | JSONL files of conversations to train on instead of repositories, learning only what the assistant says; needs `init`. See [Training on conversations](#training-on-conversations) |
 | `architecture` | `qwen4exp` | `qwen4exp` or `qwen35moe`; see [Sizes](#sizes) |
 | `training_size` | `1b` | `tiny`, `smoke`, `1b`, or any size by its name, such as `35B-A4B`, for either architecture; see [Any size, by its name](#any-size-by-its-name) |
 | `moe` | *(per size)* | The mixture of experts, where it differs from the size's own; see [Mixture of experts](#mixture-of-experts) |
@@ -211,9 +214,9 @@ outcome than a parse failure.
 | `sequence_length` | `2048` | Tokens per training sequence |
 | `batch` | `4` | Sequences per optimizer step |
 | `steps` | *(from `epochs`)* | Optimizer steps to run |
-| `epochs` | `1` | Passes over the corpus, when `steps` is absent |
-| `learning_rate` | *(per size)* | Peak learning rate |
-| `seed` | `1` | Weight initialization and batch sampling |
+| `epochs` | `1` | Passes over the corpus, when `steps` is absent; see [What a run trains on](#what-a-run-trains-on) |
+| `learning_rate` | *(per size)* | Peak learning rate; `2e-5` with `init` |
+| `seed` | `1` | Weight initialization and the order of the training sequences |
 | `log_every` | `60` | Seconds between progress lines; `0` prints only the last step |
 | `eval_every` | `200` | Steps between validation passes; `0` disables |
 | `checkpoint_every` | `200` | Steps between checkpoints; `0` disables |
@@ -250,6 +253,39 @@ Whatever the interval, the last step always prints, and its rate is the
 run's rather than the last minute's. Validation and checkpoints stay on
 step counts: those are work the run does, not a report on it.
 
+### What a run trains on
+
+One epoch trains on every token once. The packed tokens are cut into sequences
+of `sequence_length`, and the sequences are visited in an order `seed` gives;
+only a remainder shorter than one sequence is left out. Every epoch cuts in
+other places and has an order of its own. With `steps` set, the run stops or
+goes on to the next epoch wherever the steps end. With [weights](#weights-and-the-mixture)
+an epoch is as many tokens, and some are read more often than others.
+
+A resumed run carries on at the sequence after its checkpoint's last. If the
+corpus, its weights or `sequence_length` have changed since, the count no longer means
+anything: a new epoch starts, and the run says so.
+
+**One percent of every source is held back for validation** and never trained
+on: of each repository, of its PDFs, and of the Wikipedia slice. Short files are
+held back whole; a long one, such as a PDF or a Wikipedia shard, gives its
+end. A source of less than about 50,000 tokens gives nothing, and a file
+that shares much of its text with another is never chosen: having trained on
+the other, the model would be measured on what it remembers. The choice
+does not depend on `seed`, so runs that differ only in it are measured on the
+same text.
+
+Every `eval_every` steps the run prints the loss on that text. With more than
+one kind of text in the corpus, each has a figure of its own:
+
+```
+  validation loss <all> (code <loss>, prose <loss>, PDF <loss>)
+```
+
+`code` is everything in the repositories but PDFs, their documentation
+included, and `prose` is Wikipedia. The first figure weighs each by its share
+of the corpus.
+
 ### The corpus
 
 | Field | Default | Meaning |
@@ -257,11 +293,73 @@ step counts: those are work the run does, not a report on it.
 | `repositories` | *(required)* | The training material — see below |
 | `wikipedia` | *(absent)* | English (or another language's) Wikipedia, as prose to train on beside the code |
 | `jobs` | `4` | Repositories cloned at once |
+| `near_duplicates` | `0.8` | How alike two files are from which only one is trained on, from `0.7` to `1`; see [Copies](#copies) |
+| `mixture` | *(by size)* | The share of the training that is `code`, `prose` and `pdf`; see [Weights and the mixture](#weights-and-the-mixture) |
 | `max_file_size` | `1048576` | Largest corpus file read, in bytes |
 | `tokenizer_sample` | `268435456` | Bytes of corpus text the tokenizer is trained on |
 | `offline` | `false` | Use the corpus already in the work directory; clone nothing |
 | `rebuild` | `false` | Retrain the tokenizer and repack, discarding what is there |
 | `allow_any_license` | `false` | Train on sources whose licence is not an OSI-approved one, instead of excluding them |
+
+#### Copies
+
+Public repositories hold the same files many times over: vendored libraries,
+licence texts, generated code. A file with the same text as another is trained
+on once. So is one that is nearly the same, such as a file with another version
+in its header.
+
+How alike two files are is the share of their runs of five words that they have
+in common, whatever the space between the words. From `near_duplicates` on,
+only one of them is kept: the first by the name of its source. A higher value keeps
+more of them, and at `1` only files that differ in nothing but their spacing
+are left out.
+
+The run prints how many files it left out and their size, and
+`near-duplicates.tsv` in the work directory lists each one with the file that
+was kept and how alike they are. A short file that is mostly a licence header
+can count as a copy of another with the same header; look there if you miss
+one. A shard of Wikipedia is compared as one file, not by its articles.
+
+#### Weights and the mixture
+
+Without either field, every token of the corpus is trained on equally often.
+`weight` on a repository changes how often its text is read, and `mixture` says
+how much of the training is code, prose and PDFs:
+
+```yaml
+mixture:
+  code: 0.7
+  prose: 0.3
+repositories:
+  - url: https://github.com/owner/main-project
+    license: MIT
+    weight: 3
+  - url: https://github.com/owner/other
+    license: MIT
+```
+
+A token of `main-project` is read three times as often as one of `other`, and
+seven sequences in ten are code. Only proportions matter, so `7` and `3` say the
+same as `0.7` and `0.3`. Every kind of text the corpus has needs a share, and `0` leaves
+it out. `code` is everything in the repositories but PDFs, as it is for the
+validation loss.
+
+An epoch is as many tokens as the corpus has, less any kind with a share of
+`0`. What is drawn more often is read more than once in it, and what is drawn less
+often is not read whole. No token comes round again before all the others drawn
+as often as it have had their turn. The run prints the share of each kind and
+weighted repository, and how often an epoch reads it:
+
+```
+  <name>: <share>% of the training, each token <n> times an epoch
+```
+
+A small source with a large share is read many times over, and the model then
+learns it by heart.
+
+Changing a weight or the mixture does not pack the corpus again. Validation
+holds back the same text whatever they are, and weighs each kind by its size, so
+runs with different mixtures can be compared.
 
 ### Paths
 
@@ -269,6 +367,7 @@ step counts: those are work the run does, not a report on it.
 |:---|:---|:---|
 | `work_dir` | `~/.orangu/gguf/<manifest>` | Corpus, tokenizer, packed tokens and checkpoints |
 | `output` | `<name>-<size>-<format>.gguf` | Where to write the model |
+| `moments` | `f32` | How the optimizer's two moments are kept: `f32`, or `bf16` or `8bit` for less memory and smaller checkpoints; see [Smaller state](#smaller-state) |
 | `state` | `memory` | Where the weights, the gradient and the optimizer's moments are while training: `memory`, or `disk` for files in the work directory; see [Larger than memory](#larger-than-memory) |
 
 ### The training material
@@ -281,6 +380,7 @@ under:
 | `url` | The source — a Git remote, a local repository, a directory of files, an archive, or a PDF |
 | `license` | The SPDX identifier the source is under. Required |
 | `branch` | A branch or tag to clone instead of the default. Git sources only |
+| `weight` | How often its text is trained on, relative to the others'; `1` when absent. See [Weights and the mixture](#weights-and-the-mixture) |
 
 Files a source holds can be left out with `exclude`, a list of glob
 patterns beside `repositories`. A pattern without a `/` matches a file's
@@ -539,6 +639,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--imatrix-out FILE` | With `--calibration`, write the measured matrix here and stop |
 | `--max-size SIZE` | With `-q auto`, the most bytes of weights the file may take |
 | `--max-kl NATS` | With `-q auto`, the most KL from the source over the calibration text, in nats |
+| `--kl-chunks N` | With `-q auto` or `--kl`, the chunks of 512 tokens of the text that KL is measured over |
 | `--tensor-type PATTERN=TYPE` | Write tensors whose name matches `PATTERN` as `TYPE` (repeatable) |
 | `--list-quantizations` | Print the weight formats and exit |
 | `--dump MODEL` | Print a model file's metadata and tensor table |
@@ -554,6 +655,10 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--channel` | List the channel's nodes, servers and gguf nodes |
 | `--config FILE` | Read this file instead of `orangu-gguf.conf` |
 | `--perplexity TEXT` | Print the perplexity of the `-m` model over the text, divided over the channel's gguf nodes when there are any |
+| `--kl SOURCE CANDIDATE` | Print how far one file's predictions are from another's over `--text`, divided the same way; see [Comparing the answers](#comparing-the-answers) |
+| `--text FILE` | With `--kl`, the text both models read |
+| `--device DEVICE` | Where `--kl`, `--perplexity`, `-q auto` and `--calibration` read the models; see [Where models are read](#where-models-are-read) |
+| `--kl-save` | With `--kl`, record the result in the candidate's metadata |
 | `-s`, `--shell-completions` | Print the shell completion script and exit |
 
 The overrides exist for the one-off — trying `smoke` before committing
@@ -615,38 +720,77 @@ repository.
 
 An FP8 checkpoint converts too. Each `F8_E4M3` or `F8_E5M2` weight is read
 multiplied by its scales: a `weight_scale_inv` of one scale per block, or a
-`weight_scale` of one scale for the weight, one per row, or one per block.
+`weight_scale` (or `.scale`, or `.qscale_weight`) of one scale for the weight,
+one per row, or one per block. Scales may be floats or `F8_E8M0` exponents,
+which some checkpoints store as plain bytes.
 The activation scales (`input_scale`) only matter when running in FP8 and
 are not written. The file is written in the weight format `-q` asks for, as
 from any other checkpoint.
+
+The routed experts of DeepSeek V4, V4.1 and Kimi K3 are published as packed
+four-bit floats (FP4), with a scale per 32 values. A quantized file keeps them
+as they are, in GGUF's `MXFP4`, wherever the format asked for would give that
+tensor a type of the same size or larger: the values are the published ones to
+the bit. A format smaller than that quantizes them, and `F32`, `F16` and
+`BF16` write them out as floats, so such a file can be calibrated and
+quantized again.
+
+MiniMax-M3's experts are FP4 as well, with an eight-bit scale per 16 values,
+and are kept the same way as `NVFP4`. Each of their matrices also has one scale
+of its own, which every format holds beside the stack
+(`blk.N.ffn_*_exps.scale`).
 
 Architectures converted:
 
 | Checkpoint | Written as |
 |:---|:---|
-| `LlamaForCausalLM`, `MistralForCausalLM` | `llama` |
+| `LlamaForCausalLM`, `LLaMAForCausalLM`, `MistralForCausalLM` | `llama` |
+| `Mistral3ForConditionalGeneration`, `Ministral3ForCausalLM` | `mistral3` |
+| `GraniteForCausalLM` | `granite` |
 | `Qwen2ForCausalLM` | `qwen2` |
 | `Qwen3ForCausalLM` | `qwen3` |
 | `Qwen3MoeForCausalLM` | `qwen3moe` |
 | `Phi3ForCausalLM` | `phi3` |
+| `Gemma2ForCausalLM` | `gemma2` |
+| `Gemma3ForConditionalGeneration`, `Gemma3ForCausalLM` | `gemma3` |
 | `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` | `gemma4` |
 | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | `qwen35` |
 | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` | `qwen35moe` |
 | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | `qwen4exp` |
+| `BailingMoeV3ForCausalLM` | `bailingmoe3` |
+| `DeepseekV4ForCausalLM` | `deepseek4` |
+| `DeepseekV41ForCausalLM` | `deepseek41` |
+| `KimiK3ForConditionalGeneration` | `kimi-k3` |
+| `Qwen3NextForCausalLM` | `qwen3next` |
+| `MiniMaxM3SparseForConditionalGeneration`, `MiniMaxM3SparseForCausalLM` | `minimax-m3` |
+| `GlmMoeDsaForCausalLM` | `glm-dsa` |
+| `Glm5NextForConditionalGeneration` | `glm5-next` |
+| `MistralLarge4ForConditionalGeneration` | `mistral-large4` |
+| `WhisperForConditionalGeneration` | `whisper` |
 
 Any other is refused by name. So is a checkpoint tensor the
 converter has no place for, rather than being left out of a file that
 would then load and answer wrong.
 
 The exception is a vision tower: it is a file of its own, so the conversion
-leaves it out.
+leaves it out. The draft heads of DeepSeek V4 and V4.1 and of Qwen3-Next
+(`mtp.*`) and the draft model of Mistral Large 4 (`mtp_dspark.*`) are left out
+as well.
 
-A `Qwen3_5`, `Qwen3_5Moe` or `Qwen4Exp` checkpoint's multi-token-prediction
+Mistral Large 4's settings are read from its `params.json`, which goes with the
+names its weights have.
+
+DeepSeek V4, V4.1 and Kimi K3 are published without a chat template, so the
+file has none. `--override-kv tokenizer.chat_template=str:TEMPLATE` writes one.
+
+A `Qwen3_5`, `Qwen3_5Moe`, `Qwen4Exp`, `GlmMoeDsa` or `Glm5Next` checkpoint's
+multi-token-prediction
 head is written into the same file as the model, as its last block; `--no-mtp`
 leaves it out. See [Multi-token prediction](#multi-token-prediction).
 
 The tokenizer is BPE: byte-level (GPT-2 style), or with byte fallback
-(`▁` for a space, `<0xNN>` tokens) as Gemma writes it. A byte-level
+(`▁` for a space, `<0xNN>` tokens) as Gemma writes it. Kimi K3's
+`tiktoken.model` is written as a byte-level one. A byte-level
 tokenizer's pre-tokenizer — how text is cut into
 words before merging — is recognised from its definition in
 `tokenizer.json`, and one that is not recognised is an error rather than a
@@ -679,6 +823,77 @@ the first entry that differs. Both sides are files, or models by the name
 ```sh
 orangu-gguf --compare SmolLM2-360M-Instruct-F16 bartowski/SmolLM2-360M-Instruct-GGUF:F16
 ```
+
+### Comparing the answers
+
+`--compare` says how far the weights of two files are apart. `--kl` says what
+that does to the model: both files read the same text, and what each predicts
+for the next token is compared at every token.
+
+```sh
+orangu-gguf --kl my-model-BF16.gguf my-model-Q4_K_M.gguf --text sample.txt
+```
+
+| Line | What it says |
+|:---|:---|
+| `KL` | How far the candidate's predictions are from the source's on average, in nats, and the range the true value lies in with 95% certainty for text like this |
+| `99th percentile` | The KL that one token in a hundred exceeds: the few places where the file is far off |
+| `top-1 agreement` | How often both find the same token likeliest |
+| `perplexity` | The candidate's and the source's own perplexity over the text, scored as `--perplexity` does |
+
+A file compared with itself gives a KL of exactly zero. The KL is the number to
+compare formats by. Perplexity measures how well a model predicts the text, so
+a quantized file can score better than its source by luck; it cannot have a
+lower KL than zero.
+
+The text is read in chunks of 512 tokens, all of it, or the last `--kl-chunks`
+of them. Two files are only comparable over the same text and the same chunks.
+Use text of the kind the model will read, and not the text its importance
+matrix was measured on, which flatters the file. Both models are open at the same
+time, and are read on the card when there is one. Files with different vocabularies are refused,
+and so is a file whose predictions are not finite numbers.
+
+`--kl-save` records the result in the candidate, in place of an earlier one.
+When the header has no room for it, the file is rewritten beside itself, which
+needs its size in free space. Quantizing the file again leaves the keys out.
+
+| Key | What it holds |
+|:---|:---|
+| `quantize.eval.source`, `quantize.eval.text` | Names of the source file and of the text |
+| `quantize.eval.chunks`, `quantize.eval.tokens` | Chunks and tokens read |
+| `quantize.eval.kl` | Mean KL |
+| `quantize.eval.kl_low`, `quantize.eval.kl_high` | Its 95% interval; left out for a single chunk |
+| `quantize.eval.kl_99th_percentile` | The KL that one token in a hundred exceeds |
+| `quantize.eval.top1_agreement` | Share of tokens where both find the same token likeliest |
+| `quantize.eval.perplexity`, `quantize.eval.perplexity_source` | Both perplexities |
+
+### Where models are read
+
+`--kl`, `--perplexity`, `-q auto` and `--calibration` read models on the card
+`orangu-server` would choose, or on the CPU when there is none. Each prints where
+it reads. A
+model is read on the card when its weights fit the card's free memory, and on
+the CPU otherwise. A mixture's routed experts stay in the computer's memory and do
+not count. For `--kl` the candidate is placed first. When the source does not fit
+beside it, the source is read on the CPU at the same time; the figures then
+include the difference between the two devices. `--device cpu` leaves it out.
+
+| `--device` | Where |
+|:---|:---|
+| `auto` | The best card, else the CPU; the default |
+| `cpu` | The CPU |
+| a number or a part of a name | That card |
+
+**Compare numbers from the same device only.** A card and a CPU multiply the
+same weights with different kernels, which round differently, and by different
+amounts for each weight format. A format can measure closer to its source on
+one than on the other. `cpu` gives the same bits on every machine with the same
+kind of CPU; use it where a result has to be repeated exactly. An importance
+matrix differs little between the two: both count the same rows, and the sums
+differ by the rounding alone.
+
+On a channel, every node reads on its own best device, or on its CPU when the
+run asks for `cpu`.
 
 ## Sizes
 
@@ -924,7 +1139,7 @@ the two small ones on a corpus large enough to be worth it.
 They need memory to match. Training holds
 four numbers per parameter (the weight, its gradient, and the optimizer's
 two moments), so a 1B-parameter run needs roughly 16 GB before activations.
-A run whose state does not fit in the memory that is free is refused at the
+[Smaller moments](#smaller-state) take less. A run whose state does not fit in the memory that is free is refused at the
 start; see [Larger than memory](#larger-than-memory).
 Each sequence of the batch that runs at once adds up to one more gradient.
 Memory beyond that is used to keep activations, which makes a step faster,
@@ -935,10 +1150,127 @@ machine with little memory, `ORANGU_GGUF_CACHE_MIB=0`,
 `checkpoint_every` and `resume` exist because a run that long will be
 interrupted.
 
+### Starting from a model
+
+`init` names a model file to train further instead of starting from random
+weights, on the corpus the manifest gives:
+
+```yaml
+init: /srv/models/base-tiny-F32.gguf
+learning_rate: 2e-5
+```
+
+The file has to be `qwen4exp` or `qwen35moe` and hold every tensor its
+metadata says the model has, at the shapes it says; any other file is refused,
+naming what it lacks or what does not fit. Its weights are read at whatever
+type they are stored in. `F32` starts from exactly what was written; `BF16` or a
+quantized type starts from what `orangu-server` would serve of it.
+
+The file decides the model: `architecture`, `training_size`, `moe`, `mtp`,
+`vocab_size` and `context_size` are not used. Its tokenizer packs the corpus,
+and its `tokenizer.*` keys, chat template among them, are written into the new
+model as they are. Streams packed with another tokenizer are packed again.
+
+A run from a file warms up over a hundredth of its steps, at most 100, and
+peaks at `2e-5` unless `learning_rate` says otherwise. The validation loss is
+printed before the first step as well, so what the steps did can be read off.
+
+Only the model is taken from the file. A checkpoint in the work directory
+holds its own weights, and `resume` continues from it as from any other.
+
+### Training on conversations
+
+`conversations` lists JSONL files with one conversation a line, in the shape
+chat requests take:
+
+```json
+{"messages": [{"role": "user", "content": "Sort these words: tiger apple"}, {"role": "assistant", "content": "apple tiger"}]}
+```
+
+```yaml
+init: /srv/models/base-tiny-F32.gguf
+conversations:
+  - /srv/data/chat.jsonl
+```
+
+Each conversation is rendered with the chat template of the `init` file, or
+with `chat_template` when the file has none, and read with its tokenizer:
+the text a model is served is the text it is trained on. The model reads all
+of it and learns only what the assistant says, with the template's end of turn
+after each reply. A conversation without an assistant turn, or one whose
+template renders an earlier turn differently once more follows it, is left out,
+and the run says how many were and why the first was.
+
+Conversations take the place of the corpus, so `repositories` and `wikipedia`
+are left out. One conversation in twenty is held back for validation, and its
+loss too is taken on the assistant's turns only. Changing the files or the
+template packs them again.
+
+### LoRA
+
+`lora` trains a pair of small matrices beside each projection of the `init`
+model and leaves its weights as they are:
+
+```yaml
+init: /srv/models/base-tiny-F32.gguf
+conversations:
+  - /srv/data/chat.jsonl
+lora:
+  rank: 16
+  alpha: 32
+learning_rate: 2e-3
+```
+
+The pairs are on attention's projections, the delta rule's
+(`in_proj_qkv`, `in_proj_z`, `out_proj`), every expert's, routed and
+shared, and the output head (`lm_head`); the multi-token-prediction block is
+not adapted. The output head is what learns to write tokens the model has not
+written before, such as a chat template's. Each projection is
+used as `W + (alpha / rank) · B · A`, where `A` starts random and `B` at zero,
+so the model starts as the file has it. Only the pairs are stepped, and
+without weight decay.
+
+Two things are written: the model with the pairs merged in, at `output`, and
+the pairs themselves as a `peft` directory beside it, named after it with
+`-lora` (`adapter_model.safetensors` and `adapter_config.json`). That directory
+is what `orangu-server`'s `text_lora` reads onto the `init` model; see the
+server's [own fine-tune](46-server.md#your-own-fine-tune-text_lora).
+
+The optimizer's state is the pairs' alone, so a run takes about half the
+memory per parameter that training the whole model does: the weights and
+their gradient. A LoRA run keeps no checkpoint and cannot be resumed;
+`resume` with `lora` is refused.
+
+### Smaller state
+
+The two moments are running means of each weight's gradient and of its square.
+They steer the training and are not part of the model, and `moments` has them
+kept in fewer bytes:
+
+| `moments` | Bytes a parameter while training | In a checkpoint |
+|:---|:---|:---|
+| `f32` | 16 | 12 |
+| `bf16` | 12 | 8 |
+| `8bit` | 10 | 6 |
+
+```yaml
+moments: bf16
+```
+
+Every step is still computed in full precision, and only what is carried to the
+next one is rounded. The model is therefore not the same bit for bit as with
+`f32`, but it is the same on every run of the same manifest. `bf16` stays
+close to `f32`. `8bit` rounds much more coarsely: it keeps three bits of a
+moment's fraction, and rounds up or down by a chance that is right on average.
+
+`moments` can be changed between a run and its continuation: a checkpoint that
+holds them another way is taken over, and the run says so. Going back to `f32`
+does not bring back what was rounded off.
+
 ### Larger than memory
 
 Before anything is fetched, the run compares what its state takes, 16 bytes
-for every parameter, with the memory that is free, and is refused when it does
+for every parameter unless [`moments`](#smaller-state) makes it less, with the memory that is free, and is refused when it does
 not fit. The manifest can have the state kept in files in the work directory
 instead, which the system reads and writes as training goes through them:
 
@@ -960,12 +1292,12 @@ and writes the whole state, without pause for as long as the run lasts:
   that drops its connection takes its filesystem offline, and everything else
   on it with it.
 - It wears a solid state disk, by about 12 bytes for each parameter in every
-  step, and checkpoints come on top.
+  step (8 with `bf16` moments, 6 with `8bit`), and checkpoints come on top.
 - The disk sets the pace. A larger `batch` makes more of each step, since the
   optimizer runs once for all its sequences.
 
-The disk has to hold the state and the checkpoints, 12 bytes a parameter each,
-of which there are two while one replaces another; a run the disk has no room
+The disk has to hold the state and the checkpoints, 12 bytes a parameter each
+with `f32` moments, of which there are two while one replaces another; a run the disk has no room
 for is refused at the start too. The files have no names and are gone when the
 run ends, however it ends. What survives an interruption, or a disk that fails
 under the run, is the last checkpoint. `state: disk` is not available on
@@ -1099,7 +1431,8 @@ above earn their keep well past that.
 | `bf16` | 16 | The reference file. Quantize *from* this. |
 | `f16` | 16 | Same size as `bf16`, less exponent range. |
 | `f32` | 32 | Twice the size, no more accurate in practice. |
-| `q6_k` | ~6.6 | Indistinguishable from `bf16` on anything measurable. |
+| `q8_0` | ~8.5 | The closest quantized file to `bf16`, for when quality comes before size. |
+| `q6_k` | ~6.6 | Close to `bf16`, and a fifth smaller than `q8_0`. |
 | `q5_k_m` | ~5.7 | Half the size of `bf16`, nothing visibly lost. |
 | `q5_k_s` | ~5.6 | As above, without the reinforced tensors. |
 | `q4_k_m` | ~4.8 | The size and quality sweet spot. |
@@ -1142,7 +1475,7 @@ tensors that earn the extra bits are always the same ones:
   its rows are not a multiple of 256. It is the last thing before the
   softmax, where an error becomes a wrong token directly. A model without
   one reads its token embedding as the output, and that embedding is
-  carried the same way.
+  carried the same way. A `Q8_0` file carries it at eight bits, like the rest.
 - **The value and down projections** are reinforced on the outer blocks,
   and on every third block in between. An error there lands on every token
   that attends through them. A mixture's experts are placed by the block
@@ -1152,7 +1485,7 @@ tensors that earn the extra bits are always the same ones:
   mixture's router and the other small tensors that steer the rest; they
   keep the type they had in the source.
 
-`_S` reinforces least, `_M` more, `_L` most; `Q6_K`, `IQ4_NL` and `IQ4_XS`
+`_S` reinforces least, `_M` more, `_L` most; `Q8_0`, `Q6_K`, `IQ4_NL` and `IQ4_XS`
 have no variants because there is nothing above them worth spending on.
 Grouped-query attention shifts the rules slightly: it makes the value
 projection small, so carrying it high costs almost nothing, and the mixtures
@@ -1189,7 +1522,7 @@ binary `.imatrix`. A mixture's experts each have their own importances,
 and each expert is fitted to its own.
 
 Every K-quant (`Q2_K` to `Q6_K`), every lattice type, both 4-bit codebook types (`IQ4_NL`,
-`IQ4_XS`) and the 32-wide fallbacks except `Q8_0` use the matrix; `bf16`,
+`IQ4_XS`) and the 32-wide fallbacks except `Q8_0` use the matrix; `q8_0`, `bf16`,
 `f16` and `f32` ignore it. With a matrix, an `IQ4_NL` or `IQ4_XS` file
 leaves its first blocks' down projections at four bits instead of
 reinforcing them, as the fit already protects them. Tensors the matrix has
@@ -1217,15 +1550,17 @@ hundred chunks, is typical. For a mixture each expert records only the
 tokens routed to it. Each chunk starts with the model's BOS token when the
 model takes one.
 
-The model runs inside `orangu-gguf`, on the CPU, with the same forward pass
-`orangu-server` serves it with; it needs no GPU and takes the memory the
-model takes. It ends by saying how many of the blocks' weight matrices
+The model runs inside `orangu-gguf`, with the same forward pass
+`orangu-server` serves it with, on the card when it fits there and on the CPU
+otherwise (see [Where models are read](#where-models-are-read)). It needs no
+GPU. It ends by saying how many of the blocks' weight matrices
 were reached: one that is never multiplied (a convolution, say) has no
 entry. A GGUF source is measured as it is;
 a checkpoint is first written as BF16 to `<models>/orangu-converted/`, and
 that file is measured. The matrix is kept there too, as
 `<model>.<text>.imatrix.gguf`, and reused while it is newer than both the
-model and the text. With `--imatrix-out FILE` the matrix is written there
+model and the text. A matrix measured on a card names it (`imatrix.device`), and
+`--device cpu` measures again instead of reusing one. With `--imatrix-out FILE` the matrix is written there
 instead and nothing is converted: it can then be given to any number of
 conversions with `--imatrix`. It is in the GGUF importance-matrix format
 (`<tensor>.in_sum2`, `<tensor>.counts`, `imatrix.datasets`,
@@ -1272,7 +1607,12 @@ It needs a calibration text: the KL is measured over it. With
 `--calibration` alone the importance matrix is measured over the same text
 (as for any `-q`); with `--imatrix` as well, the matrix is that file and the
 text is only read for the KL. The KL is measured on the end of the text,
-two chunks of 512 tokens, on the CPU, the way an importance matrix is.
+16 chunks of 512 tokens, on the card when there is one ([Where models are
+read](#where-models-are-read)).
+`--kl-chunks` sets another number. A shorter text is used as far as it
+goes, and has to hold at least two chunks. The source's predictions are kept in
+memory while the choice is made: two bytes for each token of the vocabulary, at
+every token of the text.
 
 What is measured:
 
@@ -1284,7 +1624,8 @@ What is measured:
   the text, then the standard mixture, held in memory; then, one role at a
   time (every block's value projection, the output projection, …), that
   role is lowered about a quarter in size and read again. The KL it adds,
-  per unit of error it adds, is the role's weight. It differs between
+  per unit of error it adds, is the role's weight. Four chunks are read for
+  it, since the weights only lead the choice. It differs between
   models: an output projection tied to the token embedding, or one
   architecture's value projection, can cost several times what the same
   error costs in another.
@@ -1314,31 +1655,49 @@ not always a faster one — the cards' fastest kernels are for `Q4_K`, `Q5_K`
 and `Q6_K` — so the types below those are considered only when
 `--max-size` asks for a file smaller than the standard one.
 
-The choice is then held in memory and its KL measured over the text. If it
-is over the standard's, it is chosen again under a budget tightened by the
-miss, up to four rounds in all. When no round comes within it, the standard
-`q4_k_m` is what is written, and the output says so; the file never misses
-its KL without saying so.
+The choice is then held in memory and measured over the same text as the
+standard file. Two means over a sample of text always differ a little by
+chance, so the two are compared token by token, and the difference is given
+with the interval it lies in, from how much it varies between the chunks. The
+choice is taken when the whole interval is at most 5% of the standard's KL above
+the standard. Otherwise it is chosen again under a tighter budget, up to four
+rounds in all; a round that its first chunks show to be past the limit is not
+read to the end. The chance that any of the rounds takes a choice that is
+really past the limit is held to about one in twenty, as far as the text is like
+what the model will read.
+
+When no round is shown to be within the limit, the standard `q4_k_m` is what is
+written, and the output says so. A choice can be refused although it is as good:
+more chunks make the interval narrower, and more of them can be shown.
+
+With `--max-kl` the choice's own KL is held to the number given, the upper end
+of its interval included, and is not compared with the standard's.
 
 | Option | What it does |
 |:---|:---|
 | `--max-size SIZE` | The most bytes of weights the file may take (`2.2G`, `2300M`); smaller than the standard file's brings in the three-bit and smaller types |
 | `--max-kl NATS` | The most KL from the source over the text, instead of the standard file's |
+| `--kl-chunks N` | Chunks of 512 tokens the KL is measured over, at least 2; `16` by default |
 | `--tensor-type PATTERN=TYPE` | Write every tensor whose name matches the regular expression as `TYPE`; repeatable, the last match wins. Works with every `-q`, and `-q auto` keeps those types |
 
-The output shows each round and ends with the chosen types:
+The output shows the standard file's KL, then a line for each round: the KL
+predicted and measured, the difference from the standard with its interval and
+the most it may be, and whether the choice was `taken` or `not shown` to be
+within the limit. It ends with the types chosen, the change in predicted time
+and in size, and two more readings of the standard file and of the choice: the
+KL that one token in a hundred exceeds, and how often the source's likeliest
+token stays the likeliest. A mean can hide a few tokens that are far off; these
+do not.
 
-```
-  the standard Q4_K_M reads at KL 0.0612 over 1024 tokens (56.3 s)
-  measured 8 roles' weights in 108.0 s
-  round 1: predicted KL 0.0611, measured 0.0713 against 0.0612
-  round 2: predicted KL 0.0523, measured 0.0661 against 0.0612
-  round 3: predicted KL 0.0486, measured 0.0594 against 0.0612
-chosen for AMD Radeon RX 5500M (RADV NAVI14) [radv (Mesa 26.2.7)]
-      Q4_K    82 tensors       204.4 MiB
-      Q5_K   115 tensors       140.9 MiB
-  against the standard Q4_K_M: decode -7.5% and prompts -39.0% predicted, size -7.3%, KL 0.0612 -> 0.0594 measured
-```
+The file records what it was measured on and how it did:
+
+| Key | What it holds |
+|:---|:---|
+| `quantize.auto.kl_chunks`, `quantize.auto.kl_tokens` | Chunks and tokens of the text that were read |
+| `quantize.auto.kl`, `quantize.auto.kl_standard` | Mean KL of the file, and of the standard `q4_k_m` |
+| `quantize.auto.kl_99th_percentile` | The KL that one token in a hundred exceeds |
+| `quantize.auto.top1_agreement` | Share of tokens where the source's likeliest token is the file's |
+| `quantize.auto.kept_standard` | Whether no choice was taken, so the file is the standard mixture |
 
 Time is predicted, not measured: serve the file and compare it with
 `orangu-bench` to see it. The file records `general.file_type` as the
@@ -1351,14 +1710,13 @@ choice is made — the source, and the encodings being measured.
 The format defines more types than this writes; one group is left out
 deliberately, and one family of names is not offered.
 
-The **round-number quantizations** — `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`,
-`Q8_0` — are the generation before the K-quants, and none of them is a file
-type here. `Q4_K_M` and `Q5_K_M` are about the size of the 4- and 5-bit ones
-and more accurate; `Q6_K` is a quarter smaller than `Q8_0` and nearly as
-accurate. Asking for one names its replacement rather than failing as
-unknown. They appear inside K-quant files as the fallback for rows a
-256-wide block does not divide, and `Q8_0` is among the types `-q auto`
-chooses from.
+The four- and five-bit **round-number quantizations** — `Q4_0`, `Q4_1`, `Q5_0`,
+`Q5_1` — are the generation before the K-quants, and none of them is a file
+type here. `Q4_K_M` and `Q5_K_M` are about the same size and more accurate.
+Asking for one names its replacement rather than failing as unknown. They
+appear inside K-quant files as the fallback for rows a 256-wide block does not
+divide. `Q8_0` is of the same generation and is written: no K-quant is as
+accurate.
 
 You may also see `_XL` or `UD-` on models published elsewhere. They are not
 standard suffixes: they belong to one vendor's dynamic quantizations, whose
@@ -1489,8 +1847,8 @@ channel 'lab': 3 nodes
 
 kind    name                         address                state        load  does
 server  10.0.0.5:8400                10.0.0.5:8400          free           3%  serves unsloth/Qwen3-8B-GGUF Q4_K_M
-gguf    10.0.0.6:8401                10.0.0.6:8401          free           0%  imatrix, perplexity, quantize, train
-gguf    10.0.0.7:8401                10.0.0.7:8401          working      100%  imatrix, perplexity, quantize, train
+gguf    10.0.0.6:8401                10.0.0.6:8401          free           0%  imatrix, kl, perplexity, quantize, train
+gguf    10.0.0.7:8401                10.0.0.7:8401          working      100%  imatrix, kl, perplexity, quantize, train
 ```
 
 A gguf node is claimed by the rules a server's workers are: a top about to
@@ -1503,14 +1861,15 @@ not claimed. A server never claims a gguf node as one of its workers, and a
 gguf top never takes over a server.
 
 **What is divided.** Measuring an importance matrix (`--calibration`, and a
-manifest's `calibration`) and `--perplexity` run in chunks of 512 tokens
+manifest's `calibration`), `--perplexity` and `--kl` run in chunks of 512 tokens
 that do not depend on each other. With a channel configured, `orangu-gguf`
 claims the free gguf nodes, runs chunks itself, and hands the next chunk to
 whichever node is free. Each chunk is measured from nothing and the chunks
-are added up in chunk order, alone or divided, so one, two or three nodes
-write the same matrix byte for byte and print the same perplexity. A node
+are added up in chunk order, alone or divided, so with `--device cpu` one, two or
+three nodes write the same matrix byte for byte and print the same perplexity
+and KL. A node
 that is lost has its chunk run again elsewhere. Every node reads its own
-copy of the model: the same file, at the same path or by name under its
+copy of the model, for `--kl` of both: the same file, at the same path or by name under its
 models directory, checked by size and a hash of its first 16 MiB. The
 nodes should be the same kind of CPU: a different one can round a sum
 differently. Each node prints how many chunks it ran and how much it sent.
@@ -1558,17 +1917,40 @@ line, so a node whose link or
 processor costs more than it gives leaves the run after one step. At the
 end the run prints how many sequences each node ran.
 
+What travels is coded where both sides can, and arrives with the same bits:
+
+- **Parameters** go to a node that holds the last step's as their change:
+  each value's bits against the old ones, with the high bytes, which a step
+  rarely moves, compressed. A node that joined late, missed a step or runs
+  an older `orangu-gguf` is sent the values themselves.
+- **Gradients** come back without their blocks of zeros: the embedding rows
+  of tokens a sequence did not have, and the experts it did not choose.
+
+`ORANGU_GGUF_WIRE` chooses:
+
+| Value | Parameters | Gradients |
+|---|---|---|
+| `auto` *(default)* | the change, over a link where coding and sending it is measured to take less time than sending the values | without zero blocks |
+| `on` or `1` | the change, to every node that holds the last step's | without zero blocks |
+| `off` or `0` | the values | the values |
+
+With a node that codes, the top keeps a copy of the last step's parameters:
+4 bytes a parameter more memory. Coding the change takes the top's cores
+before the step's own sequences start, so it pays on a slow link, and on a
+fast one `auto` sends the values.
+
 Every step, the top prints `train:` lines on standard error: the time the
 parameters took to reach each node and the rate, each sequence a node ran
 with its pass time and the gradient's transfer time, the sequences the top
 ran and how long they took, and the sequences it also runs because a node
-is still at them. A `--worker` prints its own side: the model it opened,
-the parameters received, each pass with its time and loss, and each
-gradient sent.
+is still at them, then the step's traffic: the bytes of parameters sent
+and of gradients back, each against what they are as values, and how many
+nodes were sent a change. A `--worker` prints its own side: the model it
+opened, the parameters received or changed, each pass with its time and
+loss, and each gradient sent.
 
 `--perplexity TEXT` with `-m MODEL` prints the perplexity of the model over
-the text: windows of 512 tokens, each scored from its middle on, on the
-CPU.
+the text: windows of 512 tokens, each scored from its middle on.
 
 ## What comes out
 
@@ -1613,7 +1995,10 @@ Every stage lands on disk, so a run that stops can be picked up:
   wikipedia/         article text, one shard per file
   pdf-text/          the text of each PDF read, extracted once
   tokenizer.json     the trained vocabulary and merge table
-  tokens.bin         the packed token stream
+  tokens.bin         the packed tokens to train on
+  validation.bin     the tokens held back for validation
+  tokens.json        what the two hold, source by source; written last
+  near-duplicates.tsv the files left out as near-copies, and which was kept
   checkpoint.bin     weights, optimizer state, and the step reached
 ```
 
@@ -1627,6 +2012,11 @@ entirely, which is what to use once the corpus is on disk and you would
 rather not talk to the network again.
 
 Deleting a stage is a supported way to redo it: remove `tokens.bin` to
-repack, remove `tokenizer.json` to retrain the vocabulary. Removing
+repack, remove `tokenizer.json` to retrain the vocabulary, which repacks too.
+Tokens that are incomplete, packed in a format this version does not read, or
+packed with another `near_duplicates`, are packed again by themselves, and the run says why. That needs the corpus:
+when its files are gone, the run stops and says so. A token takes two bytes in
+`tokens.bin` and `validation.bin` when the vocabulary has at most 65,536
+tokens, and four otherwise. Removing
 `corpus/` or `wikipedia/` fetches that source again — and removing one
 shard out of `wikipedia/` fetches just that shard.

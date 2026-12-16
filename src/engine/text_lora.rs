@@ -17,6 +17,12 @@
 //! into the GGUF weights at load so every architecture and backend runs it
 //! unchanged. What cannot be merged exactly (embedding adapters, DoRA,
 //! `modules_to_save`, rank/alpha patterns, fused linears) is refused.
+//!
+//! Routed experts are adapted one at a time (`mlp.experts.<e>.gate_proj`),
+//! each merged into its slice of the stacked tensor. The delta rule's
+//! projections of `qwen35`, `qwen35moe` and `qwen4exp` take their value heads
+//! in the checkpoint's order and are regrouped as the conversion regroups
+//! the weights.
 
 use crate::engine::image::lora::{LoraPair, MergedCache};
 use crate::engine::loader::{LoadedModel, ModelConfig, QuantMatrix};
@@ -30,6 +36,27 @@ const PEFT_CONFIG: &str = "adapter_config.json";
 /// Adapted linears by GGUF tensor name.
 pub struct TextLora {
     pairs: Vec<(String, LoraPair)>,
+    /// Routed experts' pairs: the stacked tensor, and which of its experts.
+    experts: Vec<(String, usize, LoraPair)>,
+    /// Pairs whose value heads are in the checkpoint's order, regrouped at
+    /// the merge, where the file says how many there are.
+    tiles: Vec<(String, Tile)>,
+}
+
+/// How a delta-rule linear's value heads lie in the checkpoint: after `skip`
+/// rows of the up half, or along the columns of the down half.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tile {
+    Rows { qk: bool },
+    Columns,
+}
+
+/// What a `peft` module adapts.
+#[derive(Debug, PartialEq)]
+struct Target {
+    tensor: String,
+    expert: Option<usize>,
+    tile: Option<Tile>,
 }
 
 /// The files [`MergedCache`] keys a merge on.
@@ -90,11 +117,13 @@ impl TextLora {
             }
         }
         let mut pairs = Vec::with_capacity(halves.len());
+        let mut experts = Vec::new();
+        let mut tiles = Vec::new();
         for (base, [down, up]) in halves {
             let (Some(down), Some(up)) = (down, up) else {
                 bail!("LoRA {base} has only one of its two projections");
             };
-            let target = gguf_name(base).with_context(|| {
+            let target = target_of(base).with_context(|| {
                 format!("LoRA {base}: not a linear orangu can map onto a GGUF tensor")
             })?;
             let (down, down_shape) = file.tensor(down)?;
@@ -113,41 +142,175 @@ impl TextLora {
                 (None, Some(settings)) => settings.scale(rank),
                 (None, None) => 1.0,
             };
-            if let Some(heads) = rotary_heads(config, &target) {
+            if let Some(tile) = target.tile {
+                ensure!(
+                    target.expert.is_none(),
+                    "LoRA {base}: an expert's delta rule"
+                );
+                ensure!(
+                    matches!(
+                        config.architecture.as_str(),
+                        "qwen35" | "qwen35moe" | "qwen4exp"
+                    ),
+                    "LoRA {base}: a delta-rule linear, which {} is not adapted on",
+                    config.architecture
+                );
+                tiles.push((target.tensor.clone(), tile));
+            }
+            if let Some(heads) = rotary_heads(config, &target.tensor) {
                 ensure!(
                     heads > 0 && out_dim.is_multiple_of(2 * heads),
                     "LoRA {base}: {out_dim} rows do not split into {heads} rotary heads"
                 );
                 up = permute_rotary(&up, out_dim, heads);
             }
-            pairs.push((
-                target,
-                LoraPair {
-                    down: QuantMatrix::from_f32_rows(down, in_dim, rank),
-                    up: QuantMatrix::from_f32_rows(up, rank, out_dim),
-                    rank,
-                    scale,
-                },
-            ));
+            let pair = LoraPair {
+                down: QuantMatrix::from_f32_rows(down, in_dim, rank),
+                up: QuantMatrix::from_f32_rows(up, rank, out_dim),
+                rank,
+                scale,
+            };
+            match target.expert {
+                None => pairs.push((target.tensor, pair)),
+                Some(e) => experts.push((target.tensor, e, pair)),
+            }
         }
-        ensure!(!pairs.is_empty(), "{} holds no LoRA pairs", path.display());
+        ensure!(
+            !pairs.is_empty() || !experts.is_empty(),
+            "{} holds no LoRA pairs",
+            path.display()
+        );
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         for pair in pairs.windows(2) {
             ensure!(pair[0].0 != pair[1].0, "LoRA adapts {} twice", pair[0].0);
         }
-        Ok(Self { pairs })
+        experts.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        for pair in experts.windows(2) {
+            ensure!(
+                (&pair[0].0, pair[0].1) != (&pair[1].0, pair[1].1),
+                "LoRA adapts expert {} of {} twice",
+                pair[0].1,
+                pair[0].0
+            );
+        }
+        Ok(Self {
+            pairs,
+            experts,
+            tiles,
+        })
     }
 
     pub fn len(&self) -> usize {
-        self.pairs.len()
+        self.pairs.len() + self.experts.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pairs.is_empty()
+        self.len() == 0
+    }
+
+    /// The delta-rule pairs' value heads in the file's order.
+    fn regroup(&mut self, model: &LoadedModel) -> Result<()> {
+        if self.tiles.is_empty() {
+            return Ok(());
+        }
+        let count = |key: &str| {
+            model
+                .metadata_u64(key)
+                .map(|v| v as usize)
+                .with_context(|| {
+                    format!("the LoRA adapts the delta rule, and the file has no {key}")
+                })
+        };
+        let heads = Heads {
+            key: count("ssm.group_count")?,
+            value: count("ssm.time_step_rank")?,
+            dim: count("ssm.state_size")?,
+        };
+        ensure!(
+            heads.key > 0 && heads.value.is_multiple_of(heads.key),
+            "{} value heads do not group by {} key heads",
+            heads.value,
+            heads.key
+        );
+        for (name, tile) in &self.tiles {
+            let Some((_, pair)) = self.pairs.iter_mut().find(|(n, _)| n == name) else {
+                continue;
+            };
+            let floats = |m: &QuantMatrix| -> Vec<f32> {
+                // Safety: `from_f32_rows` built both halves from `Vec<f32>`s.
+                unsafe { m.raw_bytes().align_to::<f32>().1 }.to_vec()
+            };
+            let (rank, in_dim, out_dim) = (pair.rank, pair.down.in_dim, pair.up.out_dim);
+            let (down, up) = heads.tile(*tile, floats(&pair.down), floats(&pair.up), rank, in_dim);
+            ensure!(
+                heads.skip(*tile) + heads.value * heads.dim
+                    <= if *tile == Tile::Columns {
+                        in_dim
+                    } else {
+                        out_dim
+                    },
+                "LoRA {name}: {out_dim}×{in_dim} has no room for {} value heads of {}",
+                heads.value,
+                heads.dim
+            );
+            pair.down = QuantMatrix::from_f32_rows(down, in_dim, rank);
+            pair.up = QuantMatrix::from_f32_rows(up, rank, out_dim);
+        }
+        Ok(())
+    }
+
+    /// Folds the experts' pairs into their slices of the stacked tensors.
+    fn merge_experts(&self, model: &mut LoadedModel) -> Result<()> {
+        let mut at = 0;
+        while at < self.experts.len() {
+            let name = &self.experts[at].0;
+            let end = at
+                + self.experts[at..]
+                    .iter()
+                    .take_while(|e| &e.0 == name)
+                    .count();
+            let stacked = model.expert_matrix(name).with_context(|| {
+                format!("the LoRA adapts experts of {name}, which this model does not have")
+            })?;
+            let mut bytes = stacked.all_bytes().to_vec();
+            let stride = bytes.len() / stacked.n_expert;
+            for (_, e, pair) in &self.experts[at..end] {
+                ensure!(
+                    *e < stacked.n_expert,
+                    "LoRA adapts expert {e} of {name}, which has {}",
+                    stacked.n_expert
+                );
+                let w = stacked.expert(*e);
+                ensure!(
+                    w.in_dim == pair.down.in_dim && w.out_dim == pair.up.out_dim,
+                    "LoRA {name} expert {e}: adapter is {}→{}, the model's {}→{}",
+                    pair.down.in_dim,
+                    pair.up.out_dim,
+                    w.in_dim,
+                    w.out_dim
+                );
+                let merged = pair.merge_into(&w, name)?;
+                bytes[e * stride..(e + 1) * stride].copy_from_slice(merged.raw_bytes());
+            }
+            let whole = QuantMatrix::from_encoded_rows(
+                bytes,
+                stacked.ggml_type(),
+                stacked.in_dim,
+                stacked.out_dim * stacked.n_expert,
+                None,
+            );
+            replace(model, name, &whole)?;
+            at = end;
+        }
+        Ok(())
     }
 
     /// Folds every pair into `model`'s weights; must run before the model is built.
-    pub fn merge(self, model: &mut LoadedModel, cache: Option<CacheKey<'_>>) -> Result<Merged> {
+    pub fn merge(mut self, model: &mut LoadedModel, cache: Option<CacheKey<'_>>) -> Result<Merged> {
+        self.regroup(model)?;
+        // Merged experts are not kept: the cache holds whole tensors.
+        let cache = cache.filter(|_| self.experts.is_empty());
+        self.merge_experts(model)?;
         let reopen = |key: &CacheKey<'_>| MergedCache::open(key.models_dir, key.model, key.lora);
         let cache = cache.as_ref().map(|key| (key, reopen(key)));
         let mut bases = Vec::with_capacity(self.pairs.len());
@@ -170,7 +333,7 @@ impl TextLora {
             && self.map_cached(model, cache, &bases)?
         {
             return Ok(Merged {
-                tensors: self.pairs.len(),
+                tensors: self.len(),
                 from_cache: true,
             });
         }
@@ -198,7 +361,7 @@ impl TextLora {
             }
         }
         Ok(Merged {
-            tensors: self.pairs.len(),
+            tensors: self.len(),
             from_cache: false,
         })
     }
@@ -295,7 +458,7 @@ fn split_key(name: &str) -> Option<(&str, Half)> {
     None
 }
 
-const LINEARS: [(&str, &str); 7] = [
+const LINEARS: [(&str, &str); 13] = [
     ("self_attn.q_proj", "attn_q"),
     ("self_attn.k_proj", "attn_k"),
     ("self_attn.v_proj", "attn_v"),
@@ -303,7 +466,102 @@ const LINEARS: [(&str, &str); 7] = [
     ("mlp.gate_proj", "ffn_gate"),
     ("mlp.up_proj", "ffn_up"),
     ("mlp.down_proj", "ffn_down"),
+    ("mlp.shared_expert.gate_proj", "ffn_gate_shexp"),
+    ("mlp.shared_expert.up_proj", "ffn_up_shexp"),
+    ("mlp.shared_expert.down_proj", "ffn_down_shexp"),
+    ("linear_attn.in_proj_qkv", "attn_qkv"),
+    ("linear_attn.in_proj_z", "attn_gate"),
+    ("linear_attn.out_proj", "ssm_out"),
 ];
+
+/// A routed expert's linear, and its stacked tensor.
+const EXPERTS: [(&str, &str); 3] = [
+    ("gate_proj", "ffn_gate_exps"),
+    ("up_proj", "ffn_up_exps"),
+    ("down_proj", "ffn_down_exps"),
+];
+
+/// What `base` adapts: a tensor, an expert of one, and how its value heads
+/// lie.
+fn target_of(base: &str) -> Option<Target> {
+    let tensor = gguf_name(base)?;
+    let expert = match base.rsplit_once(".mlp.experts.") {
+        Some((_, rest)) => {
+            let (e, _) = rest.split_once('.')?;
+            Some(e.parse().ok()?)
+        }
+        None => None,
+    };
+    let tile = if tensor.ends_with(".attn_qkv.weight") {
+        Some(Tile::Rows { qk: true })
+    } else if tensor.ends_with(".attn_gate.weight") {
+        Some(Tile::Rows { qk: false })
+    } else if tensor.ends_with(".ssm_out.weight") {
+        Some(Tile::Columns)
+    } else {
+        None
+    };
+    Some(Target {
+        tensor,
+        expert,
+        tile,
+    })
+}
+
+/// The delta rule's heads.
+struct Heads {
+    key: usize,
+    value: usize,
+    dim: usize,
+}
+
+impl Heads {
+    /// Where the value heads start: after the query and key rows of
+    /// `attn_qkv`.
+    fn skip(&self, tile: Tile) -> usize {
+        match tile {
+            Tile::Rows { qk: true } => 2 * self.key * self.dim,
+            _ => 0,
+        }
+    }
+
+    /// The halves with value head `g · per_group + j` moved to `j · groups + g`.
+    fn tile(
+        &self,
+        tile: Tile,
+        down: Vec<f32>,
+        up: Vec<f32>,
+        rank: usize,
+        in_dim: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if self.value == self.key {
+            return (down, up);
+        }
+        let per = self.value / self.key;
+        let moved = |h: usize| (h % per) * self.key + h / per;
+        // `values` as `rows` rows of `width`, its heads `unit` long from `skip`.
+        let regroup = |values: Vec<f32>, rows: usize, width: usize, skip: usize, unit: usize| {
+            let mut out = values.clone();
+            for row in 0..rows {
+                for h in 0..self.value {
+                    let from = row * width + skip + h * unit;
+                    let to = row * width + skip + moved(h) * unit;
+                    out[to..to + unit].copy_from_slice(&values[from..from + unit]);
+                }
+            }
+            out
+        };
+        let skip = self.skip(tile);
+        match tile {
+            // A head is `dim` rows of the up half, each `rank` long.
+            Tile::Rows { .. } => {
+                let width = up.len();
+                (down, regroup(up, 1, width, skip * rank, self.dim * rank))
+            }
+            Tile::Columns => (regroup(down, rank, in_dim, 0, self.dim), up),
+        }
+    }
+}
 
 /// `…layers.3.self_attn.q_proj` → `blk.3.attn_q.weight`; `…lm_head` → `output.weight`.
 fn gguf_name(base: &str) -> Option<String> {
@@ -319,7 +577,14 @@ fn gguf_name(base: &str) -> Option<String> {
     let rest = &base[at + "layers.".len()..];
     let (layer, linear) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
-    let (_, gguf) = LINEARS.iter().find(|(hf, _)| *hf == linear)?;
+    let gguf = match linear.strip_prefix("mlp.experts.") {
+        Some(expert) => {
+            let (e, linear) = expert.split_once('.')?;
+            e.parse::<usize>().ok()?;
+            EXPERTS.iter().find(|(hf, _)| *hf == linear)?.1
+        }
+        None => LINEARS.iter().find(|(hf, _)| *hf == linear)?.1,
+    };
     Some(format!("blk.{layer}.{gguf}.weight"))
 }
 
@@ -390,6 +655,44 @@ mod tests {
         for (base, want) in cases {
             assert_eq!(gguf_name(base).as_deref(), want, "{base}");
         }
+    }
+
+    #[test]
+    fn experts_and_the_delta_rule_have_names() {
+        let at = |base: &str| target_of(&format!("base_model.model.model.layers.2.{base}"));
+        let t = at("mlp.experts.5.down_proj").unwrap();
+        assert_eq!(
+            (t.tensor.as_str(), t.expert, t.tile),
+            ("blk.2.ffn_down_exps.weight", Some(5), None)
+        );
+        let t = at("linear_attn.in_proj_qkv").unwrap();
+        assert_eq!(
+            (t.tensor.as_str(), t.tile),
+            ("blk.2.attn_qkv.weight", Some(Tile::Rows { qk: true }))
+        );
+        assert_eq!(
+            at("linear_attn.out_proj").unwrap().tile,
+            Some(Tile::Columns)
+        );
+        assert_eq!(
+            at("mlp.shared_expert.up_proj").unwrap().tensor,
+            "blk.2.ffn_up_shexp.weight"
+        );
+        assert!(at("mlp.experts.x.up_proj").is_none());
+        assert!(at("mlp.experts.1.fused").is_none());
+        // Two key heads of two value heads each, a head one wide: a row per
+        // head moves from `g · 2 + j` to `j · 2 + g`.
+        let heads = Heads {
+            key: 2,
+            value: 4,
+            dim: 1,
+        };
+        let up: Vec<f32> = (0..8).map(|v| v as f32).collect();
+        let (_, tiled) = heads.tile(Tile::Rows { qk: false }, vec![], up, 2, 0);
+        assert_eq!(tiled, [0., 1., 4., 5., 2., 3., 6., 7.]);
+        let down: Vec<f32> = (0..4).map(|v| v as f32).collect();
+        let (tiled, _) = heads.tile(Tile::Columns, down, vec![], 1, 4);
+        assert_eq!(tiled, [0., 2., 1., 3.]);
     }
 
     #[test]

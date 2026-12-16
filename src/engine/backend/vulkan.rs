@@ -755,6 +755,35 @@ impl<'a> BindSrc<'a> {
     }
 }
 
+/// Where the card leaves the column sums of an importance matrix until they
+/// are read back.
+#[derive(Default)]
+struct ImportanceSums {
+    /// Reused from one read to the next; only the last is being filled.
+    buffers: Vec<wgpu::Buffer>,
+    filled: usize,
+    /// Values taken in `buffers[filled]`.
+    used: usize,
+    slots: Vec<ImportanceSlot>,
+}
+
+/// One matmul's column sums.
+struct ImportanceSlot {
+    /// The address of the matmul's weights, as `engine::importance` knows
+    /// them.
+    weights: usize,
+    in_dim: usize,
+    out_dim: usize,
+    rows: usize,
+    buffer: usize,
+    /// In values.
+    offset: usize,
+}
+
+/// Values a buffer of [`ImportanceSums`] holds, unless one matmul has more
+/// columns.
+const IMPORTANCE_BUFFER_LEN: usize = 1 << 20;
+
 pub struct VulkanBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -946,6 +975,11 @@ pub struct VulkanBackend {
     /// chain's shape-only metas are the same buffers pass after pass. See
     /// [`Self::uniform_of`].
     uniform_values: Mutex<HashMap<Vec<u8>, wgpu::Buffer>>,
+    /// The squared inputs of the matmuls recorded since the last
+    /// [`Self::take_importance`], and the kernel that adds them up, built
+    /// when an importance matrix is first measured.
+    importance: Mutex<ImportanceSums>,
+    column_squares_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// The adapter's own description (the driver's GPU name string) — for
     /// the startup banner.
     pub adapter_name: String,
@@ -2763,6 +2797,39 @@ const WGPU_STRIPE_TOKENS: usize = 512;
 pub fn prefill_rows_capacity(n_tokens: usize) -> usize {
     let stripe = max_matmul_tokens_per_submission();
     n_tokens.div_ceil(stripe) * stripe
+}
+
+/// Whether a chain over `n_tokens` rows computes exactly those: one stripe,
+/// without padding. An importance matrix counts every row a chain reads.
+pub fn prefill_is_unpadded(n_tokens: usize) -> bool {
+    n_tokens <= max_matmul_tokens_per_submission()
+        && padded_stripe_len(n_tokens, n_tokens) == n_tokens
+}
+
+/// Counts a batch whose inputs the host has, when an importance matrix is
+/// being measured.
+fn record_host_inputs(ops: &[MatmulOp<'_>]) {
+    if crate::engine::importance::recording() {
+        for op in ops {
+            crate::engine::importance::record_matmul(op.w, op.x, op.n_tokens);
+        }
+    }
+}
+
+/// [`record_host_inputs`] for routed experts: the rows of `x` each group's
+/// expert reads, once for every projection.
+fn record_expert_inputs(ops: &[ExpertOp<'_>], x: &[f32], groups: &[(usize, Vec<usize>)]) {
+    if crate::engine::importance::recording() {
+        for op in ops {
+            crate::engine::importance::record_experts(
+                op.stack,
+                op.rows_per_expert,
+                op.first_row,
+                x,
+                groups,
+            );
+        }
+    }
 }
 
 /// The token width a prefill stripe is rounded **up** to, so that a whole
@@ -6572,6 +6639,8 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             uniform_arena: Mutex::new(ScratchArena::new()),
             const_uploads: Mutex::new(HashMap::new()),
             uniform_values: Mutex::new(HashMap::new()),
+            importance: Mutex::new(ImportanceSums::default()),
+            column_squares_pipeline: std::sync::OnceLock::new(),
             adapter_name,
             devices: device::capped(candidates),
             device_selection: selected,
@@ -7340,6 +7409,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         if widest > max_matmul_tokens_per_submission() {
             return self.matmul_batch_streamed_striped(ops);
         }
+        record_host_inputs(ops);
         if let Some(arena) = self
             .stream_arena
             .lock()
@@ -8142,6 +8212,9 @@ impl Backend for VulkanBackend {
             return CpuBackend.matmul(x, n_tokens, w);
         }
         if self.q4_k_mmvq && w.ggml_type() == crate::engine::quant::GGML_TYPE_Q4_K {
+            if crate::engine::importance::recording() {
+                crate::engine::importance::record_matmul(w, x, n_tokens);
+            }
             return self.matmul_mmvq(x, n_tokens, w);
         }
         self.matmul_batch(std::slice::from_ref(&op))
@@ -8176,6 +8249,7 @@ impl Backend for VulkanBackend {
                 .map(|op| CpuBackend.matmul(op.x, op.n_tokens, op.w))
                 .collect();
         }
+        record_host_inputs(ops);
         // **Mixed token counts are fine below the stripe threshold**, and
         // that is the case this exists for. Every op is resourced
         // independently — its own pipeline, its own `Meta`, its own workgroup
@@ -12608,6 +12682,8 @@ impl VulkanBackend {
             w.in_dim.is_multiple_of(256)
         };
         !MMQ_OFF_ON_THIS_THREAD.with(|c| c.get())
+            // A chain's input is added up where the float kernel binds it.
+            && !crate::engine::importance::recording()
             && row_fits
             && w.out_dim
                 .is_multiple_of(vulkan_shaders::MMQ_TILE_ROWS as usize)
@@ -13209,6 +13285,27 @@ impl VulkanBackend {
         if ops.is_empty() || groups.is_empty() {
             return ops.iter().map(|_| Vec::new()).collect();
         }
+        // The region holds one stack: a second one would be placed over the
+        // first before the card has read it.
+        if ops
+            .iter()
+            .any(|op| op.stack.cache_key() != ops[0].stack.cache_key())
+        {
+            return ops
+                .iter()
+                .flat_map(|op| {
+                    self.matmul_experts(
+                        x,
+                        n_tokens,
+                        in_dim,
+                        std::slice::from_ref(op),
+                        groups,
+                        prefetch,
+                    )
+                })
+                .collect();
+        }
+        record_expert_inputs(ops, x, groups);
         // No lease of its own: inside a layer's lease the scratch below is
         // recycled with the layer's, and outside one it is allocated and
         // dropped as every chain's is.
@@ -13387,6 +13484,7 @@ impl VulkanBackend {
                 scale: op.scale,
             })
             .collect();
+        record_expert_inputs(&gu_ops, x, groups);
         let (gu_kernels, gu_tables, gu_grids, total) = self.plan_expert_gemm(&gu_ops, groups);
         // The down projection reads the product's rows in group order, so
         // its lists are the identity ranges.
@@ -13561,6 +13659,17 @@ impl VulkanBackend {
                 1,
             );
             self.op_stamp(pass, "moe.activation");
+            if crate::engine::importance::recording() {
+                let start = down.stack.raw_bytes().as_ptr() as usize;
+                let expert_bytes = down.rows_per_expert * down.stack.row_bytes();
+                let mut first = 0;
+                for (expert, tokens) in groups {
+                    let weights = start + expert * expert_bytes;
+                    let rows = first..first + tokens.len();
+                    first = rows.end;
+                    self.record_column_squares(pass, weights, (n_ff, down.n_rows), (&h, 0), rows);
+                }
+            }
             self.record_mmq_quantize(pass, &quantize_h_bg, quantize_h_wg);
             self.op_stamp(pass, "moe.quantize");
         };
@@ -16072,6 +16181,145 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             .expect("base reduce kernel exists for every supported type")
     }
 
+    /// Records the column sums of the squared `rows` rows at `x_offset` of
+    /// `x`, the input of the matmul against `w` recorded next, when an
+    /// importance matrix is being measured ([`Self::take_importance`]).
+    fn record_importance(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        w: &QuantMatrix,
+        x: &wgpu::Buffer,
+        x_offset: u64,
+        rows: usize,
+    ) {
+        if crate::engine::importance::recording() {
+            let weights = w.raw_bytes().as_ptr() as usize;
+            let shape = (w.in_dim, w.out_dim);
+            self.record_column_squares(pass, weights, shape, (x, x_offset), 0..rows);
+        }
+    }
+
+    /// Records the sums of one matmul: `rows` of the input at an offset of
+    /// `x`, against the `[in, out]` `shape` weights at the address `weights`.
+    fn record_column_squares(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        weights: usize,
+        shape: (usize, usize),
+        x: (&wgpu::Buffer, u64),
+        rows: std::ops::Range<usize>,
+    ) {
+        if rows.is_empty() || !crate::engine::importance::collects(weights) {
+            return;
+        }
+        let (in_dim, out_dim) = shape;
+        let align = (self.device.limits().min_storage_buffer_offset_alignment as usize / 4).max(1);
+        let mut sums = self.importance.lock().unwrap_or_else(|p| p.into_inner());
+        let sums = &mut *sums;
+        if let Some(buffer) = sums.buffers.get(sums.filled)
+            && (sums.used + in_dim) as u64 * 4 > buffer.size()
+        {
+            sums.filled += 1;
+            sums.used = 0;
+        }
+        // The next buffer may be missing, or left from a narrower matmul.
+        if sums
+            .buffers
+            .get(sums.filled)
+            .is_none_or(|b| (in_dim as u64) * 4 > b.size())
+        {
+            sums.buffers.truncate(sums.filled);
+            sums.buffers
+                .push(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("orangu-server importance sums"),
+                    size: in_dim.max(IMPORTANCE_BUFFER_LEN) as u64 * 4,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }));
+        }
+        let pipeline = self.column_squares_pipeline.get_or_init(|| {
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("orangu-server column squares"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        vulkan_shaders::shader_source_column_squares().into(),
+                    ),
+                });
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("orangu-server column squares layout"),
+                    bind_group_layouts: &[Some(&self.elem3_bind_group_layout)],
+                    immediate_size: 0,
+                });
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("orangu-server column squares"),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        });
+        let meta = self.shared_elem_meta(
+            in_dim as u32,
+            rows.len() as u32,
+            f32::from_bits(rows.start as u32),
+        );
+        let bind_group = self.elem3_bind_group(
+            BindSrc::Slice(x.0, x.1, (rows.end * in_dim) as u64 * 4),
+            BindSrc::Slice(
+                &sums.buffers[sums.filled],
+                sums.used as u64 * 4,
+                in_dim as u64 * 4,
+            ),
+            &meta,
+        );
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups((in_dim as u32).div_ceil(64), 1, 1);
+        sums.slots.push(ImportanceSlot {
+            weights,
+            in_dim,
+            out_dim,
+            rows: rows.len(),
+            buffer: sums.filled,
+            offset: sums.used,
+        });
+        sums.used = (sums.used + in_dim).next_multiple_of(align);
+    }
+
+    /// Reads back what [`Self::record_importance`] had the card add up and
+    /// hands it to `engine::importance`. Every chain recorded has to be
+    /// submitted.
+    pub fn take_importance(&self) {
+        let mut sums = self.importance.lock().unwrap_or_else(|p| p.into_inner());
+        let slots = std::mem::take(&mut sums.slots);
+        for (n, of_buffer) in slots.chunk_by(|a, b| a.buffer == b.buffer).enumerate() {
+            let last = &of_buffer[of_buffer.len() - 1];
+            debug_assert_eq!(last.buffer, n);
+            let read = self.submit_and_readback(
+                self.new_encoder("orangu-server importance readback"),
+                &sums.buffers[last.buffer],
+                0,
+                last.offset + last.in_dim,
+            );
+            for slot in of_buffer {
+                crate::engine::importance::record_sums(
+                    slot.weights,
+                    slot.in_dim,
+                    slot.out_dim,
+                    &read[slot.offset..slot.offset + slot.in_dim],
+                    slot.rows as u64,
+                );
+            }
+        }
+        sums.filled = 0;
+        sums.used = 0;
+    }
+
     /// Records `w`'s matmul dispatch (`x -> y`, `n_tokens == 1`) into
     /// `pass`, using `entry`'s already-cached bind group/workgroup count.
     fn record_matmul(
@@ -16080,6 +16328,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         w: &QuantMatrix,
         entry: &CachedOpResources,
     ) {
+        self.record_importance(pass, w, &entry.x_buffer, entry.x_offset, entry.n_tokens);
         // Integer-dot MMVQ path (`ORANGU_Q4K_MMVQ`) when this op has it — the
         // q8 activation must already be quantized (`record_mmvq_quantize`, a
         // prior pass). Otherwise the float reduce/coop kernel.
@@ -16312,6 +16561,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         input_buf: &wgpu::Buffer,
         input_offset: u64,
     ) {
+        self.record_importance(pass, w, input_buf, input_offset, entry.n_tokens);
         // Same grid/kernel pairing as `record_matmul` — see
         // `CachedOpResources::n_tokens`.
         pass.set_pipeline(self.matmul_pipeline_for(w, entry.n_tokens));
@@ -19074,6 +19324,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             pass.dispatch_workgroups(wx, wy, wz);
             return;
         }
+        self.record_importance(pass, w, &entry.x_buffer, entry.x_offset, entry.n_tokens);
         // Not `record_matmul`: it takes the integer dot only under the
         // legacy `ORANGU_Q4K_MMVQ`, and this path decides for itself.
         pass.set_pipeline(self.matmul_pipeline_for(w, entry.n_tokens));

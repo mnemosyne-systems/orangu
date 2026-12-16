@@ -16,9 +16,15 @@ user-facing chapter is *Building a model*.
 | `corpus.rs` | Cloning, and the walk that decides what counts as training text. |
 | `wikipedia.rs` | Prose: which Wikimedia dump, and streaming article text out of it. |
 | `vocab.rs` | Byte-level BPE: training the merges, and encoding with them. |
-| `pack.rs` | Corpus text to a token stream on disk, and reading windows back. |
+| `pack.rs` | Corpus text to token streams on disk, in two or four bytes a token behind a header, where each source's tokens lie, the share of each held back for validation, how often each is drawn, and reading windows back. |
+| `similar.rs` | Which documents are nearly the same: MinHash signatures propose, the shingles themselves decide. |
+| `windows.rs` | Which window of the tokens each sequence trains on: every one once a pass, in an order computed from the seed; with weights, a ring of its own for each rate, which take turns. |
+| `pipeline.rs` | Writing a GGUF file's tensors at other types: reading, encoding and writing overlapped, a slab of rows at a time. |
 | `moe.rs` | The manifest's `moe` and `--moe`: which parts of a size's mixture of experts they change, and what is refused. |
 | `sizing.rs` | Sizes by their name: reading `35B-A4B`, the shape that has those counts, and what counts as active. |
+| `chat.rs` | The manifest's `conversations`: a JSONL line rendered with the chat template and split into what is read and what is learned. In a packed stream the top bit of an id marks a token not learned (`train::UNTRAINED`); its target is `train::IGNORED`, which the output head neither counts nor takes a gradient from. |
+| `lora.rs` | The manifest's `lora`: a pair beside each adapted projection, their gradients from the model's own (`dA = s·Bᵀ·dW`, `dB = s·dW·Aᵀ`), the change of `s·B·A` folded into the weights around each step, and the `peft` directory, with the delta rule's value heads in the checkpoint's order. |
+| `init.rs` | The manifest's `init`: a model file's shape from its metadata, its tensors checked against that shape and read as `f32`, and its tokenizer for packing. |
 | `state.rs` | The manifest's `state`: in memory or in files of the work directory, and what is refused. |
 | `model4.rs` | The two architectures, `qwen4exp` and `qwen35moe`: sizes, parameter layout, forward, backward. |
 | `model.rs` | What both are computed with: the processor's matrix products, attention, RMSNorm, and the activation cache with its memory reserve. |
@@ -28,17 +34,21 @@ user-facing chapter is *Building a model*.
 | `accel.rs` | Training's products on a GPU: the kernels, the staging buffers, the weights kept on the card, and whether the routed experts are divided with it. |
 | `npu.rs` | Training's products on a Rockchip NPU. |
 | `aligned.rs` | The cache-line-aligned `f32` buffer, the pools that hand freed buffers out again, and the buffers kept in files. |
+| `moments.rs` | AdamW's moments in BF16 or in a byte each, and the step over them. |
 | `train.rs` | AdamW, the schedule, the loop, the fold of a batch's gradients, and the checkpoint. |
-| `cotrain.rs` | A step's sequences spread over the gguf nodes of a `[workers]` channel. |
+| `cotrain.rs` | A step's sequences spread over the gguf nodes of a `[workers]` channel. `Wire` keeps the last step's parameters and their version, codes the change once a step for every node, and decides per link (`Coding`, from `ORANGU_GGUF_WIRE`) from the link's measured rate and the coding's; a node answers `open` with the version it holds, so one that missed a step, or an older node that answers with nothing, is sent floats. |
+| `wire.rs` | What co-training sends: a parameter change as the XOR of the bits, split into byte planes with the high two deflated, in blocks coded in parallel; a gradient as a bitmap of non-zero blocks and those blocks. Both are exact, negative zeros included. |
 | `stages.rs` | `ORANGU_GGUF_STAGES`: elapsed time by stage. |
 | `quant.rs` | Float encodings, block quantizations, and the per-tensor type rules. |
-| `auto.rs`, `speed.rs`, `choose.rs`, `kl.rs`, `optimize.rs` | `-q auto`: what each type costs a tensor in error, what it costs in time on this machine, the choice between them, the KL divergence that checks it, and the order it all runs in. |
+| `auto.rs`, `speed.rs`, `choose.rs`, `kl.rs`, `interval.rs`, `optimize.rs` | `-q auto`: what each type costs a tensor in error, what it costs in time on this machine, the choice between them, the KL divergence that checks it, how sure that is, and the order it all runs in. |
 | `write.rs` | The GGUF writer, shared with the library (`orangu::gguf_write`). |
 | `shards.rs` | Shard sets: model files split over several shards, and their metadata. |
-| `node.rs`, `jobs.rs`, `spread.rs` | `--worker`: a gguf node on a channel, the importance and perplexity chunks divided over the nodes, and quantization divided by rows. |
-| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs`, `gemma3.rs`, `qwen35.rs`, `qwen4.rs` (both with the multi-token-prediction head), `bailing.rs` and `whisper.rs` the architectures' tables, `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
+| `node.rs`, `jobs.rs`, `spread.rs` | `--worker`: a gguf node on a channel, the importance, perplexity and KL chunks divided over the nodes, and quantization divided by rows. |
+| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs`, `gemma3.rs`, `qwen35.rs`, `qwen4.rs` (both with the multi-token-prediction head), `glm.rs` (likewise), `bailing.rs`, `deepseek.rs`, `kimi.rs`, `minimax.rs`, `mistral4.rs`, `qwen3next.rs` and `whisper.rs` the architectures' tables, `engram.rs` what a DeepSeek V4.1 file's table lookup hashes with, `reference.rs` the tests that compare a converted tiny checkpoint with reference logits (`testdata/`), `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
 | `inspect.rs` | `--dump`, `--hash` and `--compare`. |
-| `imatrix.rs` | Importance matrices for `--imatrix` and `--calibration`: both file formats, measuring one (`orangu::engine::calibrate`, which runs the model through the library's engine on the CPU while `orangu::engine::importance` records every block matmul's inputs), finding or downloading a repository's matrix, checking it against the planned tensors, and the `quantize.imatrix.*` keys. The weighted encoders are `encode_weighted` in `src/quantize.rs`, and the lattice types' in `src/quantize_lattice.rs`. |
+| `place.rs` | Where a model is read: the card or the cores; each model on a thread and a device of its own. |
+| `eval.rs` | `--kl`: two files' predictions compared over a text, and the `quantize.eval.*` keys. |
+| `imatrix.rs` | Importance matrices for `--imatrix` and `--calibration`: both file formats, measuring one (`orangu::engine::calibrate`, which runs the model through the library's engine where `place.rs` puts it while `orangu::engine::importance` records every block matmul's inputs; on a card `VulkanBackend::record_importance` adds the squares up beside each matmul and they are read back once a chunk), finding or downloading a repository's matrix, checking it against the planned tensors, and the `quantize.imatrix.*` keys. The weighted encoders are `encode_weighted` in `src/quantize.rs`, and the lattice types' in `src/quantize_lattice.rs`. |
 | `shell.rs` | The bash/zsh/fish/PowerShell completion scripts `-s` prints. |
 
 Each stage's output is a file in the work directory, and each stage reads
@@ -291,7 +301,7 @@ Taking `Q4_K_M` on a dense model as the example:
 | Tensor | Type |
 |:---|:---|
 | any 1-D tensor and every norm | `F32`, in every file type |
-| `output.weight` | `Q6_K`; `Q5_K` in `IQ3_XXS` and the lattice types below it |
+| `output.weight` | `Q6_K`; `Q8_0` in a `Q8_0` file; `Q5_K` in `IQ3_XXS` and the lattice types below it |
 | `token_embd.weight` | the file's base type, or the output's type when there is no separate `output.weight` |
 | `attn_v` / `ffn_down` in an outer block, or every third one between | `Q6_K` |
 | everything else | `Q4_K` |
@@ -330,8 +340,9 @@ matrix has none, which is every matrix measured by running the model.
 
 ### The types that are refused
 
-`Ftype::parse` has two kinds of no. A round-number quantization (`Q8_0` and
-its family) is refused as a file type, naming the K-quant to use instead.
+`Ftype::parse` has two kinds of no. A round-number quantization other than
+`Q8_0` (`Q4_0`, `Q5_1` and their family) is refused as a file type, naming the
+format to use instead.
 Everything else it does not know is refused as unknown, with the list of
 what it does.
 
@@ -395,6 +406,31 @@ CPUs are, so a stage running on one thread while the others sit idle takes
 few of the samples and much of the time. Read the two together —
 the profiler says which code, the table says whether it is slow because it
 is *slow* or slow because it is *narrow*.
+
+A conversion of a GGUF file prints one line instead, for each file written:
+how long the reader, the encoder and the writer each worked, and how long the
+encoder waited for the other two. The three overlap, so they add up to more
+than the conversion. The reader and the encoder share the cores, and the
+reader's time includes waiting for them. The encoder waiting for the reader
+means the source's disk sets the pace; waiting for the writer, the output's.
+
+### Conversion in slabs
+
+`pipeline.rs` cuts each tensor into slabs of whole rows, 64 MiB of `f32` each.
+A thread decodes the next slab while the current one is encoded, and
+`gguf_write::write_with` writes the encoded pieces from a thread of its own.
+The queues between them are bounded, so a conversion holds a few slabs however
+large the largest tensor is, and what has been read of the source is dropped
+from the process's memory.
+
+Every type encodes a row on its own, so the bytes do not depend on where a
+tensor is cut. A row fitted to an importance matrix is told its place in the
+whole tensor, which decides the expert it belongs to.
+
+Two paths read whole tensors: a conversion divided over a channel's nodes,
+which times whole tensors to decide what to divide, and `-q auto`, which
+measures each tensor at several types before it writes. A Hugging Face
+checkpoint is read as its tensors are mapped and shares only the writer thread.
 
 ### Devices
 
@@ -469,6 +505,23 @@ library function whose rounding differs between systems.
 experts a token is not sent to, and no multi-token-prediction head.
 `inspect::counts` is the same over a file's tensors.
 
+## Moments in fewer bytes
+
+`moments.rs` keeps the moments as `bf16` or `8bit` in the same `Aligned` buffers,
+as bytes. The floats are stepped where they lie and never pass through it. The
+others go block by block: 64 values of both moments are read into `f32`, stepped,
+and written back. Blocks follow one another over the whole flat buffer whatever
+tensors they belong to, so weight decay is looked up by position.
+
+An `8bit` block is a shared exponent and a byte a value. The byte is the top of
+an `f32` with its exponent counted from the shared one, so coding is integer
+arithmetic on the float's bits. Of the second moment it holds the root. A root
+that is not zero is never coded as zero, because the step divides by it. Rounding
+to the nearest would lose an update smaller than half a byte's step every time,
+so the rounding takes a chance that is right on average: a hash of the step and
+the parameter's position, which keeps a run the same on any number of threads and
+after it is resumed.
+
 ## State in files
 
 The weights, the gradient and the two moments are each an `Aligned::state`. It
@@ -503,7 +556,9 @@ is a bad thing to find out about later.
 ## The checkpoint
 
 `ORANGUCK`, which architecture it holds, the step, the config, then the
-parameters and AdamW's two moments. It is written to a temporary file and renamed into
+parameters and AdamW's two moments. The top byte of a moment's count says how
+it is kept (`moments.rs`): zero for `f32`, so those are written like any other
+floats. The file is written to a temporary file and renamed into
 place, so an interrupted write cannot replace a complete checkpoint with
 half of one.
 

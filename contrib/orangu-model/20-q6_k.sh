@@ -16,8 +16,8 @@
 #
 # Stage 2: BF16 to Q6_K.
 #
-# The largest quantization worth writing: indistinguishable from BF16 on
-# anything you can measure, at under half the size. Quantizing always reads
+# Close to BF16 at under half the size. `q8_0` is closer still, at just over
+# half. Quantizing always reads
 # the BF16 file, never another quantization — rounding twice is worse than
 # rounding once from the original, and `orangu-gguf` refuses to do it.
 #

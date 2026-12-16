@@ -74,6 +74,7 @@ const PRE_TYPES: &[&str] = &[
     "tekken-num3",
     "bailingmoe2",
     "joyai-llm",
+    "kimi-k2",
     "glm4",
 ];
 

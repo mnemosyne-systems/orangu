@@ -2939,6 +2939,71 @@ fn the_indexed_expert_gemm_matches_the_per_expert_cpu_product() {
     }
 }
 
+/// Two projections whose weights are separate stacks, in a region with room
+/// for one of them: each reads its own weights, not the ones placed last.
+#[test]
+fn experts_of_two_stacks_share_a_region_that_holds_one() {
+    use crate::engine::backend::vulkan::ExpertOp;
+    use crate::engine::quant::GGML_TYPE_Q4_K;
+    let _gpu_lock = super::gpu_test_lock();
+    let Some(vulkan) = VulkanBackend::try_init() else {
+        return;
+    };
+    const IN_DIM: usize = 512;
+    const ROWS: usize = 128;
+    const N_EXPERT: usize = 4;
+    const N_TOKENS: usize = 160;
+    let mut seed = 0x57AC_0002_u64;
+    let blocks = N_EXPERT * ROWS * (IN_DIM / block_elems(GGML_TYPE_Q4_K));
+    let stacks: Vec<_> = (0..2)
+        .map(|_| {
+            let bytes: Vec<u8> = (0..blocks)
+                .flat_map(|_| build_block(GGML_TYPE_Q4_K, &mut seed))
+                .collect();
+            test_quant_matrix(&bytes, GGML_TYPE_Q4_K, IN_DIM, N_EXPERT * ROWS)
+        })
+        .collect();
+    let x: Vec<f32> = (0..N_TOKENS * IN_DIM)
+        .map(|_| (next_byte(&mut seed) as f32 - 128.0) / 64.0)
+        .collect();
+    let groups: Vec<(usize, Vec<usize>)> = (0..N_EXPERT)
+        .map(|e| (e, (e..N_TOKENS).step_by(N_EXPERT).collect()))
+        .collect();
+    let ops: Vec<ExpertOp<'_>> = stacks
+        .iter()
+        .map(|stack| ExpertOp {
+            stack,
+            rows_per_expert: ROWS,
+            first_row: 0,
+            n_rows: ROWS,
+            scale: None,
+        })
+        .collect();
+    if !vulkan.serves_experts(&ops) {
+        return;
+    }
+    vulkan.reserve_stream_region(stacks[0].raw_bytes().len() as u64);
+    let got = vulkan.matmul_experts(&x, N_TOKENS, IN_DIM, &ops, &groups, &[]);
+    assert_eq!(got.len(), 2);
+    for (op, per_group) in ops.iter().zip(&got) {
+        for ((expert, tokens), result) in groups.iter().zip(per_group) {
+            let rows: Vec<f32> = tokens
+                .iter()
+                .flat_map(|t| &x[t * IN_DIM..(t + 1) * IN_DIM])
+                .copied()
+                .collect();
+            let w = op.stack.rows(expert * ROWS, ROWS);
+            let want = CpuBackend.matmul_dequant(&rows, tokens.len(), &w);
+            for (result, want) in result.chunks(ROWS).zip(want.chunks(ROWS)) {
+                let mag = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+                for (a, b) in result.iter().zip(want) {
+                    assert!((a - b).abs() / mag <= 2e-2, "expert {expert}: {a} vs {b}");
+                }
+            }
+        }
+    }
+}
+
 /// The grouped expert GEMM on a real layer's stacks, phase by phase: the
 /// first call uploads the stack, the second finds it resident, so the
 /// difference is the upload and the second call is quantize + GEMM +

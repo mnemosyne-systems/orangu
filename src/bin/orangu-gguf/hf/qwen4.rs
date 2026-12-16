@@ -46,7 +46,8 @@ use serde_json::Value;
 
 use super::qwen35::{ATTENTION, Heads, LINEAR, SHARED};
 use super::{
-    Conversion, Mapped, Source, Transform, check_all_read, find, find_usize, require_usize,
+    Conversion, Mapped, Source, Transform, check_all_read, find, find_usize, integers,
+    require_usize,
 };
 
 /// Checkpoint prefix of the part another file carries.
@@ -69,22 +70,6 @@ const PLE: [(&str, &str); 6] = [
     ("ple.norm_conv.weight", "ple_norm_conv.weight"),
     ("ple.conv1d.weight", "ple_conv1d.weight"),
 ];
-
-/// A checkpoint's int64 tensor, exactly.
-fn integers(weights: &SafeTensorsSet, name: &str) -> Result<Vec<i64>> {
-    match weights.info(name) {
-        Some((_, "I64")) => {}
-        Some((_, other)) => bail!("{name} is {other}, expected I64"),
-        None => bail!("the checkpoint has no {name}"),
-    }
-    Ok(weights
-        .bytes(name)?
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| i64::from_le_bytes(*b))
-        .collect())
-}
 
 pub fn plan(
     hf: &str,
@@ -521,7 +506,7 @@ mod tests {
         let shards = std::path::PathBuf::from(std::env::var("ORANGU_QWEN4_GGUF").unwrap());
         let weights = SafeTensorsSet::open_dir(&stub).unwrap();
         let config = super::super::read_config(&stub).unwrap();
-        let conversion = super::super::plan(&config, &weights, false).unwrap();
+        let conversion = super::super::plan(&config, &weights, &stub, false).unwrap();
 
         let mut ours: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for m in &conversion.tensors {

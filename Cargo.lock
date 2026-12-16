@@ -4966,6 +4966,7 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-zig",
  "ttf-parser",
+ "unicode-normalization",
  "unicode-width",
  "uuid",
  "walkdir",

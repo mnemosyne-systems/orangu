@@ -13,8 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Measuring an importance matrix: a calibration text is run through a model
-//! on the host, chunk by chunk, and what `engine::importance` collected is
+//! Measuring an importance matrix: a calibration text is run through a model,
+//! chunk by chunk, and what `engine::importance` collected is
 //! written in the GGUF importance-matrix format.
 //!
 //! The text is tokenized once and cut into fixed chunks; each chunk runs
@@ -22,7 +22,16 @@
 //! place when the model takes one, and a leftover shorter than a chunk is
 //! not run.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        mpsc::{Sender, channel},
+    },
+    thread::JoinHandle,
+    time::Instant,
+};
 
 use crate::gguf::{GgufFile, GgufValue};
 use crate::gguf_write::{self, TensorPlan};
@@ -50,7 +59,7 @@ pub fn run(
     chunks: Option<usize>,
 ) -> Result<()> {
     let parts = text_chunks(model_path, text, chunk, chunks)?;
-    let measurer = Measurer::open(model_path, chunk)?;
+    let measurer = Measurer::open(model_path, chunk, |_| Ok(Arc::new(CpuBackend)))?;
     let total = parts.len();
     let started = Instant::now();
     let mut stats = BTreeMap::new();
@@ -70,7 +79,7 @@ pub fn run(
             left
         );
     }
-    finish(output, &stats, text, total, chunk)
+    finish(output, &stats, text, total, chunk, None)
 }
 
 /// The whole `chunk`-token chunks of `text` as `model_path` tokenizes it,
@@ -119,33 +128,90 @@ pub fn text_chunks(
         .collect())
 }
 
-/// A model loaded to measure chunks of a calibration text, on the host.
+/// The metadata key naming the device a matrix was measured on; a matrix
+/// without it was measured on the cores.
+pub const DEVICE_KEY: &str = "imatrix.device";
+
+/// A model loaded to measure chunks of a calibration text.
+///
+/// It runs on a thread of its own: the engine keeps a device's scratch
+/// buffers by thread, and another model of this process may have another
+/// device.
 pub struct Measurer {
-    model: Arc<dyn engine::arch::ModelForward>,
-    chunk: usize,
+    chunks: Option<Sender<Job>>,
+    runner: Option<JoinHandle<()>>,
 }
 
+type Stats = BTreeMap<String, Entry>;
+type Job = (Vec<u32>, Sender<Result<Stats>>);
+
 impl Measurer {
-    pub fn open(model_path: &Path, chunk: usize) -> Result<Self> {
+    /// Loads `model_path` on the backend `place` gives it. On a card a chunk
+    /// has to be one `backend::vulkan::prefill_is_unpadded` accepts.
+    pub fn open(
+        model_path: &Path,
+        chunk: usize,
+        place: impl FnOnce(&LoadedModel) -> Result<Arc<dyn Backend>>,
+    ) -> Result<Self> {
         let loaded = LoadedModel::open(model_path)
             .with_context(|| format!("loading {}", model_path.display()))?;
         importance::enable(&loaded);
-        let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
+        let backend = place(&loaded)?;
         let model = crate::engine::build::model(&loaded, &backend)?;
         // Whatever an earlier model of this process left is not this one's.
         importance::take();
-        Ok(Self { model, chunk })
+        let (chunks, jobs) = channel::<Job>();
+        let runner = std::thread::spawn(move || {
+            for (part, answer) in jobs {
+                // Nobody waiting for an answer is no reason to stop.
+                let _ = answer.send(measure(&*model, &*backend, chunk, &part));
+            }
+        });
+        Ok(Self {
+            chunks: Some(chunks),
+            runner: Some(runner),
+        })
     }
 
     /// One chunk's accumulators, measured from nothing in a fresh cache.
-    pub fn measure(&self, part: &[u32]) -> Result<BTreeMap<String, Entry>> {
-        let mut cache = engine::arch::ModelForward::new_kv_cache(self.model.as_ref(), self.chunk);
-        {
-            let _recording = Recording::start();
-            self.model.forward(&mut cache, part, 0, 0)?;
+    pub fn measure(&self, part: &[u32]) -> Result<Stats> {
+        let (answer, stats) = channel();
+        // A runner that is gone shows as an answer that never comes.
+        if let Some(chunks) = &self.chunks {
+            let _ = chunks.send((part.to_vec(), answer));
         }
-        Ok(importance::take())
+        stats
+            .recv()
+            .context("running the model stopped; the reason is above")?
     }
+}
+
+impl Drop for Measurer {
+    /// The device's memory is free once this returns.
+    fn drop(&mut self) {
+        self.chunks = None;
+        if let Some(runner) = self.runner.take() {
+            let _ = runner.join();
+        }
+    }
+}
+
+fn measure(
+    model: &dyn engine::arch::ModelForward,
+    backend: &dyn Backend,
+    chunk: usize,
+    part: &[u32],
+) -> Result<Stats> {
+    let mut cache = model.new_kv_cache(chunk);
+    let ran = {
+        let _recording = Recording::start();
+        model.forward(&mut cache, part, 0, 0)
+    };
+    if let Some(card) = backend.as_wgpu() {
+        card.take_importance();
+    }
+    let stats = importance::take();
+    ran.map(|_| stats)
 }
 
 /// Adds one chunk's accumulators into `total`. Folding chunks in the same
@@ -169,13 +235,15 @@ pub fn fold(total: &mut BTreeMap<String, Entry>, chunk: BTreeMap<String, Entry>)
     }
 }
 
-/// Reports what `stats` covers and writes it to `output`.
+/// Reports what `stats` covers and writes it to `output`, naming the device
+/// `on` it was measured on when that is not the cores.
 pub fn finish(
     output: &Path,
     stats: &BTreeMap<String, Entry>,
     text: &Path,
     chunks: usize,
     chunk: usize,
+    on: Option<&str>,
 ) -> Result<()> {
     let (_, unattributed) = importance::snapshot();
     let expected = importance::collectable();
@@ -201,7 +269,7 @@ pub fn finish(
         || text.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    write(output, stats, &dataset, chunks as u32, chunk as u32)
+    write(output, stats, &dataset, chunks as u32, chunk as u32, on)
 }
 
 fn list(names: &[&String]) -> String {
@@ -239,8 +307,9 @@ pub fn write(
     dataset: &str,
     chunks: u32,
     chunk_size: u32,
+    on: Option<&str>,
 ) -> Result<()> {
-    let metadata = vec![
+    let mut metadata = vec![
         (
             "general.type".to_string(),
             GgufValue::String("imatrix".into()),
@@ -252,6 +321,9 @@ pub fn write(
         ("imatrix.chunk_count".to_string(), GgufValue::U32(chunks)),
         ("imatrix.chunk_size".to_string(), GgufValue::U32(chunk_size)),
     ];
+    if let Some(on) = on {
+        metadata.push((DEVICE_KEY.to_string(), GgufValue::String(on.into())));
+    }
     let mut plans = Vec::with_capacity(stats.len() * 2);
     for (name, entry) in stats {
         let matrices = entry.counts.len() as u64;
@@ -294,4 +366,46 @@ pub fn write(
     )
     .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::backend::VulkanBackend;
+
+    /// The card counts the same rows for every weight as the cores do, and
+    /// adds up the same squares to the rounding of the two devices' kernels:
+    /// the repository's smoke model, one chunk. On the GPU, so ignored by
+    /// default: `cargo test --lib card_measures -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_card_measures_what_the_cores_measure() {
+        let Some(card) = VulkanBackend::try_init() else {
+            println!("no Vulkan device; nothing to check");
+            return;
+        };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("contrib/orangu-model/smoke/orangu-code-smoke-Q4_K_M.gguf");
+        let part: Vec<u32> = (0..512u32).map(|i| 100 + (i * 37) % 2000).collect();
+        let on = |backend: Arc<dyn Backend>| {
+            let measurer = Measurer::open(&path, part.len(), |_| Ok(backend)).unwrap();
+            // Twice: the second chunk reuses the first one's buffers.
+            measurer.measure(&part).unwrap();
+            measurer.measure(&part).unwrap()
+        };
+        let cores = on(Arc::new(CpuBackend));
+        let card = on(Arc::new(card));
+        assert!(!cores.is_empty());
+        assert_eq!(
+            cores.keys().collect::<Vec<_>>(),
+            card.keys().collect::<Vec<_>>()
+        );
+        for (name, a) in &cores {
+            let b = &card[name];
+            assert_eq!(a.counts, b.counts, "{name}");
+            let apart: f64 = a.sums.iter().zip(&b.sums).map(|(x, y)| (x - y).abs()).sum();
+            let error = apart / a.sums.iter().sum::<f64>();
+            assert!(error < 0.1, "{name}: {error}");
+        }
+    }
 }

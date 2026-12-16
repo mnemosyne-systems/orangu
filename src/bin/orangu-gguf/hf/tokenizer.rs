@@ -68,6 +68,89 @@ pub enum Style<'a> {
     /// `tokenizer.ggml.model = "llama"` with each piece's own score and
     /// kind: the reader segments by score, so no merges are written.
     SentencePiece,
+    /// A list of byte strings and their ranks (`tiktoken.model`), written as
+    /// [`Style::ByteLevel`] is. Its split is in the checkpoint's code rather
+    /// than its files, so the architecture names it.
+    Tiktoken { pre: &'static str },
+    /// [`Style::ByteLevel`], where the split is the one of `split` in
+    /// [`PRE_TOKENIZERS`] and the reader knows this family's use of it as
+    /// `pre`. `special` gives special-token keys the text of their token.
+    Family {
+        split: &'static str,
+        pre: &'static str,
+        special: &'static [(&'static str, &'static str)],
+    },
+}
+
+/// How many ids past its ranks a [`Style::Tiktoken`] vocabulary sets aside
+/// for special tokens, the ones its configuration does not name included.
+const TIKTOKEN_SPECIALS: u64 = 256;
+
+/// `tiktoken.model` in the form of a `tokenizer.json`: the ranks as a
+/// byte-level vocabulary, the merge each longer token is made by, and the
+/// special tokens after them.
+fn tiktoken(path: &Path, tokenizer_config: &Value) -> Result<Value> {
+    use base64::Engine;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut tokens: Vec<(Vec<u8>, u32)> = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let parsed = line.split_once(' ').and_then(|(token, rank)| {
+            let token = base64::engine::general_purpose::STANDARD
+                .decode(token)
+                .ok()?;
+            Some((token, rank.trim().parse::<u32>().ok()?))
+        });
+        tokens.push(parsed.ok_or_else(|| anyhow!("{line:?} is not a token and its rank"))?);
+    }
+    tokens.sort_by_key(|(_, rank)| *rank);
+    let ranks: HashMap<&[u8], u32> = tokens.iter().map(|(t, r)| (t.as_slice(), *r)).collect();
+    let alphabet = orangu::engine::tokenizer::byte_to_unicode_table();
+    let spelled =
+        |bytes: &[u8]| -> String { bytes.iter().map(|&b| alphabet[b as usize]).collect() };
+    let mut vocab = serde_json::Map::new();
+    let mut merges = Vec::new();
+    for (token, rank) in &tokens {
+        vocab.insert(spelled(token), Value::from(*rank));
+        if let Some(at) = last_merge(&ranks, token, *rank) {
+            merges.push(Value::from(format!(
+                "{} {}",
+                spelled(&token[..at]),
+                spelled(&token[at..])
+            )));
+        }
+    }
+    let first = tokens.last().map_or(0, |(_, rank)| u64::from(*rank) + 1);
+    let added: Vec<Value> = (first..first + TIKTOKEN_SPECIALS)
+        .map(|id| {
+            let named =
+                tokenizer_config["added_tokens_decoder"][id.to_string()]["content"].as_str();
+            let content = named.map_or_else(|| format!("<|reserved_token_{id}|>"), str::to_string);
+            serde_json::json!({"id": id, "content": content, "special": true})
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+        "added_tokens": added,
+    }))
+}
+
+/// Where the merge that makes `token`, of rank `rank`, joins its two halves:
+/// what is left when its bytes are merged by every lower rank. `None` for a
+/// token no merge makes.
+fn last_merge(ranks: &HashMap<&[u8], u32>, token: &[u8], rank: u32) -> Option<usize> {
+    // Where each part starts, and the end of the last.
+    let mut cuts: Vec<usize> = (0..=token.len()).collect();
+    while cuts.len() > 3 {
+        let (at, _) = cuts
+            .windows(3)
+            .enumerate()
+            .filter_map(|(i, w)| Some((i, *ranks.get(&token[w[0]..w[2]])?)))
+            .filter(|&(_, r)| r < rank)
+            .min_by_key(|&(i, r)| (r, i))?;
+        cuts.remove(at + 1);
+    }
+    (cuts.len() == 3).then(|| cuts[1])
 }
 
 /// One piece of a SentencePiece model.
@@ -282,14 +365,32 @@ const PRE_TOKENIZERS: &[(&str, &[StepSpec])] = &[
         &[StepSpec::Split(TEKKEN_REGEX), StepSpec::ByteLevel(false)],
     ),
     (
+        "tekken-num3",
+        &[
+            StepSpec::Split(TEKKEN_NUM3_REGEX),
+            StepSpec::ByteLevel(false),
+        ],
+    ),
+    (
         "bailingmoe2",
         &[StepSpec::Split(BAILING_REGEX), StepSpec::ByteLevel(false)],
+    ),
+    (
+        "joyai-llm",
+        &[
+            StepSpec::Split(r"\p{N}{1,3}"),
+            StepSpec::Split("[一-龥\u{3040}-ゟ゠-ヿ]+"),
+            StepSpec::Split(DEEPSEEK_REGEX),
+            StepSpec::ByteLevel(false),
+        ],
     ),
 ];
 
 const GPT4O_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const DEEPSEEK_REGEX: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
 const BAILING_REGEX: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+";
 const TEKKEN_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const TEKKEN_NUM3_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const LLAMA3_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -391,9 +492,12 @@ pub fn metadata(
     vocab_size: usize,
     style: Style<'_>,
 ) -> Result<Vec<(String, GgufValue)>> {
-    let tokenizer = read_json(&dir.join("tokenizer.json"))?
-        .ok_or_else(|| anyhow!("{} has no tokenizer.json", dir.display()))?;
     let tokenizer_config = read_json(&dir.join("tokenizer_config.json"))?.unwrap_or(Value::Null);
+    let tokenizer = match style {
+        Style::Tiktoken { .. } => tiktoken(&dir.join("tiktoken.model"), &tokenizer_config)?,
+        _ => read_json(&dir.join("tokenizer.json"))?
+            .ok_or_else(|| anyhow!("{} has no tokenizer.json", dir.display()))?,
+    };
     let model = &tokenizer["model"];
     let spm = matches!(style, Style::SentencePiece);
     if !spm && model["type"].as_str() != Some("BPE") {
@@ -404,7 +508,7 @@ pub fn metadata(
     }
     let byte_fallback = model["byte_fallback"].as_bool().unwrap_or(false);
     match style {
-        Style::ByteLevel if byte_fallback => {
+        Style::ByteLevel | Style::Family { .. } if byte_fallback => {
             bail!("this tokenizer falls back to byte tokens, which this architecture does not read")
         }
         Style::ByteFallback { .. } if !byte_fallback => {
@@ -561,6 +665,11 @@ pub fn metadata(
         Style::ByteLevel => Some(pre_name(&tokenizer["pre_tokenizer"])?),
         Style::ByteFallback { .. } => None,
         Style::SentencePiece => Some("default"),
+        Style::Tiktoken { pre } => Some(pre),
+        Style::Family { split, pre, .. } => match pre_name(&tokenizer["pre_tokenizer"])? {
+            found if found == split => Some(pre),
+            found => bail!("this tokenizer splits text as {found}, not as {split}"),
+        },
     };
 
     // Special tokens and whether they are added.
@@ -681,7 +790,7 @@ pub fn metadata(
     }
 
     let model_name = match style {
-        Style::ByteLevel => "gpt2",
+        Style::ByteLevel | Style::Tiktoken { .. } | Style::Family { .. } => "gpt2",
         Style::ByteFallback { model, .. } => model,
         Style::SentencePiece => "llama",
     };
@@ -733,6 +842,12 @@ pub fn metadata(
             format!("tokenizer.ggml.add_{kind}_token"),
             GgufValue::Bool(value),
         ));
+    }
+    if let Style::Family { special, .. } = style {
+        for (key, text) in special {
+            let id = content_id(text).ok_or_else(|| anyhow!("the tokenizer has no {text}"))?;
+            set(&mut out, key, GgufValue::U32(id));
+        }
     }
     if let Some(prefix) = tokenizer_config["add_prefix_space"].as_bool() {
         out.push((
@@ -797,6 +912,40 @@ mod tests {
         let mut out = vec![0x0a, body.len() as u8];
         out.extend(body);
         out
+    }
+
+    /// A list of ranks becomes the vocabulary, each longer token the merge
+    /// that makes it, and the ids after the ranks special tokens.
+    #[test]
+    fn ranks_become_a_vocabulary_its_merges_and_the_special_tokens() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let mut tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        // "abcd" is made of "ab" and "cd", the lower ranks, not "abc" and "d".
+        for token in ["ab", "cd", "abc", " ab", "abcd"] {
+            tokens.push(token.as_bytes().to_vec());
+        }
+        let engine = base64::engine::general_purpose::STANDARD;
+        let lines: Vec<String> = tokens
+            .iter()
+            .enumerate()
+            .map(|(rank, token)| format!("{} {rank}", engine.encode(token)))
+            .collect();
+        let path = dir.path().join("tiktoken.model");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let config = serde_json::json!({"added_tokens_decoder": {"262": {"content": "[EOS]"}}});
+        let tokenizer = tiktoken(&path, &config).unwrap();
+        assert_eq!(tokenizer["model"]["vocab"]["\u{120}ab"], 259);
+        assert_eq!(
+            tokenizer["model"]["merges"],
+            serde_json::json!(["a b", "c d", "ab c", "\u{120} ab", "ab cd"])
+        );
+        let added = tokenizer["added_tokens"].as_array().unwrap();
+        assert_eq!(added.len(), 256);
+        assert_eq!(added[0]["content"], "<|reserved_token_261|>");
+        assert_eq!(added[1]["content"], "[EOS]");
+        std::fs::write(&path, "YQ==").unwrap();
+        assert!(tiktoken(&path, &config).is_err());
     }
 
     #[test]

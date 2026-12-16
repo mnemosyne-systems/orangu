@@ -1507,6 +1507,28 @@ impl ExpertQuantMatrix {
     /// stride is where the *next* expert starts and would fold any padding
     /// between them into a figure meant to be comparable against bytes a
     /// batch-union implementation would move.
+    /// Expert `e` as a matrix of its own, reading the same bytes.
+    pub fn expert(&self, e: usize) -> QuantMatrix {
+        assert!(e < self.n_expert, "{}: no expert {e}", self.name);
+        QuantMatrix {
+            bytes: self.bytes.clone(),
+            ggml_type: self.ggml_type,
+            start: self.start + e * self.expert_stride,
+            row_bytes: self.row_bytes,
+            in_dim: self.in_dim,
+            out_dim: self.out_dim,
+            device: 0,
+            layer: block_index(&self.name)
+                .and_then(|l| u32::try_from(l).ok())
+                .unwrap_or(NO_LAYER),
+        }
+    }
+
+    /// Every expert's bytes, in order.
+    pub fn all_bytes(&self) -> &[u8] {
+        &self.bytes[self.start..self.start + self.expert_stride * self.n_expert]
+    }
+
     pub fn expert_bytes(&self) -> u64 {
         (self.row_bytes * self.out_dim) as u64
     }
@@ -2670,13 +2692,17 @@ fn metadata_u64(gguf: &GgufFile, key: &str) -> Option<u64> {
         .and_then(|(_, v)| v.as_u64())
 }
 
-/// [`metadata_u64`], or an array's first element.
+/// [`metadata_u64`], or an array's first element that is not zero: a layer
+/// that does not attend says so with a zero of its own.
 fn metadata_u64_or_first(gguf: &GgufFile, key: &str) -> Option<u64> {
     gguf.metadata
         .iter()
         .find(|(k, _)| k == key)
         .and_then(|(_, v)| match v {
-            GgufValue::Array(items) => items.first().and_then(GgufValue::as_u64),
+            GgufValue::Array(items) => {
+                let mut values = items.iter().filter_map(GgufValue::as_u64);
+                values.find(|&v| v != 0)
+            }
             v => v.as_u64(),
         })
 }
@@ -2699,8 +2725,8 @@ fn required_u64(gguf: &GgufFile, architecture: &str, suffix: &str) -> Result<u64
 fn read_model_config(gguf: &GgufFile, architecture: &str) -> Result<ModelConfig> {
     let n_embd = required_u64(gguf, architecture, "embedding_length")? as usize;
     let n_layer = required_u64(gguf, architecture, "block_count")? as usize;
-    // A per-layer array (`inkling2`) reads as its first layer's value, as
-    // upstream's `n_head()` does; the architecture reads the rest itself.
+    // A per-layer array reads as the value of its first layer that has any;
+    // the architecture reads the rest itself.
     let n_head = metadata_u64_or_first(gguf, &format!("{architecture}.attention.head_count"))
         .ok_or_else(|| anyhow!("GGUF file is missing {architecture}.attention.head_count"))?
         as usize;

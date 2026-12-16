@@ -26,16 +26,17 @@
 //! - **The gradient is clipped by its global norm**, across every tensor at
 //!   once, not per tensor. Per-tensor clipping changes the *direction* of
 //!   the step, not just its length.
-//! - **The last slice of the token stream is never trained on.** It is the
-//!   validation set, and a validation loss measured on trained tokens
-//!   measures nothing.
+//! - **A share of every source is never trained on.** It is the validation
+//!   set, a stream of its own ([`crate::pack`]): a validation loss measured
+//!   on trained tokens measures nothing, and one measured on a single source
+//!   says nothing about the others.
 
 use crate::stages::{self, Stage, time};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -47,13 +48,13 @@ use std::{
 };
 
 use crate::aligned::Aligned;
-use crate::model::{Rng, TensorSpec};
-use crate::pack::Tokens;
+use crate::model::TensorSpec;
+use crate::moments::{self, Moments};
+use crate::pack::{Group, Tokens, Validation};
+use crate::windows::{Cursor, Windows};
 
-/// The share of the token stream held back for validation.
-const VALIDATION_SHARE: f64 = 0.01;
-/// Sequences a validation pass measures. Enough to be stable, few enough
-/// that it is not the run's main cost.
+/// Sequences a validation pass measures of each group. Enough to be stable,
+/// few enough that it is not the run's main cost.
 const VALIDATION_SEQUENCES: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -71,10 +72,45 @@ pub struct Options {
     pub log_every: u64,
     pub eval_every: u64,
     pub checkpoint_every: u64,
+    /// Whether the weights are measured before the first step too: a model
+    /// that starts from a file has a loss worth knowing there.
+    pub validate_first: bool,
+}
+
+/// The bit of a packed id that marks a token not to be learned: the prompt
+/// of a conversation, for one. No vocabulary comes near it.
+pub const UNTRAINED: u32 = 1 << 31;
+
+/// A target no loss is taken on.
+pub const IGNORED: u32 = u32::MAX;
+
+/// A window's first `sequence` ids as inputs, and the ids after each as the
+/// targets, where those marked [`UNTRAINED`] are [`IGNORED`]. Borrowed when
+/// nothing is marked.
+pub fn inputs_and_targets(
+    window: &[u32],
+    sequence: usize,
+) -> (std::borrow::Cow<'_, [u32]>, std::borrow::Cow<'_, [u32]>) {
+    use std::borrow::Cow;
+    let (inputs, targets) = (&window[..sequence], &window[1..=sequence]);
+    if !window.iter().any(|&id| id & UNTRAINED != 0) {
+        return (Cow::Borrowed(inputs), Cow::Borrowed(targets));
+    }
+    (
+        Cow::Owned(inputs.iter().map(|&id| id & !UNTRAINED).collect()),
+        Cow::Owned(
+            targets
+                .iter()
+                .map(|&id| if id & UNTRAINED != 0 { IGNORED } else { id })
+                .collect(),
+        ),
+    )
 }
 
 /// AdamW's per-parameter moments, and the step count they are corrected by.
 pub struct Optimizer {
+    /// How the two below are kept: as floats, or as bytes in their place.
+    kept: Moments,
     first: Aligned,
     second: Aligned,
     pub step: u64,
@@ -86,17 +122,19 @@ pub struct Optimizer {
 impl Optimizer {
     #[cfg(test)]
     pub fn new(parameters: usize) -> Self {
-        Optimizer::create(parameters).expect("memory for the moments")
+        Optimizer::create(parameters, Moments::F32).expect("memory for the moments")
     }
 
     /// A run's first step: both moments zero, where the run's state is kept.
-    pub fn create(parameters: usize) -> Result<Self> {
-        let moments = || Aligned::state(parameters, Aligned::resident);
-        Ok(Optimizer::resumed(moments()?, moments()?, 0))
+    pub fn create(parameters: usize, kept: Moments) -> Result<Self> {
+        let floats = kept.bytes(parameters).div_ceil(4);
+        let moments = || Aligned::state(floats, Aligned::resident);
+        Ok(Optimizer::resumed(kept, moments()?, moments()?, 0))
     }
 
-    fn resumed(first: Aligned, second: Aligned, step: u64) -> Self {
+    fn resumed(kept: Moments, first: Aligned, second: Aligned, step: u64) -> Self {
         Optimizer {
+            kept,
             first,
             second,
             step,
@@ -109,7 +147,6 @@ impl Optimizer {
         }
     }
 
-    /// The global L2 norm of the gradient.
     /// The global gradient norm, summed in a fixed order.
     ///
     /// `par_iter().sum()` folds in whatever order the work happened to
@@ -142,6 +179,9 @@ impl Optimizer {
         scale: f32,
     ) {
         self.step += 1;
+        if self.kept != Moments::F32 {
+            return self.apply_packed(params, grads, specs, lr, weight_decay, scale);
+        }
         let correction1 = 1.0 - self.beta1.powi(self.step as i32);
         let correction2 = 1.0 - self.beta2.powi(self.step as i32);
         let (beta1, beta2, eps) = (self.beta1, self.beta2, self.eps);
@@ -181,7 +221,66 @@ impl Optimizer {
     }
 }
 
+impl Optimizer {
+    /// [`Optimizer::apply`] over moments that are not floats. Blocks of them
+    /// follow one another whatever tensors they belong to.
+    fn apply_packed(
+        &mut self,
+        params: &mut [f32],
+        grads: &[f32],
+        specs: &[TensorSpec],
+        lr: f32,
+        weight_decay: f32,
+        scale: f32,
+    ) {
+        let mut decay: Vec<(usize, f32)> = specs
+            .iter()
+            .map(|spec| {
+                let decay = if spec.is_matrix() { weight_decay } else { 0.0 };
+                (spec.offset, decay)
+            })
+            .collect();
+        decay.sort_by_key(|&(from, _)| from);
+        let step = moments::Step {
+            step: self.step,
+            beta1: self.beta1,
+            beta2: self.beta2,
+            eps: self.eps,
+            lr,
+            scale,
+            decay: &decay,
+        };
+        let (kept, total) = (self.kept, params.len());
+        let window = if crate::aligned::on_disk() {
+            STATE_WINDOW
+        } else {
+            total.next_multiple_of(STATE_WINDOW)
+        };
+        for at in (0..total).step_by(window.max(1)) {
+            let end = total.min(at + window);
+            let next = end..total.min(end + window);
+            crate::aligned::will_need(&params[next.clone()]);
+            crate::aligned::will_need(&grads[next.clone()]);
+            for state in [&self.first, &self.second] {
+                let floats = kept.bytes(next.start) / 4..kept.bytes(next.end).div_ceil(4);
+                crate::aligned::will_need(&state[floats]);
+            }
+            let bytes = kept.bytes(at)..kept.bytes(end);
+            moments::apply(
+                kept,
+                &step,
+                at,
+                &mut params[at..end],
+                &grads[at..end],
+                &mut bytemuck::cast_slice_mut(&mut self.first)[bytes.clone()],
+                &mut bytemuck::cast_slice_mut(&mut self.second)[bytes],
+            );
+        }
+    }
+}
+
 /// Floats of each part of the state worked on at once where it is in files.
+/// A whole number of the moments' blocks.
 const STATE_WINDOW: usize = 1 << 24;
 
 /// The learning rate at `step`: linear warmup, then a cosine decay to a
@@ -384,7 +483,8 @@ pub(crate) fn batch_gradient<N: Network>(
                 .par_iter_mut()
                 .zip(group.par_iter())
                 .map(|(target, window)| {
-                    let loss = model.pass(&window[..sequence], &window[1..], Some(&mut **target));
+                    let (inputs, targets) = inputs_and_targets(window, sequence);
+                    let loss = model.pass(&inputs, &targets, Some(&mut **target));
                     counted();
                     loss
                 })
@@ -499,17 +599,13 @@ fn block_gradient<N: Network>(
                                 prefault(buffer, b);
                             }
                         }
-                        let loss = model.pass_blocks(
-                            &window[..sequence],
-                            &window[1..],
-                            buffer,
-                            &|b, own| {
-                                if ahead > 0 && b >= ahead {
-                                    prefault(own, b - ahead);
-                                }
-                                fold.block_done(k, b, own)
-                            },
-                        );
+                        let (inputs, targets) = inputs_and_targets(window, sequence);
+                        let loss = model.pass_blocks(&inputs, &targets, buffer, &|b, own| {
+                            if ahead > 0 && b >= ahead {
+                                prefault(own, b - ahead);
+                            }
+                            fold.block_done(k, b, own)
+                        });
                         fold.finish(k, buffer.as_mut_ptr());
                         counted();
                         loss
@@ -733,26 +829,22 @@ pub(crate) fn available_memory() -> Option<u64> {
     Some(kib * 1024)
 }
 
-/// Runs training to completion, checkpointing every `checkpoint_every` steps
-/// as it goes; the last step's checkpoint is left to the caller.
+/// Runs training to completion on the windows that come next,
+/// checkpointing every `checkpoint_every` steps as it goes; the last step's
+/// checkpoint is left to the caller.
+#[allow(clippy::too_many_arguments)]
 pub fn run<N: Network>(
     model: &mut N,
     optimizer: &mut Optimizer,
     tokens: &Tokens,
+    validation: &Validation,
+    order: &mut Windows,
     options: &Options,
     checkpoint: &Path,
     start_step: u64,
+    mut lora: Option<&mut crate::lora::Lora>,
 ) -> Result<()> {
-    let total = tokens.len();
     let need = options.sequence + 1;
-    if total < need * 4 {
-        bail!(
-            "the corpus is {total} tokens — too few to train a sequence of {} on",
-            options.sequence
-        );
-    }
-    let validation_start = total - ((total as f64 * VALIDATION_SHARE) as usize).max(need);
-    let train_limit = validation_start - need;
 
     let len: usize = model.specs().iter().map(TensorSpec::len).sum();
     let mut grads = Aligned::state(len, Aligned::resident)?;
@@ -778,7 +870,6 @@ pub fn run<N: Network>(
             options.batch
         );
     }
-    let mut rng = Rng::new(options.seed ^ 0x5EED_0000 ^ start_step);
     let started = Instant::now();
     let status = Arc::new(Mutex::new(Status {
         done: start_step,
@@ -819,13 +910,22 @@ pub fn run<N: Network>(
         .chain(links.iter().map(|l| l.found.name.clone()))
         .collect();
     let mut by_node = vec![0usize; names.len()];
+    let mut wire = crate::cotrain::Wire::new(crate::cotrain::Coding::from_env());
     // Copies a card kept of any earlier weights at these addresses are not
     // these.
     crate::accel::weights_changed();
     stages::reset();
     stages::phase("training starts");
-    // The step whose checkpoint is still to be written.
-    let mut pending: Option<u64> = None;
+    if options.validate_first
+        && start_step == 0
+        && options.eval_every > 0
+        && let Some(held) = validate(model, validation, options)
+    {
+        println!("  before the first step: {held}");
+    }
+    // The step whose checkpoint is still to be written, and the windows
+    // drawn by its end.
+    let mut pending: Option<(u64, Cursor)> = None;
     for step in start_step..options.steps {
         // Folded a block at a time, the first window's gradient is copied
         // over the last step's, so one in a file is not written twice.
@@ -834,18 +934,17 @@ pub fn run<N: Network>(
         }
         // The step's gradient is each sequence's own, taken from zero, added
         // up in sequence order: the same sum however many run at once.
-        let starts: Vec<usize> = (0..options.batch)
-            .map(|_| (rng.next_u64() % train_limit as u64) as usize)
+        let windows: Vec<Vec<u32>> = (0..options.batch)
+            .map(|_| order.next(tokens, need))
             .collect();
-        let windows: Vec<Vec<u32>> = starts.iter().map(|&at| tokens.window(at, need)).collect();
         // A checkpoint the last step asked for is written while this one
         // computes its gradient, which only reads the weights; the update
         // below waits for it.
         let (losses, saved) = std::thread::scope(|scope| {
             let (reading, moments) = (&*model, &*optimizer);
-            let saver = pending
-                .take()
-                .map(|at| scope.spawn(move || save(checkpoint, reading, moments, at)));
+            let saver = pending.take().map(|(at, drawn)| {
+                scope.spawn(move || save(checkpoint, reading, moments, at, drawn))
+            });
             // Counted per sequence rather than per step: at the sizes where a
             // step takes minutes, a step is too coarse a thing to measure a
             // rate with.
@@ -876,6 +975,7 @@ pub fn run<N: Network>(
                     &mut spare,
                     at_once,
                     &counted,
+                    &mut wire,
                 )
                 .map(|step| {
                     by_node[0] += step.ran[0];
@@ -905,8 +1005,13 @@ pub fn run<N: Network>(
 
         // One scale carries both the batch average and the clip, so the
         // gradient is only ever multiplied through once.
+        // With a LoRA, its pairs' gradient is what is clipped and stepped.
+        let pairs = lora
+            .as_deref()
+            .map(|l| time(Stage::Optimizer, || l.gradient(&grads)));
+        let stepped = pairs.as_deref().unwrap_or(&grads);
         let norm =
-            time(Stage::GradientNorm, || Optimizer::gradient_norm(&grads)) / options.batch as f32;
+            time(Stage::GradientNorm, || Optimizer::gradient_norm(stepped)) / options.batch as f32;
         let clip = if norm > options.grad_clip && norm > 0.0 {
             options.grad_clip / norm
         } else {
@@ -915,14 +1020,30 @@ pub fn run<N: Network>(
         let lr = learning_rate(step, options);
         time(Stage::Optimizer, || {
             let (params, specs) = model.parts();
-            optimizer.apply(
-                params,
-                &grads,
-                specs,
-                lr,
-                options.weight_decay,
-                clip / options.batch as f32,
-            )
+            match lora.as_deref_mut() {
+                Some(lora) => {
+                    lora.fold(params, -1.0);
+                    let lora_specs = std::mem::take(&mut lora.specs);
+                    optimizer.apply(
+                        &mut lora.params,
+                        stepped,
+                        &lora_specs,
+                        lr,
+                        0.0,
+                        clip / options.batch as f32,
+                    );
+                    lora.specs = lora_specs;
+                    lora.fold(params, 1.0);
+                }
+                None => optimizer.apply(
+                    params,
+                    &grads,
+                    specs,
+                    lr,
+                    options.weight_decay,
+                    clip / options.batch as f32,
+                ),
+            }
         });
 
         crate::accel::weights_changed();
@@ -944,9 +1065,11 @@ pub fn run<N: Network>(
             status.norm = norm;
         }
         if options.eval_every > 0 && (done % options.eval_every == 0 || done == options.steps) {
-            let (validation, head) = validate(model, tokens, validation_start, options);
-            println!("  validation loss {validation:.4}");
-            if let Some(head) = head {
+            let held = validate(model, validation, options);
+            if let Some(held) = &held {
+                println!("  {held}");
+            }
+            if let Some(head) = held.and_then(|h| h.head) {
                 println!(
                     "  MTP head loss {:.4}, its choice the model's own at {:.1}% of positions",
                     head.loss,
@@ -965,7 +1088,7 @@ pub fn run<N: Network>(
             && done % options.checkpoint_every == 0
             && done < options.steps
         {
-            pending = Some(done);
+            pending = Some((done, order.cursor()));
         }
     }
 
@@ -993,37 +1116,73 @@ pub fn run<N: Network>(
     Ok(())
 }
 
-/// Mean loss over held-out windows. Fixed offsets, so two runs measure the
-/// same thing and the number is comparable across steps.
-pub fn validate<N: Network>(
-    model: &N,
-    tokens: &Tokens,
-    start: usize,
-    options: &Options,
-) -> (f32, Option<HeadScore>) {
-    let need = options.sequence + 1;
-    let span = tokens.len() - start;
-    let count = VALIDATION_SEQUENCES.min(span / need).max(1);
-    let stride = (span - need) / count;
-    let mut total = 0.0;
-    let mut heads: Option<HeadScore> = None;
-    for i in 0..count {
-        let at = start + i * stride;
-        let window = tokens.window(at, need);
-        let (loss, head) = model.evaluate(&window[..options.sequence], &window[1..]);
-        total += loss;
-        if let Some(h) = head {
-            let sum = heads.get_or_insert_default();
-            sum.loss += h.loss;
-            sum.agreed += h.agreed;
+/// How a model does on the text held back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    /// The mean loss, each group weighted by how much of it is held back,
+    /// which is its share of the corpus.
+    pub loss: f32,
+    pub groups: Vec<(Group, f32)>,
+    pub head: Option<HeadScore>,
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "validation loss {:.4}", self.loss)?;
+        if self.groups.len() > 1 {
+            let groups: Vec<String> = self
+                .groups
+                .iter()
+                .map(|(group, loss)| format!("{} {loss:.4}", group.name()))
+                .collect();
+            write!(f, " ({})", groups.join(", "))?;
         }
+        Ok(())
     }
-    let n = count as f32;
-    let head = heads.map(|h| HeadScore {
-        loss: h.loss / n,
-        agreed: h.agreed / n,
-    });
-    (total / n, head)
+}
+
+/// The loss over windows of each group of the text held back; `None` when
+/// none is. Fixed offsets, so two runs measure the same thing and the number
+/// is comparable across steps.
+pub fn validate<N: Network>(model: &N, held: &Validation, options: &Options) -> Option<Held> {
+    let tokens = held.tokens.as_ref()?;
+    let mut groups = Vec::new();
+    let (mut total, mut weight) = (0.0f64, 0.0f64);
+    let mut heads: Option<(f64, f64)> = None;
+    for (group, range) in &held.groups {
+        // A group shorter than a window is one window.
+        let need = (options.sequence + 1).min(range.len());
+        if need < 2 {
+            continue;
+        }
+        let count = VALIDATION_SEQUENCES.min(range.len() / need);
+        let stride = (range.len() - need) / count;
+        let share = range.len() as f64;
+        let mut sum = 0.0f32;
+        for i in 0..count {
+            let window = tokens.window(range.start + i * stride, need);
+            let (inputs, targets) = inputs_and_targets(&window, need - 1);
+            let (loss, head) = model.evaluate(&inputs, &targets);
+            sum += loss;
+            if let Some(h) = head {
+                let sums = heads.get_or_insert_default();
+                sums.0 += h.loss as f64 * share / count as f64;
+                sums.1 += h.agreed as f64 * share / count as f64;
+            }
+        }
+        let loss = sum / count as f32;
+        groups.push((*group, loss));
+        total += loss as f64 * share;
+        weight += share;
+    }
+    (!groups.is_empty()).then(|| Held {
+        loss: (total / weight) as f32,
+        groups,
+        head: heads.map(|(loss, agreed)| HeadScore {
+            loss: (loss / weight) as f32,
+            agreed: (agreed / weight) as f32,
+        }),
+    })
 }
 
 /// How a multi-token-prediction head does over a pass.
@@ -1094,11 +1253,21 @@ fn kind_name(kind: u32) -> String {
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"ORANGUCK";
+const CURSOR_MAGIC: &[u8; 8] = b"ORANGUWM";
 
 /// Writes the checkpoint to a temporary file and renames it into place, so
 /// an interrupted write cannot leave a half-written checkpoint where a
 /// complete one used to be.
-pub fn save<N: Network>(path: &Path, model: &N, optimizer: &Optimizer, step: u64) -> Result<()> {
+///
+/// The windows drawn so far come last, where a reader that does not know
+/// them leaves them.
+pub fn save<N: Network>(
+    path: &Path,
+    model: &N,
+    optimizer: &Optimizer,
+    step: u64,
+    drawn: Cursor,
+) -> Result<()> {
     let temporary: PathBuf = path.with_extension("tmp");
     {
         let file = File::create(&temporary)
@@ -1109,8 +1278,13 @@ pub fn save<N: Network>(path: &Path, model: &N, optimizer: &Optimizer, step: u64
         out.write_all(&step.to_le_bytes())?;
         N::write_config(&mut out, model.config())?;
         write_floats(&mut out, model.params())?;
-        write_floats(&mut out, &optimizer.first)?;
-        write_floats(&mut out, &optimizer.second)?;
+        let parameters = model.params().len();
+        write_moment(&mut out, optimizer.kept, &optimizer.first, parameters)?;
+        write_moment(&mut out, optimizer.kept, &optimizer.second, parameters)?;
+        out.write_all(CURSOR_MAGIC)?;
+        for field in [drawn.drawn, drawn.sequence, drawn.tokens, drawn.mix] {
+            out.write_all(&field.to_le_bytes())?;
+        }
         out.flush()?;
     }
     fs::rename(&temporary, path)
@@ -1133,6 +1307,26 @@ pub fn peek(path: &Path) -> Result<u64> {
     Ok(step)
 }
 
+/// The windows drawn by the run a checkpoint is of, or `None` for one that
+/// does not say.
+pub fn drawn(path: &Path) -> Result<Option<Cursor>> {
+    const BYTES: i64 = 8 + 4 * 8;
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    if file.metadata()?.len() < BYTES as u64 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-BYTES))?;
+    if &read_bytes::<8>(&mut file)? != CURSOR_MAGIC {
+        return Ok(None);
+    }
+    Ok(Some(Cursor {
+        drawn: read_u64(&mut file)?,
+        sequence: read_u64(&mut file)?,
+        tokens: read_u64(&mut file)?,
+        mix: read_u64(&mut file)?,
+    }))
+}
+
 /// Magic, the model kind and the step. Shared so `peek` and `load` cannot
 /// drift apart on the layout.
 fn read_header(input: &mut impl Read, path: &Path) -> Result<(u32, u64)> {
@@ -1148,8 +1342,13 @@ fn read_header(input: &mut impl Read, path: &Path) -> Result<(u32, u64)> {
 
 /// Reads a checkpoint back, refusing one that was written for a different
 /// model — resuming into a mismatched architecture would produce weights
-/// that are numerically fine and completely meaningless.
-pub fn load<N: Network>(path: &Path, expected: &N::Config) -> Result<(N, Optimizer, u64)> {
+/// that are numerically fine and completely meaningless. The moments are kept
+/// as `kept` from here on, whatever the checkpoint has.
+pub fn load<N: Network>(
+    path: &Path,
+    expected: &N::Config,
+    kept: Moments,
+) -> Result<(N, Optimizer, u64)> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut input = BufReader::with_capacity(4 << 20, file);
 
@@ -1172,11 +1371,18 @@ pub fn load<N: Network>(path: &Path, expected: &N::Config) -> Result<(N, Optimiz
         );
     }
     let total = N::parameters(&cfg);
-    let mut floats = || {
-        read_floats(&mut input, total)?.with_context(|| format!("{} is truncated", path.display()))
-    };
-    let params = floats()?;
-    let optimizer = Optimizer::resumed(floats()?, floats()?, step);
+    let truncated = || format!("{} is truncated", path.display());
+    let params = read_floats(&mut input, total)?.with_context(truncated)?;
+    let (first, had) = read_moment(&mut input, total, kept, false)?.with_context(truncated)?;
+    let (second, _) = read_moment(&mut input, total, kept, true)?.with_context(truncated)?;
+    if had != kept {
+        println!(
+            "the checkpoint's moments are {}, kept as {} from here on",
+            had.name(),
+            kept.name()
+        );
+    }
+    let optimizer = Optimizer::resumed(kept, first, second, step);
     Ok((N::assemble(cfg, params), optimizer, step))
 }
 
@@ -1198,6 +1404,53 @@ fn write_floats(out: &mut impl Write, values: &[f32]) -> Result<()> {
         out.write_all(&buffer)?;
     }
     Ok(())
+}
+
+/// Where a moment's count says how it is kept. `f32` is zero there, so such a
+/// moment is written as any other floats are.
+const KEPT_SHIFT: u32 = 56;
+
+fn write_moment(out: &mut impl Write, kept: Moments, moment: &[f32], n: usize) -> Result<()> {
+    if kept == Moments::F32 {
+        return write_floats(out, moment);
+    }
+    out.write_all(&(n as u64 | kept.code() << KEPT_SHIFT).to_le_bytes())?;
+    out.write_all(&bytemuck::cast_slice(moment)[..kept.bytes(n)])?;
+    Ok(())
+}
+
+/// The moment of `expected` parameters that comes next, as `kept`, and how the
+/// checkpoint has it; `None` when it has another number of them there.
+fn read_moment(
+    input: &mut impl Read,
+    expected: usize,
+    kept: Moments,
+    second: bool,
+) -> Result<Option<(Aligned, Moments)>> {
+    /// Parameters read at a time: whole blocks, and a whole number of floats.
+    const PART: usize = moments::BLOCK << 12;
+    let count = read_u64(input)?;
+    let Some(had) = Moments::of_code(count >> KEPT_SHIFT) else {
+        return Ok(None);
+    };
+    if count & ((1 << KEPT_SHIFT) - 1) != expected as u64 {
+        return Ok(None);
+    }
+    let mut out = Aligned::state(kept.bytes(expected).div_ceil(4), Aligned::zeros)?;
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+    let mut buffer = vec![0u8; had.bytes(PART)];
+    for at in (0..expected).step_by(PART) {
+        let end = expected.min(at + PART);
+        let buffer = &mut buffer[..had.bytes(end - at)];
+        input.read_exact(buffer)?;
+        let to = &mut bytes[kept.bytes(at)..kept.bytes(end)];
+        if had == kept && (had != Moments::F32 || cfg!(target_endian = "little")) {
+            to.copy_from_slice(buffer);
+        } else {
+            had.convert(buffer, kept, to, end - at, second);
+        }
+    }
+    Ok(Some((out, had)))
 }
 
 /// The `expected` floats that come next, read where the run's state is kept;
@@ -1261,6 +1514,7 @@ pub fn format_rate(tokens_per_second: f64) -> String {
 mod tests {
     use super::*;
     use crate::model4::{Arch, Model, tests::tiny_of};
+    use crate::windows::Mix;
 
     /// A step's gradient and losses are the same, to the bit, whether its
     /// sequences run one at a time or several at once.
@@ -1387,6 +1641,7 @@ mod tests {
 
     fn options(steps: u64) -> Options {
         Options {
+            validate_first: false,
             steps,
             batch: 1,
             sequence: 16,
@@ -1529,9 +1784,17 @@ mod tests {
             0.1,
             1.0,
         );
-        save(&path, &model, &optimizer, 7).unwrap();
+        let cursor = Cursor {
+            drawn: 14,
+            sequence: 32,
+            tokens: 1000,
+            mix: 9,
+        };
+        save(&path, &model, &optimizer, 7, cursor).unwrap();
+        assert_eq!(drawn(&path).unwrap(), Some(cursor));
 
-        let (restored, restored_optimizer, step) = load::<Model>(&path, &cfg).unwrap();
+        let (restored, restored_optimizer, step) =
+            load::<Model>(&path, &cfg, Moments::F32).unwrap();
         assert_eq!(step, 7);
         assert_eq!(restored_optimizer.step, 7);
         assert_eq!(&restored.params[..], &model.params[..]);
@@ -1540,7 +1803,7 @@ mod tests {
 
         let mut other = cfg.clone();
         other.layers += 1;
-        let err = match load::<Model>(&path, &other) {
+        let err = match load::<Model>(&path, &other, Moments::F32) {
             Err(err) => err.to_string(),
             Ok(_) => panic!("a checkpoint for another shape of model was accepted"),
         };
@@ -1550,25 +1813,128 @@ mod tests {
     /// Weight decay must leave the norms alone.
     #[test]
     fn decay_touches_matrices_only() {
-        let cfg = tiny_of(Arch::Qwen35Moe);
-        let mut model = Model::new(cfg, 4);
-        let mut optimizer = Optimizer::new(model.layout.total);
-        let norm_offset = model.layout.layers[0].attn_mix.norm;
-        let matrix_offset = model.layout.layers[0].moe.router;
-        model.params[norm_offset] = 1.0;
-        model.params[matrix_offset] = 1.0;
+        for kept in [Moments::F32, Moments::Bf16, Moments::Byte] {
+            let cfg = tiny_of(Arch::Qwen35Moe);
+            let mut model = Model::new(cfg, 4);
+            let mut optimizer = Optimizer::create(model.layout.total, kept).unwrap();
+            let before = model.params.to_vec();
+            let norm_offset = model.layout.layers[0].attn_mix.norm;
+            let matrix_offset = model.layout.layers[0].moe.router;
+            model.params[norm_offset] = 1.0;
+            model.params[matrix_offset] = 1.0;
 
-        let grads = vec![0.0f32; model.layout.total];
-        optimizer.apply(
-            &mut model.params,
-            &grads,
-            &model.layout.specs,
-            0.1,
-            0.5,
-            1.0,
-        );
-        assert_eq!(model.params[norm_offset], 1.0);
-        assert!(model.params[matrix_offset] < 1.0);
+            let grads = vec![0.0f32; model.layout.total];
+            optimizer.apply(
+                &mut model.params,
+                &grads,
+                &model.layout.specs,
+                0.1,
+                0.5,
+                1.0,
+            );
+            assert_eq!(model.params[norm_offset], 1.0);
+            assert!(model.params[matrix_offset] < 1.0);
+            // Every tensor, and not its neighbours that share a block with it.
+            for spec in &model.layout.specs {
+                for i in spec.offset..spec.offset + spec.len() {
+                    if i == norm_offset || i == matrix_offset {
+                        continue;
+                    }
+                    let wanted = if spec.is_matrix() {
+                        before[i] - 0.1 * (0.5 * before[i])
+                    } else {
+                        before[i]
+                    };
+                    assert_eq!(model.params[i], wanted, "{} {}", kept.name(), spec.name);
+                }
+            }
+        }
+    }
+
+    /// A gradient with a size of its own for every tensor, another each step.
+    fn gradient(model: &Model, step: u32) -> Vec<f32> {
+        let mut out = vec![0.0; model.layout.total];
+        for (n, spec) in model.layout.specs.iter().enumerate() {
+            let part = &mut out[spec.offset..spec.offset + spec.len()];
+            for (i, value) in (spec.offset..).zip(part) {
+                let x = (i as u32 ^ step << 20).wrapping_mul(0x9E37_79B1) >> 8;
+                let noise = x as f32 / (1 << 23) as f32 - 1.0;
+                *value = (noise + 0.3) * 10f32.powi(-(n as i32 % 5));
+            }
+        }
+        out
+    }
+
+    fn steps(model: &mut Model, optimizer: &mut Optimizer, steps: std::ops::Range<u32>) {
+        for step in steps {
+            let grads = gradient(model, step);
+            let specs = model.layout.specs.clone();
+            optimizer.apply(&mut model.params, &grads, &specs, 1e-3, 0.1, 1.0);
+        }
+    }
+
+    /// Shorter moments take the weights the same way the floats do, and any
+    /// number of threads agree.
+    #[test]
+    fn shorter_moments_follow_the_floats() {
+        let start = Model::new(tiny_of(Arch::Qwen35Moe), 5);
+        let run = |kept| {
+            let mut model = Model::new(tiny_of(Arch::Qwen35Moe), 5);
+            let mut optimizer = Optimizer::create(model.layout.total, kept).unwrap();
+            steps(&mut model, &mut optimizer, 0..40);
+            model.params.to_vec()
+        };
+        let wanted = run(Moments::F32);
+        for (kept, off) in [(Moments::Bf16, 0.01), (Moments::Byte, 0.25)] {
+            let got = run(kept);
+            let (mut moved, mut apart) = (0f64, 0f64);
+            for ((&w, &g), &from) in wanted.iter().zip(&got).zip(&start.params[..]) {
+                moved += f64::from(w - from).powi(2);
+                apart += f64::from(w - g).powi(2);
+            }
+            let share = (apart / moved).sqrt();
+            assert!(share < off, "{}: {share}", kept.name());
+            let alone = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+            assert!(alone.unwrap().install(|| run(kept)) == got);
+        }
+    }
+
+    /// A run that is resumed goes on as if it had not stopped, however its
+    /// moments are kept, and a checkpoint is as small as they make it. One of
+    /// another kind is taken over.
+    #[test]
+    fn shorter_moments_survive_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.bin");
+        let cfg = tiny_of(Arch::Qwen35Moe);
+        let cursor = Windows::new(1, 32, Mix::new([(0..1000, 1.0)])).cursor();
+        let mut sizes = Vec::new();
+        for kept in [Moments::F32, Moments::Bf16, Moments::Byte] {
+            let mut model = Model::new(cfg.clone(), 5);
+            let n = model.layout.total;
+            let mut optimizer = Optimizer::create(n, kept).unwrap();
+            steps(&mut model, &mut optimizer, 0..5);
+            save(&path, &model, &optimizer, 5, cursor).unwrap();
+            let size = std::fs::metadata(&path).unwrap().len() as usize;
+            sizes.push(size - 2 * kept.bytes(n));
+            assert_eq!(peek(&path).unwrap(), 5);
+            assert_eq!(drawn(&path).unwrap(), Some(cursor));
+
+            let (mut back, mut resumed, _) = load::<Model>(&path, &cfg, kept).unwrap();
+            assert_eq!(&resumed.first[..], &optimizer.first[..]);
+            steps(&mut back, &mut resumed, 5..9);
+            steps(&mut model, &mut optimizer, 5..9);
+            assert!(back.params[..] == model.params[..], "{}", kept.name());
+
+            for other in [Moments::F32, Moments::Bf16, Moments::Byte] {
+                let (mut back, mut resumed, _) = load::<Model>(&path, &cfg, other).unwrap();
+                steps(&mut back, &mut resumed, 5..9);
+                let apart = back.params.iter().zip(&model.params[..]);
+                let apart = apart.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(apart < 1e-3, "{} as {}: {apart}", kept.name(), other.name());
+            }
+        }
+        assert!(sizes.iter().all(|&s| s == sizes[0]), "{sizes:?}");
     }
 
     #[test]
@@ -1578,9 +1944,16 @@ mod tests {
         let cfg = tiny_of(Arch::Qwen35Moe);
         let model = Model::new(cfg.clone(), 3);
         let optimizer = Optimizer::new(model.layout.total);
-        save(&path, &model, &optimizer, 7).unwrap();
+        let cursor = Windows::new(1, 32, Mix::new([(0..1000, 1.0)])).cursor();
+        save(&path, &model, &optimizer, 7, cursor).unwrap();
 
         assert_eq!(peek(&path).unwrap(), 7);
+
+        // One written without the windows drawn says so, and still loads.
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 40]).unwrap();
+        assert_eq!(drawn(&path).unwrap(), None);
+        assert_eq!(load::<Model>(&path, &cfg, Moments::F32).unwrap().2, 7);
     }
 
     #[test]

@@ -23,11 +23,13 @@
 //! thing to do.
 
 use crate::gguf::GgufValue;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::{
     fs::File,
     io::{BufWriter, Write},
     path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 use crate::quantize as quant;
@@ -121,6 +123,9 @@ pub enum Weights<'a> {
     /// Blocks of whole rows, in order: a tensor too large to hold, encoded
     /// and written a block at a time.
     Rows(Box<dyn Iterator<Item = Result<Vec<f32>>> + 'a>),
+    /// The tensor's bytes in its planned type, in order: values the source
+    /// already holds in that type, moved without a rounding.
+    Encoded(Box<dyn Iterator<Item = Result<Vec<u8>>> + 'a>),
 }
 
 /// [`write_weighted`], each tensor's values taken whole or a block of rows
@@ -134,91 +139,98 @@ pub fn write_streamed<'a, 'v>(
     importance: &dyn Fn(&TensorPlan) -> Option<&'a [f32]>,
     progress: &dyn Fn(usize, usize, &TensorPlan),
 ) -> Result<u64> {
-    let mut offset = 0u64;
-    let entries: Vec<HeaderTensor<'_>> = tensors
-        .iter()
-        .map(|t| {
-            let at = offset;
-            offset += pad_to(t.bytes() as u64, ALIGNMENT);
-            HeaderTensor {
-                name: &t.name,
-                dims: &t.dims,
-                ggml_type: t.ggml_type,
-                offset: at,
-            }
-        })
-        .collect();
-    let header = header(metadata, &entries)?;
-
-    let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut out = BufWriter::with_capacity(4 << 20, file);
-    out.write_all(&header)?;
-    let mut written = header.len() as u64;
-    written += pad(&mut out, written, ALIGNMENT)?;
-
-    let data_start = written;
-    for (n, tensor) in tensors.iter().enumerate() {
-        progress(n, tensors.len(), tensor);
-        let encode = |raw: &[f32]| match importance(tensor) {
-            Some(weights) => quant::encode_weighted(tensor.ggml_type, raw, tensor.ncols(), weights),
-            None => quant::encode(tensor.ggml_type, raw, tensor.ncols()),
-        };
-        debug_assert_eq!(written - data_start, offset_of(tensors, n));
-        let read = || format!("reading the weights of {}", tensor.name);
-        let mut count = 0usize;
-        match values(tensor).with_context(read)? {
-            Weights::All(raw) => {
-                count = raw.len();
-                if count == tensor.elements() {
-                    let bytes = encode(&raw);
-                    out.write_all(&bytes)?;
-                    written += bytes.len() as u64;
-                }
-            }
-            Weights::Rows(blocks) => {
-                for block in blocks {
-                    let block = block.with_context(read)?;
-                    if !block.len().is_multiple_of(tensor.ncols().max(1))
-                        || count + block.len() > tensor.elements()
-                    {
-                        bail!(
-                            "{}: a block of {} weights is not whole rows of this tensor",
-                            tensor.name,
-                            block.len()
-                        );
+    let written = write_with(
+        path,
+        metadata,
+        tensors,
+        |tensor, sink| {
+            let (ncols, elements) = (tensor.ncols(), tensor.elements());
+            let weights = importance(tensor);
+            // Rows `first..` of the tensor: each row is fitted to the
+            // importance of the expert it belongs to in the whole tensor.
+            let encode = |raw: &[f32], first: usize| match weights {
+                Some(w) => quant::encode_weighted_rows(
+                    tensor.ggml_type,
+                    raw,
+                    ncols,
+                    w,
+                    first,
+                    elements / ncols,
+                ),
+                None => quant::encode(tensor.ggml_type, raw, ncols),
+            };
+            let mut count = 0usize;
+            match values(tensor).context("reading the weights")? {
+                Weights::All(raw) => {
+                    count = raw.len();
+                    if count == elements {
+                        sink(encode(&raw, 0))?;
                     }
-                    count += block.len();
-                    let bytes = encode(&block);
-                    out.write_all(&bytes)?;
-                    written += bytes.len() as u64;
+                }
+                // `write_with` checks the size of these.
+                Weights::Encoded(blocks) => {
+                    for block in blocks {
+                        sink(block.context("reading the weights")?)?;
+                    }
+                    return Ok(());
+                }
+                Weights::Rows(blocks) => {
+                    for block in blocks {
+                        let block = block.context("reading the weights")?;
+                        if !block.len().is_multiple_of(ncols.max(1))
+                            || count + block.len() > elements
+                        {
+                            bail!(
+                                "a block of {} weights is not whole rows of this tensor",
+                                block.len()
+                            );
+                        }
+                        let bytes = encode(&block, count / ncols.max(1));
+                        count += block.len();
+                        sink(bytes)?;
+                    }
                 }
             }
-        }
-        if count != tensor.elements() {
-            bail!(
-                "{}: {} weights for a tensor of {}",
-                tensor.name,
-                count,
-                tensor.elements()
-            );
-        }
-        written += pad(&mut out, written, ALIGNMENT)?;
-    }
-    out.flush()?;
-    Ok(written)
+            if count != elements {
+                bail!("{count} weights for a tensor of {elements}");
+            }
+            Ok(())
+        },
+        progress,
+    )?;
+    Ok(written.bytes)
 }
+
+/// Where a `produce` of [`write_with`] puts a tensor's encoded bytes.
+pub type Sink<'a> = dyn FnMut(Vec<u8>) -> Result<()> + Send + 'a;
+
+/// What [`write_with`] wrote.
+#[derive(Debug, Clone, Copy)]
+pub struct Written {
+    /// The file's size.
+    pub bytes: u64,
+    /// The time spent in the file's writes, on their own thread.
+    pub writing: Duration,
+}
+
+/// Pieces waiting for the writer, besides the one it is writing.
+const WRITE_QUEUE: usize = 2;
 
 /// Writes a GGUF file whose tensor bytes come from `produce`: called once
 /// per tensor in order, it hands that tensor's encoded bytes to the sink it
 /// is given, in as many pieces as it likes. A tensor whose pieces do not
 /// add up to its planned size is refused.
+///
+/// The pieces are written by a thread of their own, in the order they were
+/// handed over, so the next one is produced while the last goes to the
+/// disk. At most [`WRITE_QUEUE`] wait; the sink blocks past that.
 pub fn write_with(
     path: &Path,
     metadata: &[(String, GgufValue)],
     tensors: &[TensorPlan],
-    mut produce: impl FnMut(&TensorPlan, &mut (dyn FnMut(&[u8]) -> Result<()> + Send)) -> Result<()>,
+    mut produce: impl FnMut(&TensorPlan, &mut Sink<'_>) -> Result<()>,
     progress: &dyn Fn(usize, usize, &TensorPlan),
-) -> Result<u64> {
+) -> Result<Written> {
     let mut offset = 0u64;
     let entries: Vec<HeaderTensor<'_>> = tensors
         .iter()
@@ -240,27 +252,61 @@ pub fn write_with(
     out.write_all(&header)?;
     let mut written = header.len() as u64;
     written += pad(&mut out, written, ALIGNMENT)?;
-    for (n, tensor) in tensors.iter().enumerate() {
-        progress(n, tensors.len(), tensor);
-        let mut count = 0u64;
-        produce(tensor, &mut |bytes: &[u8]| {
-            out.write_all(bytes)?;
-            count += bytes.len() as u64;
+    let data_start = written;
+
+    std::thread::scope(|scope| {
+        let (queue, pieces) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE);
+        let writer = scope.spawn(move || -> std::io::Result<Duration> {
+            let mut writing = Duration::ZERO;
+            for piece in pieces {
+                let started = Instant::now();
+                out.write_all(&piece)?;
+                writing += started.elapsed();
+            }
+            let started = Instant::now();
+            out.flush()?;
+            Ok(writing + started.elapsed())
+        });
+        // A queue nobody reads any more means the writer failed; its own
+        // error, taken below, says why.
+        let gone = || anyhow!("the writer stopped");
+        let produced = (|| -> Result<()> {
+            for (n, tensor) in tensors.iter().enumerate() {
+                progress(n, tensors.len(), tensor);
+                debug_assert_eq!(written - data_start, offset_of(tensors, n));
+                let mut count = 0u64;
+                produce(tensor, &mut |bytes: Vec<u8>| {
+                    count += bytes.len() as u64;
+                    queue.send(bytes).map_err(|_| gone())
+                })
+                .with_context(|| format!("writing {}", tensor.name))?;
+                if count != tensor.bytes() as u64 {
+                    bail!(
+                        "{}: {count} bytes for a tensor of {}",
+                        tensor.name,
+                        tensor.bytes()
+                    );
+                }
+                written += count;
+                let gap = pad_to(written, ALIGNMENT) - written;
+                if gap > 0 {
+                    queue.send(vec![0; gap as usize]).map_err(|_| gone())?;
+                    written += gap;
+                }
+            }
             Ok(())
+        })();
+        drop(queue);
+        let writing = writer
+            .join()
+            .map_err(|_| anyhow!("the writer panicked"))?
+            .with_context(|| format!("writing {}", path.display()))?;
+        produced?;
+        Ok(Written {
+            bytes: written,
+            writing,
         })
-        .with_context(|| format!("writing {}", tensor.name))?;
-        if count != tensor.bytes() as u64 {
-            bail!(
-                "{}: {count} bytes for a tensor of {}",
-                tensor.name,
-                tensor.bytes()
-            );
-        }
-        written += count;
-        written += pad(&mut out, written, ALIGNMENT)?;
-    }
-    out.flush()?;
-    Ok(written)
+    })
 }
 
 /// The data-section offset the header recorded for tensor `n` — the

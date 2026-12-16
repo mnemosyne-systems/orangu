@@ -21,14 +21,16 @@
 //! each tensor name to its `dtype`, `shape` and `[begin, end)` byte range,
 //! and the tensor bytes after it, in row-major order.
 //!
-//! [`SafeTensors::tensor`] widens `F32`, `F16`, `BF16`, `F8_E4M3` and
-//! `F8_E5M2` to `f32`; any other type is indexed so the file opens, and
+//! [`SafeTensors::tensor`] widens `F32`, `F16`, `BF16`, `F8_E4M3`,
+//! `F8_E5M2` and `F8_E8M0` (an exponent alone, the type scales are stored
+//! in) to `f32`; any other type is indexed so the file opens, and
 //! read as bytes with [`SafeTensors::bytes`].
 //!
 //! An eight-bit float weight is read already multiplied by its scales: a
 //! `<name>_scale_inv` (one scale per block of the weight, 128x128 as
 //! published) or a `<name>_scale` (one for the whole weight, one per row,
-//! or one per block). The scales, and the activation scales such a
+//! or one per block); beside a `<name>.weight` the scales may also be called
+//! `<name>.scale`. The scales, and the activation scales such a
 //! checkpoint carries as `<layer>.input_scale`, are left out of
 //! [`SafeTensors::names`], so a reader sees the weights it would see in a
 //! checkpoint stored at full width. The file is mapped rather than read: a mapped
@@ -41,7 +43,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use memmap2::Mmap;
 use rayon::prelude::*;
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{collections::HashMap, fs::File, ops::Range, path::Path};
 
 /// One tensor's entry in the header.
 #[derive(Debug, Clone)]
@@ -132,6 +134,8 @@ impl SafeTensors {
                 "U8" | "I8" | "BOOL" => 1,
                 // Eight-bit floats, with their scales as separate tensors.
                 "F8_E4M3" | "F8_E5M2" => 1,
+                // A scale: a power of two, stored as its exponent alone.
+                "F8_E8M0" => 1,
                 // Integer bookkeeping a checkpoint carries beside its
                 // weights (a BatchNorm's `num_batches_tracked`): indexed so
                 // the file opens, refused by `tensor` if ever read.
@@ -209,24 +213,59 @@ impl SafeTensors {
     /// Tensor `name` widened to `f32`, with its shape; an eight-bit float
     /// weight multiplied by its scales.
     pub fn tensor(&self, name: &str) -> Result<(Vec<f32>, &[usize])> {
-        let (mut values, shape, dtype) = self.decoded(name)?;
-        if is_fp8(dtype) {
-            scale_fp8(&mut values, shape, name, |n| {
-                self.has(n)
-                    .then(|| self.decoded(n).map(|(v, s, _)| (v, s.to_vec())))
-            })?;
-        }
-        Ok((values, shape))
+        let stored = self.stored(name)?;
+        let values = stored.scaled(name, 0..stored.rows(), |n| {
+            self.has(n).then(|| self.stored(n))
+        })?;
+        Ok((values, stored.shape))
     }
 
-    /// Tensor `name` widened to `f32` as stored, with its shape and type.
-    fn decoded(&self, name: &str) -> Result<(Vec<f32>, &[usize], &str)> {
+    /// Tensor `name` as the file holds it.
+    fn stored(&self, name: &str) -> Result<Stored<'_>> {
         let info = self
             .tensors
             .get(name)
             .ok_or_else(|| anyhow!("safetensors file is missing tensor '{name}'"))?;
-        let bytes = &self.map[self.data_start + info.begin..self.data_start + info.end];
-        let values = match info.dtype.as_str() {
+        Ok(Stored {
+            bytes: &self.map[self.data_start + info.begin..self.data_start + info.end],
+            shape: &info.shape,
+            dtype: &info.dtype,
+        })
+    }
+}
+
+/// A tensor as a file holds it.
+struct Stored<'a> {
+    bytes: &'a [u8],
+    shape: &'a [usize],
+    dtype: &'a str,
+}
+
+impl<'a> Stored<'a> {
+    /// The innermost dimension; 1 for a scalar.
+    fn columns(&self) -> usize {
+        self.shape.last().copied().unwrap_or(1).max(1)
+    }
+
+    /// How many rows of [`Self::columns`] values there are.
+    fn rows(&self) -> usize {
+        self.shape.iter().product::<usize>() / self.columns()
+    }
+
+    /// Rows `rows` widened to `f32`, without any scales.
+    fn decode(&self, name: &str, rows: &Range<usize>) -> Result<Vec<f32>> {
+        if rows.start > rows.end || rows.end > self.rows() {
+            bail!("tensor '{name}' has {} rows, not {rows:?}", self.rows());
+        }
+        let width = match self.dtype {
+            "F32" => 4,
+            "F16" | "BF16" => 2,
+            "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => 1,
+            other => bail!("tensor '{name}' is stored as {other}"),
+        };
+        let row = self.columns() * width;
+        let bytes = &self.bytes[rows.start * row..rows.end * row];
+        Ok(match self.dtype {
             "F32" => bytes
                 .as_chunks::<4>()
                 .0
@@ -249,14 +288,39 @@ impl SafeTensors {
                 let table = e4m3_table();
                 bytes.par_iter().map(|&b| table[b as usize]).collect()
             }
+            "F8_E8M0" => bytes.iter().map(|&b| e8m0(b)).collect(),
             // E5M2 is the top byte of an F16.
-            "F8_E5M2" => bytes
+            _ => bytes
                 .par_iter()
                 .map(|&b| half::f16::from_bits(u16::from(b) << 8).to_f32())
                 .collect(),
-            other => bail!("tensor '{name}' is stored as {other}"),
-        };
-        Ok((values, &info.shape, info.dtype.as_str()))
+        })
+    }
+
+    /// Rows `rows` widened to `f32`, an eight-bit float weight's multiplied
+    /// by its scales, which `scale` finds by name.
+    fn scaled(
+        &self,
+        name: &str,
+        rows: Range<usize>,
+        scale: impl Fn(&str) -> Option<Result<Stored<'a>>>,
+    ) -> Result<Vec<f32>> {
+        let mut values = self.decode(name, &rows)?;
+        if is_fp8(self.dtype) {
+            scale_fp8(&mut values, self, name, rows.start, scale)?;
+        }
+        Ok(values)
+    }
+}
+
+/// The scale an `F8_E8M0` byte holds: two to its value less 127, and not a
+/// number at 255.
+pub fn e8m0(byte: u8) -> f32 {
+    match byte {
+        // 2^-127 is below the smallest normal number.
+        0 => f32::from_bits(1 << 22),
+        255 => f32::NAN,
+        b => f32::from_bits(u32::from(b) << 23),
     }
 }
 
@@ -285,8 +349,23 @@ fn e4m3_table() -> &'static [f32; 256] {
     })
 }
 
-/// Whether `name` is a scale an eight-bit float weight carries: its
-/// `_scale_inv` or `_scale`, or the `input_scale` beside it.
+/// The names the scales of weight `name` may go by: `<name>_scale_inv`,
+/// `<name>_scale`, or `scale` or `qscale_weight` in place of its last part,
+/// `weight`.
+fn scale_names(name: &str) -> impl Iterator<Item = String> {
+    [
+        Some(format!("{name}_scale_inv")),
+        Some(format!("{name}_scale")),
+        name.strip_suffix(".weight").map(|n| format!("{n}.scale")),
+        name.strip_suffix(".weight")
+            .map(|n| format!("{n}.qscale_weight")),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Whether `name` is a scale an eight-bit float weight carries: one of its
+/// [`scale_names`], or the `input_scale` beside it.
 fn is_scale_of_fp8<'a>(name: &str, dtype: &impl Fn(&str) -> Option<&'a str>) -> bool {
     let fp8 = |n: &str| dtype(n).is_some_and(is_fp8);
     if let Some(base) = name
@@ -296,47 +375,81 @@ fn is_scale_of_fp8<'a>(name: &str, dtype: &impl Fn(&str) -> Option<&'a str>) -> 
     {
         return true;
     }
+    if let Some(layer) = name
+        .strip_suffix(".scale")
+        .or_else(|| name.strip_suffix(".qscale_weight"))
+        && fp8(&format!("{layer}.weight"))
+    {
+        return true;
+    }
     name.strip_suffix("input_scale")
         .is_some_and(|layer| fp8(&format!("{layer}weight")))
 }
 
-/// Multiplies the eight-bit float weight `name`, read into `values` with
-/// `shape`, by its scales, which `scale` reads by name: `<name>_scale_inv`
-/// or `<name>_scale`, of one value, one per row, or one per block of rows
-/// and columns. A weight without either is left as stored.
-fn scale_fp8(
+/// How many of `count` values one of `blocks` scales covers. The last block
+/// is short when they do not divide, and a block is then a power of two.
+fn block_size(count: usize, blocks: usize) -> usize {
+    let size = count.div_ceil(blocks).max(1);
+    if count.is_multiple_of(blocks) {
+        size
+    } else {
+        size.next_power_of_two()
+    }
+}
+
+/// Multiplies the rows from `first` of the eight-bit float weight `name`,
+/// read into `values`, by its scales, which `scale` finds by one of its
+/// [`scale_names`]: one value, one per row, or one per block of rows and
+/// columns. A weight without any is left as stored.
+fn scale_fp8<'a>(
     values: &mut [f32],
-    shape: &[usize],
+    weight: &Stored<'_>,
     name: &str,
-    scale: impl Fn(&str) -> Option<Result<(Vec<f32>, Vec<usize>)>>,
+    first: usize,
+    scale: impl Fn(&str) -> Option<Result<Stored<'a>>>,
 ) -> Result<()> {
-    let Some(found) =
-        scale(&format!("{name}_scale_inv")).or_else(|| scale(&format!("{name}_scale")))
-    else {
+    let Some(found) = scale_names(name).find_map(|n| scale(&n)) else {
         return Ok(());
     };
-    let (scales, scale_shape) = found?;
-    let columns = shape.last().copied().unwrap_or(1).max(1);
-    let rows = values.len() / columns;
-    let (block_rows, block_columns) = match scale_shape.as_slice() {
+    let mut found = found?;
+    // Exponents alone, which some checkpoints store as plain bytes.
+    if found.dtype == "U8" {
+        found.dtype = "F8_E8M0";
+    }
+    let columns = weight.columns();
+    let rows = weight.rows();
+    let (block_rows, block_columns) = match found.shape {
         [] | [1] => (1, 1),
         [n] => (*n, 1),
         [a, b] => (*a, *b),
         other => bail!("'{name}' has scales of shape {other:?}, which this reader does not apply"),
     };
-    if block_rows * block_columns != scales.len() || block_rows == 0 || block_columns == 0 {
-        bail!(
-            "'{name}' has {} scales for a {block_rows}x{block_columns} grid",
-            scales.len()
-        );
+    if block_rows == 0 || block_columns == 0 {
+        bail!("'{name}' has no scales in its {block_rows}x{block_columns} grid");
     }
-    let per_row = rows.div_ceil(block_rows);
-    let per_column = columns.div_ceil(block_columns);
+    let per_row = block_size(rows, block_rows);
+    let per_column = block_size(columns, block_columns);
+    if rows.div_ceil(per_row) != block_rows && block_rows != 1
+        || columns.div_ceil(per_column) != block_columns && block_columns != 1
+    {
+        bail!("'{name}' is {rows}x{columns}, not {block_rows}x{block_columns} blocks");
+    }
+    // Only the scales of these rows: a table's are as many as its rows.
+    let count = values.len() / columns;
+    let blocks = first / per_row..(first + count).div_ceil(per_row);
+    // A list of one scale per row has them as columns.
+    let scales = if found.shape.len() == 2 {
+        found.decode(name, &blocks)?
+    } else {
+        let all = found.decode(name, &(0..found.rows()))?;
+        all[blocks.start..blocks.end].to_vec()
+    };
     values
         .par_chunks_mut(columns)
         .enumerate()
         .for_each(|(r, row)| {
-            let grid = &scales[(r / per_row) * block_columns..][..block_columns];
+            let block = (first + r) / per_row - blocks.start;
+            let grid = &scales[block * block_columns..][..block_columns];
             for (c, v) in row.iter_mut().enumerate() {
                 *v *= grid[c / per_column];
             }
@@ -346,8 +459,8 @@ fn scale_fp8(
 
 /// A checkpoint split over several files, opened as one.
 ///
-/// Built from `model.safetensors.index.json` when the directory has one, and
-/// otherwise from every `*.safetensors` file in it. A tensor named by two
+/// Built from `model.safetensors.index.json` when the directory has one, or
+/// `consolidated.safetensors.index.json`, and otherwise from every `*.safetensors` file in it. A tensor named by two
 /// shards is an error: which one a converter read would depend on the order
 /// the directory listed them in.
 pub struct SafeTensorsSet {
@@ -357,8 +470,11 @@ pub struct SafeTensorsSet {
 
 impl SafeTensorsSet {
     pub fn open_dir(dir: &Path) -> Result<Self> {
-        let index = dir.join("model.safetensors.index.json");
-        let mut files: Vec<std::path::PathBuf> = if index.is_file() {
+        let index = ["model", "consolidated"]
+            .map(|stem| dir.join(format!("{stem}.safetensors.index.json")))
+            .into_iter()
+            .find(|index| index.is_file());
+        let mut files: Vec<std::path::PathBuf> = if let Some(index) = index {
             let text = std::fs::read_to_string(&index)
                 .with_context(|| format!("reading {}", index.display()))?;
             let json: serde_json::Value = serde_json::from_str(&text)
@@ -380,6 +496,14 @@ impl SafeTensorsSet {
                 .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
                 .collect()
         };
+        // A second copy of the same weights, under other names.
+        let second = |f: &Path| {
+            f.file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"consolidated"))
+        };
+        if files.iter().any(|f| !second(f)) {
+            files.retain(|f| !second(f));
+        }
         files.sort();
         if files.is_empty() {
             bail!("{} holds no .safetensors files", dir.display());
@@ -445,14 +569,16 @@ impl SafeTensorsSet {
     /// Tensor `name` widened to `f32`, with its shape; an eight-bit float
     /// weight multiplied by its scales, from whichever shard holds them.
     pub fn tensor(&self, name: &str) -> Result<(Vec<f32>, &[usize])> {
-        let (mut values, shape, dtype) = self.shard(name)?.decoded(name)?;
-        if is_fp8(dtype) {
-            scale_fp8(&mut values, shape, name, |n| {
-                self.has(n)
-                    .then(|| self.shard(n)?.decoded(n).map(|(v, s, _)| (v, s.to_vec())))
-            })?;
-        }
-        Ok((values, shape))
+        let stored = self.shard(name)?.stored(name)?;
+        Ok((self.rows(name, 0..stored.rows())?, stored.shape))
+    }
+
+    /// Rows `rows` of tensor `name`, as [`Self::tensor`] reads them: a part
+    /// of a table too large to hold.
+    pub fn rows(&self, name: &str, rows: Range<usize>) -> Result<Vec<f32>> {
+        self.shard(name)?.stored(name)?.scaled(name, rows, |n| {
+            self.has(n).then(|| self.shard(n)?.stored(n))
+        })
     }
 }
 
@@ -564,6 +690,80 @@ mod tests {
         assert_eq!(e5m2(0x3C), 1.0);
         assert_eq!(e5m2(0x7B), 57344.0);
         assert_eq!(e5m2(0xC0), -2.0);
+    }
+
+    /// Scales stored as exponents, under the name some checkpoints give them,
+    /// and a run of rows that starts and ends inside a block.
+    #[test]
+    fn exponent_scales_apply_to_any_run_of_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tensors(
+            &dir.path().join("model.safetensors"),
+            &[
+                ("l.weight", "F8_E4M3", vec![5, 4], vec![0x38u8; 20]),
+                // 2^0, 2^1, 2^2, 2^3, 2^-1, 2^-2 over 2x2 blocks.
+                (
+                    "l.scale",
+                    "F8_E8M0",
+                    vec![3, 2],
+                    vec![127, 128, 129, 130, 126, 125],
+                ),
+                ("other.scale", "F8_E8M0", vec![2], vec![127, 0]),
+            ],
+        );
+        let set = SafeTensorsSet::open_dir(dir.path()).unwrap();
+        assert_eq!(set.names(), vec!["l.weight", "other.scale"]);
+        let (whole, _) = set.tensor("l.weight").unwrap();
+        assert_eq!(whole[..4], [1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(whole[8..12], [4.0, 4.0, 8.0, 8.0]);
+        assert_eq!(whole[16..], [0.5, 0.5, 0.25, 0.25]);
+        for first in 0..5 {
+            for end in first..=5 {
+                let rows = set.rows("l.weight", first..end).unwrap();
+                assert_eq!(rows, whole[first * 4..end * 4], "{first}..{end}");
+            }
+        }
+        assert_eq!(
+            set.tensor("other.scale").unwrap().0,
+            vec![1.0, 2f32.powi(-127)]
+        );
+        assert!(e8m0(0xFF).is_nan());
+    }
+
+    /// Exponents stored as plain bytes, scales under Mistral's name, and a
+    /// last block cut short: 5 rows in blocks of 4, not of 3.
+    #[test]
+    fn scales_in_bytes_and_short_last_blocks_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tensors(
+            &dir.path().join("consolidated-00001.safetensors"),
+            &[
+                ("a.weight", "F8_E4M3", vec![5, 2], vec![0x38u8; 10]),
+                ("a.weight_scale_inv", "U8", vec![2, 1], vec![128, 126]),
+                ("b.weight", "F8_E4M3", vec![1, 2], vec![0x38u8; 2]),
+                (
+                    "b.qscale_weight",
+                    "F32",
+                    vec![1, 1],
+                    3f32.to_le_bytes().to_vec(),
+                ),
+                ("c.weight", "F8_E4M3", vec![9, 1], vec![0x38u8; 9]),
+                ("c.weight_scale_inv", "U8", vec![4, 1], vec![127; 4]),
+            ],
+        );
+        std::fs::write(
+            dir.path().join("consolidated.safetensors.index.json"),
+            r#"{"weight_map": {"a.weight": "consolidated-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        let set = SafeTensorsSet::open_dir(dir.path()).unwrap();
+        assert_eq!(set.names(), vec!["a.weight", "b.weight", "c.weight"]);
+        let (a, _) = set.tensor("a.weight").unwrap();
+        assert_eq!(a, [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.5, 0.5]);
+        assert_eq!(set.rows("a.weight", 4..5).unwrap(), [0.5, 0.5]);
+        assert_eq!(set.tensor("b.weight").unwrap().0, [3.0, 3.0]);
+        // No block size gives nine rows four blocks.
+        assert!(set.tensor("c.weight").is_err());
     }
 
     /// An eight-bit float weight reads multiplied by its block scales, in

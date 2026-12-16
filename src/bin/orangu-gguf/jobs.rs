@@ -28,6 +28,7 @@
 //! looks for it at that path and then under its models directory.
 
 use anyhow::{Context, Result, anyhow, bail};
+use orangu::engine::backend::vulkan::prefill_is_unpadded;
 use orangu::engine::calibrate::{self, Measurer};
 use orangu::engine::importance::Entry;
 use orangu::workers::protocol::{Message, read_frame, write_message};
@@ -35,11 +36,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::kl;
 use crate::node::Claimed;
+use crate::place::{Opened, Place};
 
 /// How much of a model file its identity hashes.
 const IDENTITY_BYTES: u64 = 16 << 20;
@@ -135,10 +138,10 @@ impl Bytes {
     pub fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn f64(&mut self, v: f64) {
+    pub fn f64(&mut self, v: f64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn raw(&mut self, v: &[u8]) {
+    pub fn raw(&mut self, v: &[u8]) {
         self.0.extend_from_slice(v);
     }
     pub fn string(&mut self, v: &str) {
@@ -166,6 +169,9 @@ impl Bytes {
 pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self(data)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.0.len() < n {
             bail!("a job's payload is cut short");
@@ -177,13 +183,14 @@ impl<'a> Reader<'a> {
     pub fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into()?))
     }
-    fn f64(&mut self) -> Result<f64> {
+    pub fn f64(&mut self) -> Result<f64> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into()?))
     }
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.take(N)?.try_into()?)
     }
-    fn len(&mut self, each: usize) -> Result<usize> {
+    /// A count of items at least `each` bytes long.
+    pub fn len(&mut self, each: usize) -> Result<usize> {
         let n = self.u64()? as usize;
         if n.saturating_mul(each) > self.0.len() {
             bail!("a job's payload is cut short");
@@ -272,6 +279,13 @@ pub struct Tally {
 }
 
 impl Tally {
+    /// Counts one token of negative log-probability `nll`.
+    pub fn score(&mut self, nll: f64) {
+        self.nll += nll;
+        self.nll2 += nll * nll;
+        self.count += 1;
+    }
+
     pub fn add(&mut self, other: Tally) {
         self.nll += other.nll;
         self.nll2 += other.nll2;
@@ -294,14 +308,21 @@ impl Tally {
 
     fn encode(&self) -> Vec<u8> {
         let mut w = Bytes::default();
-        w.f64(self.nll);
-        w.f64(self.nll2);
-        w.u64(self.count);
+        self.write(&mut w);
         w.0
     }
 
     fn decode(data: &[u8]) -> Result<Self> {
-        let mut r = Reader(data);
+        Self::read(&mut Reader(data))
+    }
+
+    pub fn write(&self, w: &mut Bytes) {
+        w.f64(self.nll);
+        w.f64(self.nll2);
+        w.u64(self.count);
+    }
+
+    pub fn read(r: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             nll: r.f64()?,
             nll2: r.f64()?,
@@ -312,44 +333,26 @@ impl Tally {
 
 /// A model loaded to score windows, on the host.
 pub struct Scorer {
-    model: Arc<dyn orangu::engine::arch::ModelForward>,
+    model: Opened,
 }
 
 impl Scorer {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, place: &Place) -> Result<Self> {
         let loaded = orangu::engine::loader::LoadedModel::open(path)
             .with_context(|| format!("loading {}", path.display()))?;
-        let backend: Arc<dyn orangu::engine::backend::Backend> =
-            Arc::new(orangu::engine::backend::CpuBackend);
-        Ok(Self {
-            model: orangu::engine::build::model(&loaded, &backend)?,
-        })
+        let opened = place.clone().open(&loaded)?;
+        eprintln!("perplexity: reading on {}", opened.on);
+        Ok(Self { model: opened })
     }
 
     /// The tokens of `window` from position `first + 1` on, scored: each
     /// one's negative log-probability given everything before it.
     pub fn score(&self, window: &[u32], first: usize) -> Result<Tally> {
         let n = window.len();
-        let mut cache = self.model.new_kv_cache(n);
-        let rows = match self.model.forward_all_logits(&mut cache, window, 0, 0) {
-            Ok(rows) => rows,
-            Err(_) => {
-                let mut cache = self.model.new_kv_cache(n);
-                let mut rows = Vec::with_capacity(n);
-                for (pos, &token) in window.iter().enumerate() {
-                    rows.push(self.model.forward(&mut cache, &[token], pos, 0)?);
-                }
-                rows
-            }
-        };
+        let rows = self.model.rows(window)?;
         let mut tally = Tally::default();
         for (i, row) in rows.iter().enumerate().take(n - 1).skip(first) {
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let sum: f64 = row.iter().map(|&v| (v as f64 - max).exp()).sum();
-            let nll = max + sum.ln() - row[window[i + 1] as usize] as f64;
-            tally.nll += nll;
-            tally.nll2 += nll * nll;
-            tally.count += 1;
+            tally.score(kl::log_sum(row) - row[window[i + 1] as usize] as f64);
         }
         Ok(tally)
     }
@@ -362,6 +365,7 @@ pub enum Session {
     None,
     Imatrix(Measurer),
     Perplexity(Scorer),
+    Kl(crate::eval::Pair),
     Quantize(Box<Source>),
     Train(Box<dyn crate::cotrain::Trainee>),
 }
@@ -503,6 +507,16 @@ fn call_on(
     }
 }
 
+/// Where a node reads a job's models: its own best device, or the cores when
+/// the top asked for them or did not say.
+fn asked_place(r: &mut Reader<'_>) -> Result<Place> {
+    Place::choose(if r.u64().unwrap_or(1) == 0 {
+        "auto"
+    } else {
+        "cpu"
+    })
+}
+
 /// A node's answer to one [`Message::Job`].
 pub fn serve(session: &mut Session, name: &str, data: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader(data);
@@ -526,8 +540,16 @@ pub fn serve(session: &mut Session, name: &str, data: &[u8]) -> Result<Vec<u8>> 
             let model = ModelRef::decode(&mut r)?.locate()?;
             let chunk = r.u64()? as usize;
             *session = match job.as_str() {
-                "imatrix" => Session::Imatrix(Measurer::open(&model, chunk)?),
-                "perplexity" => Session::Perplexity(Scorer::open(&model)?),
+                "imatrix" => Session::Imatrix(measurer(&model, chunk, &asked_place(&mut r)?)?),
+                "perplexity" => Session::Perplexity(Scorer::open(&model, &asked_place(&mut r)?)?),
+                "kl" => {
+                    let candidate = ModelRef::decode(&mut r)?.locate()?;
+                    Session::Kl(crate::eval::Pair::open(
+                        &model,
+                        &candidate,
+                        &asked_place(&mut r)?,
+                    )?)
+                }
                 "quantize" => Session::Quantize(Box::new(Source {
                     set: crate::shards::Source::open(&model)?,
                     requantize: chunk != 0,
@@ -603,6 +625,14 @@ pub fn serve(session: &mut Session, name: &str, data: &[u8]) -> Result<Vec<u8>> 
                 Ok(s.score(&window, first)?.encode())
             }
             _ => bail!("no model is open to score"),
+        },
+        "kl" => match session {
+            Session::Kl(pair) => {
+                let chunk = r.tokens()?;
+                let first = r.u64()? as usize;
+                Ok(pair.compare(&chunk, first)?.encode())
+            }
+            _ => bail!("no models are open to compare"),
         },
         other => bail!("a gguf node does not take {other}"),
     }
@@ -833,6 +863,20 @@ fn claim_now(job: &str) -> Vec<Claimed> {
     claimed
 }
 
+/// `model` opened at `place` to measure chunks of `chunk` tokens.
+fn measurer(model: &Path, chunk: usize, place: &Place) -> Result<Measurer> {
+    let mut place = if prefill_is_unpadded(chunk) {
+        place.clone()
+    } else {
+        Place::cpu()
+    };
+    Measurer::open(model, chunk, |loaded| {
+        let (backend, on) = place.backend(loaded)?;
+        eprintln!("measuring on {on}");
+        Ok(backend)
+    })
+}
+
 /// Measures an importance matrix over `text` into `out`, dividing the
 /// chunks over `links` as well as this node.
 pub fn imatrix(
@@ -840,14 +884,16 @@ pub fn imatrix(
     text: &Path,
     out: &Path,
     chunk: usize,
+    place: &Place,
     mut links: Vec<Claimed>,
 ) -> Result<()> {
     let parts = calibrate::text_chunks(model, text, chunk, None)?;
-    let measurer = Measurer::open(model, chunk)?;
+    let measurer = measurer(model, chunk, place)?;
     let mut open = Bytes::default();
     open.string("imatrix");
     ModelRef::of(model)?.encode(&mut open);
     open.u64(chunk as u64);
+    open.u64(place.is_cpu() as u64);
     let total = parts.len();
     let started = Instant::now();
     let mut stats = BTreeMap::new();
@@ -874,7 +920,8 @@ pub fn imatrix(
         },
     )?;
     report.print("imatrix");
-    calibrate::finish(out, &stats, text, total, chunk)
+    let on = (!place.is_cpu()).then(|| place.name());
+    calibrate::finish(out, &stats, text, total, chunk, on.as_deref())
 }
 
 /// The perplexity of `model` over `text`, in windows of `window` tokens
@@ -883,15 +930,17 @@ pub fn perplexity(
     model: &Path,
     text: &Path,
     window: usize,
+    place: &Place,
     mut links: Vec<Claimed>,
 ) -> Result<Tally> {
     let windows = calibrate::text_chunks(model, text, window, None)?;
-    let scorer = Scorer::open(model)?;
+    let scorer = Scorer::open(model, place)?;
     let first = window / 2;
     let mut open = Bytes::default();
     open.string("perplexity");
     ModelRef::of(model)?.encode(&mut open);
     open.u64(window as u64);
+    open.u64(place.is_cpu() as u64);
     let mut tally = Tally::default();
     let total = windows.len();
     let report = run(
@@ -951,7 +1000,7 @@ mod tests {
         let windows: Vec<Vec<u32>> = (0..28)
             .map(|w| (0..16).map(|i| ((w * 7 + i * 3) % vocab) as u32).collect())
             .collect();
-        let scorer = Scorer::open(&path).unwrap();
+        let scorer = Scorer::open(&path, &Place::cpu()).unwrap();
         let mut open = Bytes::default();
         open.string("perplexity");
         ModelRef::of(&path).unwrap().encode(&mut open);

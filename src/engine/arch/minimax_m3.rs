@@ -23,7 +23,8 @@
 //! - **Attention** is plain GQA (64 query heads over 4 key/value heads of
 //!   128) with a per-head QK RMSNorm and **partial** NEOX rotation: only the
 //!   leading `rope.dimension_count` (64) of each head's 128 values rotate.
-//!   The twist is **MiniMax Sparse Attention (MSA)** on every layer from
+//!   The twist is **MiniMax Sparse Attention (MSA)** on the layers
+//!   `attention.indexer.types` names — without that key, every one from
 //!   `leading_dense_block_count` on: positions are cut into
 //!   `attention.indexer.block_size` blocks, a small indexer (one 128-wide
 //!   query head per key/value group, one shared 128-wide key per token,
@@ -161,8 +162,7 @@ struct MinimaxLayer {
     /// `[head_dim]`, the same vector for every head, before rotation.
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    /// `Some` on the sparse layers — every one from
-    /// `leading_dense_block_count` on.
+    /// `Some` on the sparse layers.
     indexer: Option<MsaIndexer>,
     ffn_norm: Vec<f32>,
     ffn: LayerFfn,
@@ -229,10 +229,11 @@ impl MinimaxM3Model {
             .matrix("output.weight")
             .context("loading output.weight")?;
 
+        let sparse = super::dsa::indexer_types(loaded, n_layer, |il| il >= n_dense);
         let kv_dim = config.n_head_kv * config.head_dim;
         let mut kv_dims = vec![kv_dim; n_layer];
         let mut layers = Vec::with_capacity(n_layer);
-        for il in 0..n_layer {
+        for (il, &sparse) in sparse.iter().enumerate() {
             let get = |suffix: &str| -> Result<Vec<f32>> {
                 let name = format!("blk.{il}.{suffix}");
                 Ok(loaded
@@ -247,7 +248,7 @@ impl MinimaxM3Model {
                     .with_context(|| format!("loading {name}"))
             };
             let dense = il < n_dense;
-            let indexer = if dense {
+            let indexer = if !sparse {
                 None
             } else {
                 let cache_slot = kv_dims.len();

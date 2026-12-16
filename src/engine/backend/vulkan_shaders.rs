@@ -10723,6 +10723,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// `y[c] = sum over rows r of x[r * em.len + c]^2` for the `em.len` columns
+/// of `em.aux` rows, from the row whose number is in the bits of `em.extra`:
+/// what an importance matrix keeps of a matmul's input
+/// (`engine::importance`). `elem3` bindings.
+const COLUMN_SQUARES_SHADER_BODY: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32>;
+@group(0) @binding(2) var<uniform> em: ElemMeta;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x;
+    if (c >= em.len) {
+        return;
+    }
+    let first = bitcast<u32>(em.extra);
+    var sum = 0.0;
+    for (var r = first; r < first + em.aux; r = r + 1u) {
+        let v = x[r * em.len + c];
+        sum = sum + v * v;
+    }
+    y[c] = sum;
+}
+"#;
+
+pub fn shader_source_column_squares() -> String {
+    format!("{ELEM_META}\n{COLUMN_SQUARES_SHADER_BODY}")
+}
+
 /// The blockwise Hadamard rotation of `engine::hadamard` on the device:
 /// `x` is `n_rows` rows of `em.len` elements, each row `em.len / BLOCK`
 /// independent blocks, and one workgroup transforms one block in place —

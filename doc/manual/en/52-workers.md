@@ -145,7 +145,7 @@ secret = a-long-random-string
 
 Every node of a channel listens on the same `port`. Start each one with the
 model: `orangu-server unsloth/Qwen3-32B-GGUF:Q4_K_M`. At start and every
-`scan` seconds (10 minutes by default) a node scans its IPv4 networks — every address of each, or the /22 around its own
+`scan` seconds (10 minutes by default) a node scans its IPv4 networks (on Linux, not those of an interface with no link) — every address of each, or the /22 around its own
 address on a wider network — on that port, and asks whoever answers whether
 it is on `lab`. The name itself never crosses the network, only a hash of
 it keyed by the `secret`, and a node on another channel, or with another

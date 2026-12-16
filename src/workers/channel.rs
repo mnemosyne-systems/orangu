@@ -43,6 +43,14 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Addresses dialed at once.
 pub const IN_FLIGHT: usize = 64;
 
+/// The most addresses a scan probes [`SMALL_IN_FLIGHT`] at a time: as many
+/// as the kernel's neighbour table holds by default.
+const SMALL_SCAN: usize = 1024;
+
+/// Probes in flight in a small scan, within the open files a process is
+/// allowed by default.
+const SMALL_IN_FLIGHT: usize = if cfg!(target_os = "linux") { 256 } else { 128 };
+
 /// What a node sends and compares instead of its channel's name. With a
 /// `[workers].secret` the secret keys it, so only nodes that share the
 /// secret recognise each other's probes; without one anybody who knows the
@@ -349,15 +357,31 @@ pub fn scan_hosts(networks: &[(Ipv4Addr, u8)]) -> Vec<Ipv4Addr> {
     out
 }
 
-/// Every address of this machine's IPv4 networks, loopback aside, each
-/// once.
+/// Whether anything is plugged into `interface`. A bridge no machine is on
+/// keeps its address, and every probe of its network waits for nothing.
+/// What cannot be told counts as plugged in.
+fn has_link(interface: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/sys/class/net/{interface}/carrier"))
+            .map_or(true, |carrier| carrier.trim() != "0")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = interface;
+        true
+    }
+}
+
+/// Every address of this machine's IPv4 networks, loopback and networks
+/// nothing is plugged into aside, each once.
 pub fn local_hosts() -> Vec<Ipv4Addr> {
     let mut out: Vec<Ipv4Addr> = Vec::new();
     for interface in if_addrs::get_if_addrs().unwrap_or_default() {
         let if_addrs::IfAddr::V4(v4) = interface.addr else {
             continue;
         };
-        if v4.ip.is_loopback() || v4.ip.is_link_local() {
+        if v4.ip.is_loopback() || v4.ip.is_link_local() || !has_link(&interface.name) {
             continue;
         }
         out.extend(hosts(v4.ip, v4.prefixlen));
@@ -501,16 +525,27 @@ pub fn lease(
     }
 }
 
-/// Probes `port` on every one of `hosts`, [`IN_FLIGHT`] at a time, and
-/// returns every answer from a node on `channel`: a node reachable at
-/// several addresses answers at each ([`one_per_node`] merges them).
-/// Probes `addrs`, [`IN_FLIGHT`] at a time: the nodes of the channel among
-/// them.
+/// Probes made at a time over `addrs` addresses: a small scan goes wider,
+/// since nearly all of it is waiting for addresses nobody has. A large one
+/// stays at [`IN_FLIGHT`]: each unanswered address holds an entry in the
+/// kernel's neighbour table for seconds, and a full table loses the nodes
+/// that are there.
+fn in_flight(addrs: usize) -> usize {
+    let width = if addrs <= SMALL_SCAN {
+        SMALL_IN_FLIGHT
+    } else {
+        IN_FLIGHT
+    };
+    width.min(addrs)
+}
+
+/// Probes `addrs`, a bounded number at a time: the nodes of the channel
+/// among them.
 pub fn probe_all(addrs: &[SocketAddr], channel: &[u8; 32], tls: Option<&Tls>) -> Vec<Found> {
     let next = AtomicUsize::new(0);
     let found = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..IN_FLIGHT.min(addrs.len()) {
+        for _ in 0..in_flight(addrs.len()) {
             scope.spawn(|| {
                 while let Some(addr) = addrs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if let Some(f) = probe(*addr, channel, tls) {
@@ -523,6 +558,9 @@ pub fn probe_all(addrs: &[SocketAddr], channel: &[u8; 32], tls: Option<&Tls>) ->
     found.into_inner().unwrap()
 }
 
+/// Probes `port` on every one of `hosts`, and returns every answer from a
+/// node on `channel`: a node reachable at several addresses answers at each
+/// ([`one_per_node`] merges them).
 pub fn scan(hosts: &[Ipv4Addr], port: u16, channel: &[u8; 32], tls: Option<&Tls>) -> Vec<Found> {
     let addrs: Vec<SocketAddr> = hosts
         .iter()
@@ -571,6 +609,21 @@ mod tests {
         assert_eq!(hosts[0], Ipv4Addr::new(10, 0, 0, 1));
         assert_eq!(*hosts.last().unwrap(), Ipv4Addr::new(10, 0, 3, 254));
         assert_eq!(network_hosts(Ipv4Addr::new(10, 0, 0, 0), 16).len(), 65534);
+    }
+
+    #[test]
+    fn only_a_small_scan_goes_wide() {
+        assert_eq!(in_flight(0), 0);
+        assert_eq!(in_flight(3), 3);
+        assert_eq!(in_flight(506), SMALL_IN_FLIGHT);
+        assert_eq!(in_flight(SMALL_SCAN + 1), IN_FLIGHT);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interface_that_cannot_be_asked_counts_as_linked() {
+        assert!(has_link("lo"));
+        assert!(has_link("no-such-interface"));
     }
 
     #[test]

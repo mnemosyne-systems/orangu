@@ -287,6 +287,16 @@ pub fn fetch_all(manifest: &Manifest, dir: &Path, jobs: usize) -> Result<Vec<Pat
     results.into_iter().collect()
 }
 
+/// Where [`fetch_all`] puts a source, or finds it.
+pub fn home(repo: &Repository, dir: &Path) -> PathBuf {
+    let url = repo.url.trim();
+    match classify(&repo.url) {
+        Source::Directory => PathBuf::from(url),
+        Source::Document if !url.contains("://") => PathBuf::from(url),
+        _ => dir.join(repo.slug()),
+    }
+}
+
 /// `git clone --depth 1`, or nothing if the clone is already there.
 fn clone(repo: &Repository, dest: &Path) -> Result<(PathBuf, &'static str)> {
     if dest.is_dir() {
@@ -574,7 +584,7 @@ fn wanted_name(path: &Path) -> bool {
 const MAX_DECOMPRESSED: u64 = 64 << 20;
 
 /// Whether `path` names a PDF.
-fn is_pdf(path: &Path) -> bool {
+pub fn is_pdf(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }

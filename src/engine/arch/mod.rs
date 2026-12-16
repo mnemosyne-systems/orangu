@@ -3172,7 +3172,7 @@ pub fn project_expert(
     }
     if crate::engine::importance::recording() {
         crate::engine::importance::record(
-            weights.expert_span(expert).as_ptr() as usize,
+            weights.expert_span(expert).as_ptr() as usize + first_row * weights.row_bytes(),
             weights.in_dim,
             n_rows,
             inputs.iter().copied(),

@@ -2914,6 +2914,23 @@ for Q and `n_head_kv` for K). The adapter is in checkpoint order, so
 added to the wrong rows. Other architectures are converted unpermuted
 and need nothing.
 
+The delta rule of `qwen35`, `qwen35moe` and `qwen4exp` needs another. With
+more value heads than key heads, their converters tile the value heads
+(`Transform::TileHeads`: head `g · per_group + j` of the checkpoint becomes
+head `j · groups + g`). That affects the rows of `attn_qkv` after its query
+and key rows, the rows of `attn_gate`, and the columns of `ssm_out`. `target_of`
+marks those pairs (`Tile`), and `TextLora::merge` first regroups their up
+projection's rows, or the down projection's columns for `ssm_out`. It reads
+the head counts from the file's `ssm.group_count`, `ssm.time_step_rank` and
+`ssm.state_size` (`LoadedModel::metadata_u64`), as the architectures do.
+
+Routed experts are named one at a time (`mlp.experts.<e>.gate_proj` and the
+rest) and kept apart from the other pairs. `merge_experts` copies each stacked
+tensor's bytes, merges every adapted expert's slice through
+`ExpertQuantMatrix::expert` and `LoraPair::merge_into`, writes it into the
+copy, and swaps the copy in. The cache holds whole tensors, so an adapter
+with expert pairs is merged at every start.
+
 `TextLora::merge` checks every pair's shape against `LoadedModel::matrix`
 first, so a mismatched or missing tensor fails before any work, then
 reuses the image adapter's machinery: `LoraPair::merge_into` for each
@@ -2931,8 +2948,11 @@ matrix.
 The tests in `text_lora.rs` cover the name mapping, the scale and the
 refused configurations, the rotary permutation's identity with the
 permuted product, and opening a `peft` directory for `llama` (permuted)
-and `qwen3` (not). The merge itself is `LoraPair::merge_into`, tested in
-`image::lora`.
+and `qwen3` (not), the expert and delta-rule names and the head tiling. The
+merge itself is `LoraPair::merge_into`, tested in `image::lora`. That the
+merged experts and regrouped delta rule give the trained model's logits is
+tested from `orangu-gguf` (`lora::tests::the_server_merges_what_was_trained`),
+which trains the pairs.
 
 ### Constrained decoding (`engine::constraint`, `engine::sampling::Constraint`)
 

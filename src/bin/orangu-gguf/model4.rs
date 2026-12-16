@@ -75,6 +75,7 @@ use crate::model::{
     silu,
 };
 use crate::stages::{Stage, time};
+use crate::train::IGNORED;
 use crate::vector::{self, V8};
 use rayon::prelude::*;
 
@@ -4126,12 +4127,21 @@ impl Model {
         time(Stage::OutputHead, || {
             let mut logits = Aligned::to_overwrite(t * vocab);
             matmul(&mut logits, x, out_w, t, h, vocab);
-            let inv = weight / t as f32;
+            // The mean is over the targets that are learned.
+            let ignored = targets.iter().filter(|&&id| id == IGNORED).count();
+            let counted = (t - ignored).max(1);
+            let inv = weight / counted as f32;
             // Each row's softmax side by side; the losses summed in row order.
             let losses: Vec<f64> = logits
                 .par_chunks_mut(vocab)
                 .zip(targets.par_iter())
                 .map(|(row, &target)| {
+                    if target == IGNORED {
+                        if want {
+                            row.fill(0.0);
+                        }
+                        return 0.0;
+                    }
                     let sum = vector::exp_shifted(row);
                     let loss = ((row[target as usize] / sum).max(f32::MIN_POSITIVE) as f64).ln();
                     if want {
@@ -4143,7 +4153,7 @@ impl Model {
                 })
                 .collect();
             let loss = -losses.iter().sum::<f64>();
-            (logits, (loss / t as f64) as f32)
+            (logits, (loss / counted as f64) as f32)
         })
     }
 
@@ -4397,7 +4407,7 @@ impl Loss {
 
     /// The head's share of the objective.
     #[cfg(test)]
-    fn weighted_head(&self) -> f32 {
+    pub(crate) fn weighted_head(&self) -> f32 {
         self.head.map_or(0.0, |h| MTP_WEIGHT * h.loss)
     }
 }
@@ -5508,6 +5518,55 @@ pub(crate) mod tests {
         })
     }
 
+    /// A target marked as ignored adds nothing: the loss is the mean over the
+    /// others, and two halves' gradients weighted by their counts add up to
+    /// the whole one's.
+    #[test]
+    fn ignored_targets_are_not_learned() {
+        use crate::train::IGNORED;
+        let cfg = Config {
+            aux_coef: 0.0,
+            ..tiny_of(Arch::Qwen35Moe)
+        };
+        let model = Model::new(cfg.clone(), 5);
+        let tokens: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
+        let targets: Vec<u32> = vec![1, 4, 1, 5, 9, 2, 6, 5, 3, 5];
+        let first: Vec<u32> = (0..10)
+            .map(|i| if i < 4 { targets[i] } else { IGNORED })
+            .collect();
+        let rest: Vec<u32> = (0..10)
+            .map(|i| if i < 4 { IGNORED } else { targets[i] })
+            .collect();
+        let logits = model.logits(&tokens);
+        let v = cfg.vocab;
+        let ce = |i: usize| {
+            let row = &logits[i * v..(i + 1) * v];
+            let top = row.iter().cloned().fold(f32::MIN, f32::max);
+            let sum: f32 = row.iter().map(|x| (x - top).exp()).sum();
+            -(row[targets[i] as usize] - top - sum.ln())
+        };
+        let want: f32 = (0..4).map(ce).sum::<f32>() / 4.0;
+        let got = model.forward_backward(&tokens, &first, None).ce;
+        assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        let grad = |t: &[u32]| {
+            let mut g = Aligned::zeros(model.layout.total);
+            model.forward_backward(&tokens, t, Some(&mut g));
+            g
+        };
+        let (a, b, all) = (grad(&first), grad(&rest), grad(&targets));
+        let mut largest = 0f32;
+        for ((&a, &b), &all) in a.iter().zip(b.iter()).zip(all.iter()) {
+            largest = largest.max(all.abs());
+            assert!(
+                (4.0 * a + 6.0 * b - 10.0 * all).abs() < 1e-4 * (1.0 + 10.0 * all.abs()),
+                "{a} {b} {all}"
+            );
+        }
+        assert!(largest > 1e-3);
+        let none = vec![IGNORED; 10];
+        assert_eq!(model.forward_backward(&tokens, &none, None).ce, 0.0);
+    }
+
     /// Every tensor's largest gradient against a central difference.
     #[test]
     fn gradients_match_finite_differences() {
@@ -6405,11 +6464,18 @@ pub(crate) mod tests {
         use crate::train::{Optimizer, load, peek, save};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint.bin");
-        let refusal = |cfg: &Config| load::<Model>(&path, cfg).err().unwrap().to_string();
+        let refusal = |cfg: &Config| {
+            load::<Model>(&path, cfg, crate::moments::Moments::F32)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        let drawn =
+            crate::windows::Windows::new(1, 8, crate::windows::Mix::new([(0..100, 1.0)])).cursor();
         for cfg in every_tiny().filter(|c| c.mtp) {
             let model = Model::new(cfg.clone(), 9);
-            save(&path, &model, &Optimizer::new(model.layout.total), 5).unwrap();
-            let (back, _, _) = load::<Model>(&path, &cfg).unwrap();
+            save(&path, &model, &Optimizer::new(model.layout.total), 5, drawn).unwrap();
+            let (back, _, _) = load::<Model>(&path, &cfg, crate::moments::Moments::F32).unwrap();
             assert_eq!(back.cfg, cfg);
             assert_eq!(&back.params[..], &model.params[..]);
         }
@@ -6420,9 +6486,9 @@ pub(crate) mod tests {
             let cfg = tiny_of(arch);
             let model = Model::new(cfg.clone(), 9);
             let optimizer = Optimizer::new(model.layout.total);
-            save(&path, &model, &optimizer, 3).unwrap();
+            save(&path, &model, &optimizer, 3, drawn).unwrap();
             assert_eq!(peek(&path).unwrap(), 3);
-            let (back, _, step) = load::<Model>(&path, &cfg).unwrap();
+            let (back, _, step) = load::<Model>(&path, &cfg, crate::moments::Moments::F32).unwrap();
             assert_eq!(step, 3);
             assert_eq!(back.cfg, cfg);
             assert_eq!(&back.params[..], &model.params[..]);

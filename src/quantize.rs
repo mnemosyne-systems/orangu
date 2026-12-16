@@ -55,6 +55,8 @@ pub const GGML_TYPE_I64: u32 = 27;
 pub const GGML_TYPE_F64: u32 = 28;
 pub const GGML_TYPE_IQ1_M: u32 = 29;
 pub const GGML_TYPE_BF16: u32 = 30;
+pub const GGML_TYPE_MXFP4: u32 = 39;
+pub const GGML_TYPE_NVFP4: u32 = 40;
 
 /// The super-block width every K-quant works in.
 pub const QK_K: usize = 256;
@@ -78,7 +80,9 @@ pub fn block_size(ggml_type: u32) -> usize {
         | GGML_TYPE_Q8_K | GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ2_XS | GGML_TYPE_IQ2_S
         | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ3_S | GGML_TYPE_IQ1_S | GGML_TYPE_IQ1_M
         | GGML_TYPE_IQ4_XS => QK_K,
-        GGML_TYPE_IQ4_NL | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q5_0 | GGML_TYPE_Q5_1 => QK,
+        GGML_TYPE_IQ4_NL | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q5_0 | GGML_TYPE_Q5_1
+        | GGML_TYPE_MXFP4 => QK,
+        GGML_TYPE_NVFP4 => 2 * QK,
         _ => 1,
     }
 }
@@ -114,6 +118,8 @@ pub fn type_name(ggml_type: u32) -> &'static str {
         GGML_TYPE_IQ3_S => "IQ3_S",
         GGML_TYPE_IQ4_NL => "IQ4_NL",
         GGML_TYPE_IQ4_XS => "IQ4_XS",
+        GGML_TYPE_MXFP4 => "MXFP4",
+        GGML_TYPE_NVFP4 => "NVFP4",
         _ => "?",
     }
 }
@@ -135,6 +141,8 @@ pub fn row_bytes(ggml_type: u32, ncols: usize) -> usize {
         GGML_TYPE_Q5_0 => ncols / QK * (2 + 4 + QK / 2),
         GGML_TYPE_Q5_1 => ncols / QK * (2 + 2 + 4 + QK / 2),
         GGML_TYPE_Q8_0 => ncols / QK * (2 + QK),
+        GGML_TYPE_MXFP4 => ncols / QK * (1 + QK / 2),
+        GGML_TYPE_NVFP4 => ncols / (2 * QK) * (4 + QK),
         GGML_TYPE_IQ4_XS => ncols / QK_K * (2 + 2 + QK_K / 64 + QK_K / 2),
         GGML_TYPE_IQ2_XXS => ncols / QK_K * (2 + QK_K / 4),
         GGML_TYPE_IQ2_XS => ncols / QK_K * (2 + QK_K / 4 + QK_K / 32),
@@ -173,6 +181,11 @@ pub fn encode(ggml_type: u32, values: &[f32], ncols: usize) -> Vec<u8> {
 pub fn encode_chunk(ggml_type: u32, values: &[f32]) -> Vec<u8> {
     match ggml_type {
         GGML_TYPE_F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        // A table of small integers, which an `f32` holds exactly.
+        GGML_TYPE_I32 => values
+            .iter()
+            .flat_map(|&v| (v as i32).to_le_bytes())
+            .collect(),
         GGML_TYPE_F16 => values
             .iter()
             .flat_map(|&v| f16::from_f32(v).to_le_bytes())

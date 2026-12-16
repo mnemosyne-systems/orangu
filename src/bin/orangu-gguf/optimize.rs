@@ -28,9 +28,11 @@
 //! is measured on the model itself: the standard mixture is encoded in
 //! memory and read against the source over a text (`kl`), then each role in
 //! turn is lowered, and the KL it adds per unit of error it adds is that
-//! role's weight. The choice is then measured the same way; one over the
-//! standard's KL is chosen again under a tighter budget, a few times at
-//! most, and the standard mixture is written when none comes within it.
+//! role's weight. The choice is then measured the same way. It is taken when
+//! the interval its KL lies in, compared with the standard's token by token,
+//! ends within a small margin ([`MARGIN`]); one that does not is chosen again
+//! under a tighter budget, a few times at most, and the standard mixture is
+//! written when none does.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -43,7 +45,9 @@ use orangu::quantize as q;
 
 use crate::auto::{self, Cost};
 use crate::choose::{self, Tensor};
+use crate::interval::Interval;
 use crate::kl;
+use crate::place::Place;
 use crate::quant;
 use crate::speed::{self, PREFILL_TOKENS, Shape};
 use crate::write::TensorPlan;
@@ -56,8 +60,12 @@ pub struct Options {
     /// The most KL from the source over the calibration text, in nats; the
     /// standard mixture's own when `None`.
     pub max_kl: Option<f64>,
+    /// Chunks of the text KL is measured over.
+    pub kl_chunks: Option<usize>,
     /// The text each choice's KL is measured over.
     pub text: Option<std::path::PathBuf>,
+    /// The device the model is read on: `auto`, `cpu`, a number or a name.
+    pub device: Option<String>,
     /// Types pinned from the command line, which the choice keeps.
     pub overrides: Vec<Override>,
 }
@@ -71,9 +79,11 @@ pub struct Summary {
     pub reference: choose::Choice,
     pub chosen: choose::Choice,
     pub device: String,
-    /// The KL measured for the standard mixture and for the choice.
-    pub standard_kl: f64,
-    pub chosen_kl: f64,
+    /// What was measured of the standard mixture and of the choice.
+    pub standard: kl::Measured,
+    pub measured: kl::Measured,
+    /// The chunks they were measured over.
+    pub chunks: usize,
     /// Whether no choice came within the KL, so the standard mixture is
     /// what is written.
     pub kept_standard: bool,
@@ -168,8 +178,7 @@ pub fn file_type(plans: &[TensorPlan]) -> u32 {
         q::GGML_TYPE_Q5_K => Ftype::Q5KM.file_type(),
         q::GGML_TYPE_Q6_K => Ftype::Q6K.file_type(),
         q::GGML_TYPE_IQ4_XS => Ftype::IQ4XS.file_type(),
-        // The ggml file type of a mostly-`Q8_0` file.
-        q::GGML_TYPE_Q8_0 => 7,
+        q::GGML_TYPE_Q8_0 => Ftype::Q80.file_type(),
         _ => Ftype::Q4KM.file_type(),
     }
 }
@@ -185,6 +194,7 @@ pub fn select(
     plans: &mut [TensorPlan],
     importance: impl Fn(&str) -> Option<Vec<f32>>,
     values: impl Fn(&TensorPlan) -> Result<Vec<f32>>,
+    place: &Place,
     options: &Options,
 ) -> Result<Summary> {
     let tied = !plans.iter().any(|p| p.name == "output.weight");
@@ -240,7 +250,7 @@ pub fn select(
     // model whose standard file overflows that card, its routed experts on
     // the cores, where the server keeps them.
     let started = std::time::Instant::now();
-    let devices = speed::devices();
+    let mut devices = speed::devices();
     let (device, cores) = (&devices[0], devices.last().expect("the cores are a device"));
     let reference_bytes: u64 = (0..picked.len())
         .map(|n| {
@@ -324,12 +334,21 @@ pub fn select(
         times.push(row);
     }
 
+    // The timed weights make room on the card for the model.
+    let device_name = device.name().to_string();
+    let device_memory = match device {
+        speed::Device::Gpu { memory, .. } => *memory,
+        speed::Device::Cpu { .. } => None,
+    };
+    devices.clear();
+
     // The model in memory, at the reference's types, read against the
     // source.
+    println!("  reading on {}", place.name());
     let started = std::time::Instant::now();
     let mut model = LoadedModel::open(source)
         .with_context(|| format!("loading {} to measure", source.display()))?;
-    let reference_logits = kl::reference(&model, text)?;
+    let reference_logits = kl::reference(&model, place, text)?;
     let encode = |n: usize, ggml_type: u32| -> Result<TensorBytes> {
         let plan = &plans[picked[n]];
         let weights = values(plan)?;
@@ -346,7 +365,15 @@ pub fn select(
         model.replace_tensor(&plans[picked[n]].name, reference_types[n], bytes.clone())?;
         standard.push(bytes);
     }
-    let standard_kl = kl::kl(&model, text, &reference_logits)?;
+    let standard_measured = kl::measure(
+        &model,
+        place,
+        text,
+        text.chunks(),
+        &reference_logits,
+        |_| false,
+    )?;
+    let standard_kl = standard_measured.mean();
     println!(
         "  the standard Q4_K_M reads at KL {standard_kl:.4} over {} tokens ({:.1} s)",
         text.positions(),
@@ -369,6 +396,7 @@ pub fn select(
         })
         .sum();
     let mut measured: BTreeMap<String, f64> = BTreeMap::new();
+    let standard_role_kl = standard_measured.first(ROLE_CHUNKS).mean();
     for (role, ns) in &members {
         let lower: Vec<(usize, usize)> = ns
             .iter()
@@ -396,7 +424,10 @@ pub fn select(
             let t = tables[n][c].ggml_type;
             model.replace_tensor(&plans[picked[n]].name, t, encode(n, t)?)?;
         }
-        let lowered_kl = kl::kl(&model, text, &reference_logits)?;
+        let lowered_kl = kl::measure(&model, place, text, ROLE_CHUNKS, &reference_logits, |_| {
+            false
+        })?
+        .mean();
         for &(n, _) in &lower {
             model.replace_tensor(
                 &plans[picked[n]].name,
@@ -405,7 +436,7 @@ pub fn select(
             )?;
         }
         if added_error > 0.0 {
-            measured.insert(role.clone(), (lowered_kl - standard_kl) / added_error);
+            measured.insert(role.clone(), (lowered_kl - standard_role_kl) / added_error);
         }
     }
     let mut positive: Vec<f64> = measured.values().copied().filter(|w| *w > 0.0).collect();
@@ -482,14 +513,11 @@ pub fn select(
     }
     let reference = choose::reference(&all, &reference_types)
         .context("the reference's own types are among the candidates")?;
-    let device_room = match device {
-        speed::Device::Gpu { memory, .. } => memory.map(|total| {
-            total
-                .saturating_sub(DEVICE_HEADROOM)
-                .max(reference.device_bytes)
-        }),
-        speed::Device::Cpu { .. } => None,
-    };
+    let device_room = device_memory.map(|total| {
+        total
+            .saturating_sub(DEVICE_HEADROOM)
+            .max(reference.device_bytes)
+    });
     let mut limits = choose::default_limits(&reference, device_room);
     if let Some(max) = options.max_bytes {
         limits.max_bytes = max;
@@ -512,6 +540,7 @@ pub fn select(
     // most [`ROUNDS`] times. A choice no round brings within the KL is not
     // written: the standard mixture is.
     let mut outcome = None;
+    let mut refused: Option<Vec<u32>> = None;
     for round in 1..=ROUNDS {
         let by_group = choose::choose(&grouped, &limits, prices);
         let mut types = reference_types.clone();
@@ -525,6 +554,10 @@ pub fn select(
             ..choose::evaluate(&all, &types, by_group.family)
                 .context("every chosen type is among its tensor's candidates")?
         };
+        // The same types read the same: nothing smaller in error is left.
+        if refused.as_ref() == Some(&chosen.types) {
+            break;
+        }
         for (n, &t) in chosen.types.iter().enumerate() {
             let bytes = if t == reference_types[n] {
                 standard[n].clone()
@@ -533,23 +566,35 @@ pub fn select(
             };
             model.replace_tensor(&plans[picked[n]].name, t, bytes)?;
         }
-        let chosen_kl = kl::kl(&model, text, &reference_logits)?;
+        let judge = |m: &kl::Measured| Verdict::of(m, &standard_measured, options.max_kl);
+        let measured = kl::measure(
+            &model,
+            place,
+            text,
+            text.chunks(),
+            &reference_logits,
+            |so_far| so_far.chunks() >= REFUSE_AFTER && judge(so_far).hopeless(),
+        )?;
+        let verdict = judge(&measured);
         println!(
-            "  round {round}: predicted KL {:.4}, measured {chosen_kl:.4} against {target:.4}",
-            chosen.error / reference.error * standard_kl
+            "  round {round}: predicted KL {:.4}, measured {:.4} over {} chunks; {verdict}",
+            chosen.error / reference.error * standard_kl,
+            measured.mean(),
+            measured.chunks()
         );
-        if chosen_kl <= target {
-            outcome = Some((chosen, chosen_kl));
+        if verdict.accepted() {
+            outcome = Some((chosen, measured));
             break;
         }
-        // By the square of the miss: the measured KL moves less than the
-        // prediction does.
-        limits.max_error *= (target / chosen_kl).powi(2);
+        // From the choice's own error, which is often well below the budget:
+        // types come in steps, and a budget above it would choose it again.
+        limits.max_error = limits.max_error.min(chosen.error) * verdict.tightening(measured.mean());
+        refused = Some(chosen.types);
     }
     let kept_standard = outcome.is_none();
-    let (chosen, chosen_kl) = match outcome {
+    let (chosen, measured) = match outcome {
         Some(found) => found,
-        None => (reference.clone(), standard_kl),
+        None => (reference.clone(), standard_measured.clone()),
     };
     for (&i, &ggml_type) in picked.iter().zip(&chosen.types) {
         plans[i].ggml_type = ggml_type;
@@ -557,11 +602,131 @@ pub fn select(
     Ok(Summary {
         reference,
         chosen,
-        device: device.name().to_string(),
-        standard_kl,
-        chosen_kl,
+        device: device_name,
+        standard: standard_measured,
+        measured,
+        chunks: text.chunks(),
         kept_standard,
     })
+}
+
+/// How much more KL than the standard mixture a choice may have, as a share
+/// of the standard's own. Without any, a choice as good as the standard would
+/// be refused about always: no measurement shows two equals to be equal.
+const MARGIN: f64 = 0.05;
+
+/// The chance that any round of a choice is taken for being within the limit
+/// when it is not.
+const ERROR: f64 = 0.05;
+
+/// Chunks each role's weight is measured over. The weights only lead the
+/// choice; what is taken is decided over the whole text.
+const ROLE_CHUNKS: usize = 4;
+
+/// Chunks read before a choice can be refused for what they show. Stopping
+/// early only ever refuses, so it adds nothing to [`ERROR`].
+const REFUSE_AFTER: usize = 4;
+
+/// Whether a choice's KL is within its limit.
+#[derive(Debug, Clone, Copy)]
+struct Verdict {
+    /// What is held to the limit: the KL over the standard's, or the choice's
+    /// own against `--max-kl`.
+    interval: Interval,
+    limit: f64,
+    /// Whether `interval` is of the difference from the standard.
+    paired: bool,
+}
+
+impl Verdict {
+    fn of(chosen: &kl::Measured, standard: &kl::Measured, max_kl: Option<f64>) -> Self {
+        // Each round is a chance to be wrong, so each gets a part of it.
+        let error = ERROR / ROUNDS as f64;
+        match max_kl {
+            Some(limit) => Verdict {
+                interval: chosen.interval(error),
+                limit,
+                paired: false,
+            },
+            None => Verdict {
+                interval: chosen.over(standard, error),
+                limit: standard.mean() * MARGIN,
+                paired: true,
+            },
+        }
+    }
+
+    fn accepted(&self) -> bool {
+        self.interval.high() <= self.limit
+    }
+
+    /// The whole interval is past the limit.
+    fn hopeless(&self) -> bool {
+        self.interval.low() > self.limit
+    }
+
+    /// What the error budget is multiplied by for the next round, when a
+    /// choice measured at `kl` was not accepted: the square of the KL that
+    /// would have been over the one there was, since the measured KL moves
+    /// less than the prediction does.
+    fn tightening(&self, kl: f64) -> f64 {
+        let over = self.interval.high() - self.limit;
+        ((kl - over) / kl).clamp(0.5, 0.97).powi(2)
+    }
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Interval { mean, .. } = self.interval;
+        let (low, high) = (self.interval.low(), self.interval.high());
+        if self.paired {
+            write!(
+                f,
+                "{mean:+.4} from the standard ({low:+.4} to {high:+.4}), at most {:+.4}",
+                self.limit
+            )?;
+        } else {
+            write!(
+                f,
+                "between {low:.4} and {high:.4}, at most {:.4}",
+                self.limit
+            )?;
+        }
+        f.write_str(if self.accepted() {
+            ": taken"
+        } else {
+            ": not shown"
+        })
+    }
+}
+
+impl Summary {
+    /// The `quantize.auto.*` keys: what the choice was measured over and how
+    /// it did.
+    pub fn metadata(&self) -> Vec<(String, GgufValue)> {
+        let key = |name: &str| format!("quantize.auto.{name}");
+        vec![
+            (key("kl_chunks"), GgufValue::U32(self.chunks as u32)),
+            (
+                key("kl_tokens"),
+                GgufValue::U32(self.measured.kl.len() as u32),
+            ),
+            (key("kl"), GgufValue::F32(self.measured.mean() as f32)),
+            (
+                key("kl_standard"),
+                GgufValue::F32(self.standard.mean() as f32),
+            ),
+            (
+                key("kl_99th_percentile"),
+                GgufValue::F32(self.measured.percentile_99() as f32),
+            ),
+            (
+                key("top1_agreement"),
+                GgufValue::F32(self.measured.agreement() as f32),
+            ),
+            (key("kept_standard"), GgufValue::Bool(self.kept_standard)),
+        ]
+    }
 }
 
 /// The tensors (positions in `picked`) that take one type together: every
@@ -663,23 +828,30 @@ pub fn print(summary: &Summary, plans: &[TensorPlan]) {
     let pct = |a: f64, b: f64| (a / b - 1.0) * 100.0;
     if summary.kept_standard {
         println!(
-            "  no choice came within KL {:.4}; the standard Q4_K_M is written\n",
-            summary.standard_kl
+            "  no choice was shown to be within the limit; the standard Q4_K_M is written, at KL {:.4}\n",
+            summary.standard.mean()
         );
         return;
     }
     println!(
-        "  against the standard Q4_K_M: decode {:+.1}% and prompts {:+.1}% predicted, size {:+.1}%, KL {:.4} -> {:.4} measured{}\n",
+        "  against the standard Q4_K_M: decode {:+.1}% and prompts {:+.1}% predicted, size {:+.1}%, KL {:.4} -> {:.4} measured{}",
         pct(c.decode_us, r.decode_us),
         pct(c.prefill_us, r.prefill_us),
         pct(c.bytes as f64, r.bytes as f64),
-        summary.standard_kl,
-        summary.chosen_kl,
+        summary.standard.mean(),
+        summary.measured.mean(),
         if c.within {
             ""
         } else {
             " — no choice met every limit; this is the closest"
         }
+    );
+    println!(
+        "  one token in a hundred is past KL {:.3} -> {:.3}; the source's first choice is kept at {:.1}% -> {:.1}% of tokens\n",
+        summary.standard.percentile_99(),
+        summary.measured.percentile_99(),
+        summary.standard.agreement() * 100.0,
+        summary.measured.agreement() * 100.0
     );
 }
 
@@ -738,6 +910,48 @@ mod tests {
             plan("blk.0.attn_norm.weight", &[256], q::GGML_TYPE_F32),
         ];
         assert_eq!(file_type(&plans), quant::Ftype::Q5KM.file_type());
+    }
+
+    /// Chunks whose KL is `chunk(i)` at every position.
+    fn measured(chunk: impl Fn(usize) -> f64) -> kl::Measured {
+        kl::Measured {
+            kl: (0..16 * kl::CHUNK).map(|i| chunk(i / kl::CHUNK)).collect(),
+            agreed: vec![true; 16 * kl::CHUNK],
+        }
+    }
+
+    /// A choice is taken on what is shown, not on where its mean fell.
+    #[test]
+    fn a_choice_is_taken_only_when_its_interval_is_within() {
+        let standard = measured(|c| 0.05 + 0.01 * c as f64);
+        let taken = |m: &kl::Measured, max| Verdict::of(m, &standard, max).accepted();
+        // As good as the standard, on every chunk, and a little better.
+        assert!(taken(&standard, None));
+        assert!(taken(&measured(|c| 0.049 + 0.01 * c as f64), None));
+        // Better on average, by chunks that swing far either way.
+        let noisy = measured(|c| 0.048 + 0.01 * c as f64 + [0.05, -0.05][c % 2]);
+        assert!(noisy.mean() < standard.mean() && !taken(&noisy, None));
+        assert!(!Verdict::of(&noisy, &standard, None).hopeless());
+        // Plainly worse, which the first chunks are enough to say.
+        let worse = measured(|c| 0.07 + 0.011 * c as f64);
+        assert!(!taken(&worse, None));
+        assert!(Verdict::of(&worse.first(REFUSE_AFTER), &standard, None).hopeless());
+        // A limit of its own holds the choice's KL, with its uncertainty.
+        assert!(taken(&standard, Some(0.2)));
+        assert!(!taken(&standard, Some(standard.mean() + 1e-4)));
+    }
+
+    /// What is not taken is always chosen again under a smaller budget.
+    #[test]
+    fn a_refused_choice_tightens_the_budget() {
+        let standard = measured(|c| 0.05 + 0.01 * c as f64);
+        for chosen in [
+            measured(|c| 0.048 + 0.01 * c as f64 + [0.05, -0.05][c % 2]),
+            measured(|c| 0.3 + 0.01 * c as f64),
+        ] {
+            let by = Verdict::of(&chosen, &standard, None).tightening(chosen.mean());
+            assert!((0.25..1.0).contains(&by), "{by}");
+        }
     }
 
     #[test]

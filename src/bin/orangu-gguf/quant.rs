@@ -38,10 +38,12 @@
 
 use anyhow::{Result, bail};
 use half::f16;
+use rayon::prelude::*;
 
-// The file types this tool writes are the K-quants and the 4-bit codebook
-// types. The round-number quantizations — `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0` —
-// are not offered as file types: a K-quant beats them at every size. They
+// The file types this tool writes are the K-quants, the lattice and 4-bit
+// codebook types, and `Q8_0`, which no K-quant reaches the accuracy of. The
+// other round-number quantizations — `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` — are not
+// offered as file types: a K-quant of the same size beats each of them. They
 // are written only as the fallback for a row a K-quant's block does not
 // divide, which is where every file of that type carries them.
 pub use orangu::quantize::*;
@@ -61,6 +63,7 @@ pub enum Ftype {
     Q5KS,
     Q5KM,
     Q6K,
+    Q80,
     IQ4NL,
     IQ4XS,
     Q2KS,
@@ -93,6 +96,7 @@ impl Ftype {
             "q5_k_s" | "q5ks" => Ftype::Q5KS,
             "q5_k_m" | "q5km" | "q5_k" => Ftype::Q5KM,
             "q6_k" | "q6k" => Ftype::Q6K,
+            "q8_0" | "q80" | "q8" => Ftype::Q80,
             "iq4_nl" | "iq4nl" => Ftype::IQ4NL,
             "iq4_xs" | "iq4xs" => Ftype::IQ4XS,
             "q2_k_s" | "q2ks" => Ftype::Q2KS,
@@ -111,11 +115,10 @@ impl Ftype {
                     || other.starts_with("q4_1")
                     || other.starts_with("q5_0")
                     || other.starts_with("q5_1")
-                    || other.starts_with("q8_0")
                     || other.starts_with("q8_1") =>
             {
                 let instead = if other.starts_with("q8") {
-                    "Q6_K is a quarter smaller and nearly as accurate"
+                    "Q8_0 is the eight-bit format"
                 } else if other.starts_with("q5") {
                     "Q5_K_M is about the same size and more accurate"
                 } else {
@@ -138,10 +141,11 @@ impl Ftype {
     }
 
     /// Largest first, so a list of them reads as a size ladder.
-    pub const ALL: [Ftype; 25] = [
+    pub const ALL: [Ftype; 26] = [
         Ftype::Bf16,
         Ftype::F16,
         Ftype::F32,
+        Ftype::Q80,
         Ftype::Q6K,
         Ftype::Q5KM,
         Ftype::Q5KS,
@@ -180,6 +184,7 @@ impl Ftype {
             Ftype::Q5KS => "Q5_K_S",
             Ftype::Q5KM => "Q5_K_M",
             Ftype::Q6K => "Q6_K",
+            Ftype::Q80 => "Q8_0",
             Ftype::IQ4NL => "IQ4_NL",
             Ftype::IQ4XS => "IQ4_XS",
             Ftype::Q2KS => "Q2_K_S",
@@ -222,8 +227,9 @@ impl Ftype {
             }
             Ftype::Q5KS => "Five bits throughout. Close to Q6_K for noticeably less size.",
             Ftype::Q5KM => "Five bits, with six on the outer value and down projections.",
-            Ftype::Q6K => {
-                "Six bits. Indistinguishable from BF16 on every benchmark that matters, at 40% of the size."
+            Ftype::Q6K => "Six bits. Close to BF16 at 40% of the size.",
+            Ftype::Q80 => {
+                "Eight bits. The closest quantized file to BF16, at just over half the size."
             }
             Ftype::IQ4NL => {
                 "Four non-linear bits in 32-wide blocks. Fits rows a K-quant cannot, at Q4_K_S's size."
@@ -277,6 +283,7 @@ impl Ftype {
             Ftype::Q5KS => 16,
             Ftype::Q5KM => 17,
             Ftype::Q6K => 18,
+            Ftype::Q80 => 7,
             Ftype::IQ4NL => 25,
             Ftype::IQ4XS => 30,
             Ftype::Q2KS => 21,
@@ -321,6 +328,7 @@ impl Ftype {
             Ftype::Q4KS | Ftype::Q4KM => GGML_TYPE_Q4_K,
             Ftype::Q5KS | Ftype::Q5KM => GGML_TYPE_Q5_K,
             Ftype::Q6K => GGML_TYPE_Q6_K,
+            Ftype::Q80 => GGML_TYPE_Q8_0,
             Ftype::IQ4NL => GGML_TYPE_IQ4_NL,
             Ftype::IQ4XS => GGML_TYPE_IQ4_XS,
             Ftype::Q2KS => GGML_TYPE_Q2_K,
@@ -417,9 +425,10 @@ fn use_more_bits(layer: usize, layers: usize) -> bool {
 
 /// Whether a tensor is kept at `f32` in every file type: anything that is
 /// not a matrix, every norm, and the small tensors that steer the rest — a
-/// mixture's router, position and token-type tables, short convolutions.
+/// mixture's router, position and token-type tables, short convolutions,
+/// what mixes residual streams.
 pub fn requires_f32(name: &str, dims: &[u64]) -> bool {
-    const KEPT: [&str; 17] = [
+    const KEPT: [&str; 22] = [
         "ffn_gate_inp",
         "position_embd",
         "token_types",
@@ -437,6 +446,11 @@ pub fn requires_f32(name: &str, dims: &[u64]) -> bool {
         "altup_correct_coef",
         "altup_predict_coef",
         "indexer.proj",
+        "hc_attn_fn",
+        "hc_ffn_fn",
+        "output_hc_fn",
+        "compressor_ape",
+        "engram_gate",
     ];
     dims.len() < 2
         || name.ends_with("_norm.weight")
@@ -499,6 +513,7 @@ fn allows_quantization(name: &str, dims: &[u64], architecture: &str) -> bool {
         return false;
     }
     let kept: &[&str] = match architecture {
+        "deepseek4" | "deepseek41" => &["hc_", "compressor_ape"],
         "limite" => &["attn_gate.weight", "attn_ve_gate.weight", "mudd_"],
         "inkling2" => &[
             "_conv.weight",
@@ -680,6 +695,10 @@ impl Planner<'_> {
             ggml_type,
             fallback_from: None,
         };
+        // A table of integers is one in every format.
+        if tensor.source == GGML_TYPE_I32 {
+            return keep(GGML_TYPE_I32);
+        }
         if !self.ftype.is_quantized() {
             return keep(if requires_f32(tensor.name, tensor.dims) {
                 GGML_TYPE_F32
@@ -1005,28 +1024,47 @@ fn fallback(wanted: u32, ncols: usize) -> u32 {
 /// something worse than quantizing the original once, so it is refused with
 /// a message that says so.
 pub fn decode(ggml_type: u32, bytes: &[u8], elements: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0f32; elements];
+    decode_into(ggml_type, bytes, &mut out)?;
+    Ok(out)
+}
+
+/// Whether [`decode`] reads `ggml_type`: the float types, and the integers of
+/// a lookup table, none of them rounded by quantizing.
+pub fn is_unquantized(ggml_type: u32) -> bool {
+    matches!(
+        ggml_type,
+        GGML_TYPE_F32 | GGML_TYPE_F16 | GGML_TYPE_BF16 | GGML_TYPE_I32
+    )
+}
+
+/// Values one thread decodes at a time.
+const DECODE_CHUNK: usize = 1 << 16;
+
+/// [`decode`] into `out`, which holds as many values as `bytes` does, over
+/// every core.
+pub fn decode_into(ggml_type: u32, bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    fn each<const N: usize>(bytes: &[u8], out: &mut [f32], one: fn([u8; N]) -> f32) -> Result<()> {
+        let values = bytes.as_chunks::<N>().0;
+        if values.len() != out.len() {
+            bail!("{} bytes for {} values", bytes.len(), out.len());
+        }
+        out.par_chunks_mut(DECODE_CHUNK)
+            .zip(values.par_chunks(DECODE_CHUNK))
+            .for_each(|(out, values)| {
+                for (o, v) in out.iter_mut().zip(values) {
+                    *o = one(*v);
+                }
+            });
+        Ok(())
+    }
     match ggml_type {
-        GGML_TYPE_F32 => Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(elements)
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()),
-        GGML_TYPE_F16 => Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .take(elements)
-            .map(|b| f16::from_le_bytes(*b).to_f32())
-            .collect()),
-        GGML_TYPE_BF16 => Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .take(elements)
-            .map(|b| f32::from_bits((u16::from_le_bytes(*b) as u32) << 16))
-            .collect()),
+        GGML_TYPE_F32 => each(bytes, out, f32::from_le_bytes),
+        GGML_TYPE_F16 => each(bytes, out, |b| f16::from_le_bytes(b).to_f32()),
+        GGML_TYPE_I32 => each(bytes, out, |b| i32::from_le_bytes(b) as f32),
+        GGML_TYPE_BF16 => each(bytes, out, |b| {
+            f32::from_bits((u16::from_le_bytes(b) as u32) << 16)
+        }),
         other => bail!(
             "this file's tensors are already {} — quantize from the F32, F16 or BF16 file instead",
             type_name(other)
@@ -1242,6 +1280,29 @@ mod tests {
     /// The types refused without an importance matrix: every two-bit and
     /// one-bit lattice file, IQ3_XXS and Q2_K_S — and nothing that merely
     /// improves with one.
+    /// A lookup table of integers is written as it is in every format.
+    #[test]
+    fn an_integer_table_stays_one() {
+        let dims = [6, 512];
+        let table = Tensor {
+            name: "blk.0.ffn_gate_tid2eid.weight",
+            dims: &dims,
+            source: GGML_TYPE_I32,
+        };
+        let model = Model::from_metadata(&[]);
+        for ftype in [Ftype::F32, Ftype::Bf16, Ftype::Q4KM] {
+            let plans = plan_tensors(ftype, std::slice::from_ref(&table), &model);
+            assert_eq!(plans[0].ggml_type, GGML_TYPE_I32);
+        }
+        assert!(is_unquantized(GGML_TYPE_I32));
+        let bytes: Vec<u8> = [0i32, 5, 383, -1, 1 << 24, 7]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let values = decode(GGML_TYPE_I32, &bytes, 6).unwrap();
+        assert_eq!(encode(GGML_TYPE_I32, &values, 6), bytes);
+    }
+
     #[test]
     fn the_formats_below_three_bits_need_a_matrix() {
         let needing: Vec<&str> = Ftype::ALL
@@ -1527,7 +1588,8 @@ mod tests {
         assert_eq!(plan(Ftype::Q2K, "blk.12.attn_q.weight"), GGML_TYPE_Q2_K);
 
         // The vocabulary projection is six bits in every quantized file —
-        // five below three bits, where six would be a fifth of the file —
+        // five below three bits, where six would be a fifth of the file, and
+        // eight in an eight-bit one —
         // and the plain body type everywhere it is not named.
         for ftype in Ftype::ALL {
             let output = plan(ftype, "output.weight");
@@ -1538,6 +1600,11 @@ mod tests {
                 assert_eq!(output, ftype.base_type(), "{}", ftype.name());
             } else if lowest {
                 assert_eq!(output, GGML_TYPE_Q5_K, "{}", ftype.name());
+            } else if ftype == Q80 {
+                assert!(tensors.iter().all(|(name, dims)| {
+                    let t = plan(ftype, name);
+                    t == GGML_TYPE_Q8_0 || (t == GGML_TYPE_F32 && requires_f32(name, dims))
+                }));
             } else {
                 assert_eq!(output, GGML_TYPE_Q6_K, "{}", ftype.name());
             }
@@ -1724,8 +1791,11 @@ mod tests {
         assert_eq!(Ftype::parse("iq2_xs").unwrap(), Ftype::IQ2XS);
         let refused = |name: &str| Ftype::parse(name).unwrap_err().to_string();
 
-        let q8 = refused("q8_0");
-        assert!(q8.contains("Q6_K"), "{q8}");
+        assert_eq!(Ftype::parse("q8_0").unwrap(), Ftype::Q80);
+        for (name, instead) in [("q8_1", "Q8_0"), ("q5_0", "Q5_K_M"), ("q4_0", "Q4_K_M")] {
+            let why = refused(name);
+            assert!(why.contains(instead), "{why}");
+        }
 
         let nonsense = refused("q9_z");
         assert!(nonsense.contains("unknown"), "{nonsense}");

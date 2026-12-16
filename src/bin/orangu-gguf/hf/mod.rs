@@ -29,18 +29,30 @@
 //! checkpoint would compute.
 
 mod bailing;
+mod deepseek;
+mod engram;
 mod gemma;
 mod gemma3;
+mod glm;
+mod kimi;
 mod llama;
+mod minimax;
+mod mistral4;
 mod phi;
 mod qwen35;
+mod qwen3next;
 mod qwen4;
+#[cfg(test)]
+mod reference;
 pub mod tokenizer;
 mod whisper;
 
 use anyhow::{Context, Result, anyhow, bail};
+use orangu::dequantize::{GGML_TYPE_I32, GGML_TYPE_NVFP4};
 use orangu::gguf::GgufValue;
+use orangu::quantize::row_bytes;
 use orangu::safetensors::SafeTensorsSet;
+use rayon::prelude::*;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -65,8 +77,13 @@ pub enum Transform {
     NegExp,
     /// Dimensions of size one dropped.
     Squeeze,
+    /// The first `n` values of a list that holds more than are used.
+    First(usize),
     /// Every value `x` becomes `exp(x)`: a rate stored as its logarithm.
     Exp,
+    /// Every value `x` becomes `exp(-x)`: a rate stored as its logarithm,
+    /// written as a divisor.
+    ExpNeg,
     /// The values as one column: `[n, 1]`.
     Column,
     /// A depthwise convolution's `[channels, (1,) kernel]` weights as
@@ -119,7 +136,115 @@ pub enum Source {
         count: usize,
         transpose: bool,
     },
+    /// Runs of rows, each `(offset, count)`, out of every one of `heads`
+    /// equal blocks of a matrix's rows: the first run of every head, then
+    /// the second of every head. One or more projections out of a per-head
+    /// fused set, each with its heads in a row.
+    HeadParts {
+        name: String,
+        heads: usize,
+        parts: Vec<(usize, usize)>,
+    },
+    /// Matrices of packed four-bit floats, each with the name of its scales,
+    /// stacked as [`Source::Stack`] does. Read as `f32`, or moved as they
+    /// are into a file that holds them as `kept`, `MXFP4` or `NVFP4`.
+    Packed {
+        kept: u32,
+        matrices: Vec<(String, String)>,
+    },
+    /// One over each of these single values, in a list.
+    Reciprocals(Vec<String>),
+    /// Two tensors of as many values multiplied value by value, in the
+    /// first's shape.
+    Product(String, String),
+    /// An `I64` table, written as `I32` in every format.
+    Integers(String),
 }
+
+/// One matrix of packed four-bit floats (E2M1): two values to a byte, the
+/// earlier in the low half, and a scale for every group of a row's columns:
+/// for `MXFP4` an exponent alone (E8M0) over 32, for `NVFP4` an E4M3 over 16.
+struct Fp4<'a> {
+    kept: u32,
+    rows: usize,
+    columns: usize,
+    codes: &'a [u8],
+    scales: &'a [u8],
+}
+
+/// How many values of a row share a scale in an [`Fp4`] of type `kept`, and
+/// how many scales a block of that type starts with.
+fn fp4_group(kept: u32) -> (usize, usize) {
+    if kept == GGML_TYPE_NVFP4 {
+        (16, 4)
+    } else {
+        (32, 1)
+    }
+}
+
+impl<'a> Fp4<'a> {
+    fn open(weights: &'a SafeTensorsSet, name: &str, scales: &str, kept: u32) -> Result<Self> {
+        let (group, per_block) = fp4_group(kept);
+        let matrix = |n: &str, types: [&str; 2]| match weights.info(n) {
+            Some((&[rows, columns], dtype)) if types.contains(&dtype) => Ok((rows, columns)),
+            Some((shape, dtype)) => bail!("'{n}' is {dtype} {shape:?}, not a packed matrix"),
+            None => bail!("the checkpoint has no tensor '{n}'"),
+        };
+        let (rows, bytes) = matrix(name, ["I8", "U8"])?;
+        let columns = bytes * 2;
+        let types = if kept == GGML_TYPE_NVFP4 {
+            ["F8_E4M3", "F8_E4M3"]
+        } else {
+            ["F8_E8M0", "U8"]
+        };
+        let groups = matrix(scales, types)?;
+        if !columns.is_multiple_of(group * per_block) || groups != (rows, columns / group) {
+            bail!("'{scales}' is not one scale per {group} columns of '{name}'");
+        }
+        Ok(Self {
+            kept,
+            rows,
+            columns,
+            codes: weights.bytes(name)?,
+            scales: weights.bytes(scales)?,
+        })
+    }
+
+    /// The matrix as `kept` holds it: for every block its scales, then the
+    /// codes of each group with the first half of the values in the low
+    /// halves of the bytes and the second half in the high ones. The same
+    /// codes and scales, moved.
+    fn blocks(&self) -> Vec<u8> {
+        let (group, scales) = fp4_group(self.kept);
+        let half = group / 2;
+        // An `NVFP4` scale has no sign.
+        let bits = if scales == 1 { 0xFF } else { 0x7F };
+        let mut out = vec![0u8; self.scales.len() * (1 + half)];
+        out.par_chunks_exact_mut(scales * (1 + half))
+            .zip(self.codes.par_chunks_exact(scales * half))
+            .zip(self.scales.par_chunks_exact(scales))
+            .for_each(|((block, codes), from)| {
+                let (head, body) = block.split_at_mut(scales);
+                for (to, from) in head.iter_mut().zip(from) {
+                    *to = from & bits;
+                }
+                for (body, codes) in body.chunks_exact_mut(half).zip(codes.chunks_exact(half)) {
+                    let code = |i: usize| (codes[i / 2] >> (4 * (i % 2))) & 0xF;
+                    for (j, b) in body.iter_mut().enumerate() {
+                        *b = code(j) | (code(j + half) << 4);
+                    }
+                }
+            });
+        out
+    }
+
+    fn values(&self) -> Result<Vec<f32>> {
+        orangu::dequantize::dequantize(self.kept, &self.blocks(), self.rows * self.columns)
+    }
+}
+
+/// How many values of a table are read at a time.
+const TABLE_BLOCK: usize = 1 << 26;
 
 impl Source {
     pub fn tensor(name: impl Into<String>) -> Self {
@@ -131,9 +256,32 @@ impl Source {
         match self {
             Source::Tensor(n) | Source::Half { name: n, .. } => vec![n.as_str()],
             Source::Stack(ns) => ns.iter().map(String::as_str).collect(),
-            Source::HeadRows { name, .. } => vec![name.as_str()],
+            Source::HeadRows { name, .. } | Source::HeadParts { name, .. } => vec![name.as_str()],
             Source::Rows(ns) | Source::Columns(ns) => ns.iter().map(String::as_str).collect(),
             Source::Values { .. } => vec![],
+            Source::Reciprocals(ns) => ns.iter().map(String::as_str).collect(),
+            Source::Packed { matrices, .. } => matrices
+                .iter()
+                .flat_map(|(n, scales)| [n.as_str(), scales.as_str()])
+                .collect(),
+            Source::Product(a, b) => vec![a.as_str(), b.as_str()],
+            Source::Integers(n) => vec![n.as_str()],
+        }
+    }
+
+    /// The type this is written as instead of `planned`, in a file of
+    /// `ftype`: integers stay integers, and a quantized file keeps packed
+    /// floats as they are wherever the planned type is no smaller.
+    fn kept_as(&self, ftype: Ftype, planned: u32, columns: usize) -> Option<u32> {
+        match self {
+            Source::Integers(_) => Some(GGML_TYPE_I32),
+            Source::Packed { kept, .. }
+                if ftype.is_quantized()
+                    && row_bytes(planned, columns) >= row_bytes(*kept, columns) =>
+            {
+                Some(*kept)
+            }
+            _ => None,
         }
     }
 
@@ -215,7 +363,46 @@ impl Source {
                     vec![*heads, *count, cols]
                 })
             }
+            Source::HeadParts { name, heads, parts } => {
+                let shape = one(name)?;
+                let [rows, cols] = shape[..] else {
+                    bail!("'{name}' is not a matrix");
+                };
+                let end = parts.iter().map(|(o, n)| o + n).max().unwrap_or(0);
+                if *heads == 0 || !rows.is_multiple_of(*heads) || end > rows / heads {
+                    bail!("'{name}' has {rows} rows, not {heads} heads of {end}");
+                }
+                let count: usize = parts.iter().map(|(_, n)| n).sum();
+                Ok(vec![heads * count, cols])
+            }
             Source::Values { shape, .. } => Ok(shape.clone()),
+            Source::Packed { kept, matrices } => {
+                let mut inner = None;
+                for (n, scales) in matrices {
+                    let m = Fp4::open(weights, n, scales, *kept)?;
+                    if *inner.get_or_insert((m.rows, m.columns)) != (m.rows, m.columns) {
+                        bail!("'{n}' does not have the shape of '{}'", matrices[0].0);
+                    }
+                }
+                let (rows, columns) = inner.ok_or_else(|| anyhow!("a stack of no matrices"))?;
+                Ok(vec![matrices.len(), rows, columns])
+            }
+            Source::Reciprocals(ns) => {
+                for n in ns {
+                    if one(n)?.iter().product::<usize>() != 1 {
+                        bail!("'{n}' is not a single value");
+                    }
+                }
+                Ok(vec![ns.len()])
+            }
+            Source::Product(a, b) => {
+                let shape = one(a)?;
+                if one(b)?.iter().product::<usize>() != shape.iter().product::<usize>() {
+                    bail!("'{b}' does not have as many values as '{a}'");
+                }
+                Ok(shape)
+            }
+            Source::Integers(n) => one(n),
         }
     }
 
@@ -288,9 +475,67 @@ impl Source {
                 }
                 Ok(out)
             }
+            Source::HeadParts { name, heads, parts } => {
+                let (values, shape) = weights.tensor(name).with_context(|| name.clone())?;
+                let cols = shape[shape.len() - 1];
+                let per_head = shape[0] / heads;
+                let mut out = Vec::new();
+                for (offset, count) in parts {
+                    for h in 0..*heads {
+                        let first = (h * per_head + offset) * cols;
+                        out.extend_from_slice(&values[first..first + count * cols]);
+                    }
+                }
+                Ok(out)
+            }
             Source::Values { values, .. } => Ok(values.clone()),
+            Source::Packed { kept, matrices } => {
+                let mut out = Vec::new();
+                for (n, scales) in matrices {
+                    out.extend(Fp4::open(weights, n, scales, *kept)?.values()?);
+                }
+                Ok(out)
+            }
+            Source::Reciprocals(ns) => ns
+                .iter()
+                .map(|n| Ok(1.0 / weights.tensor(n).with_context(|| n.clone())?.0[0]))
+                .collect(),
+            Source::Product(a, b) => {
+                let (mut values, _) = weights.tensor(a).with_context(|| a.clone())?;
+                let (by, _) = weights.tensor(b).with_context(|| b.clone())?;
+                values.iter_mut().zip(by).for_each(|(v, by)| *v *= by);
+                Ok(values)
+            }
+            Source::Integers(n) => bail!("'{n}' holds integers, not weights"),
         }
     }
+}
+
+/// A checkpoint's `I64` tensor, exactly.
+fn integers(weights: &SafeTensorsSet, name: &str) -> Result<Vec<i64>> {
+    match weights.info(name) {
+        Some((_, "I64")) => {}
+        Some((_, other)) => bail!("{name} is {other}, expected I64"),
+        None => bail!("the checkpoint has no {name}"),
+    }
+    Ok(weights
+        .bytes(name)?
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| i64::from_le_bytes(*b))
+        .collect())
+}
+
+/// [`integers`] as the bytes of an `I32` tensor.
+fn integer_bytes(weights: &SafeTensorsSet, name: &str) -> Result<Vec<u8>> {
+    let values = integers(weights, name)?;
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        let v = i32::try_from(v).with_context(|| format!("{name} holds {v}"))?;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// One tensor of the output: its GGUF name, where its values come from,
@@ -337,6 +582,52 @@ impl Mapped {
         }
         Ok(values)
     }
+
+    /// What is written, as `ggml_type`. A stack comes a matrix at a time and
+    /// a table a run of rows at a time, so neither is ever held whole.
+    fn weights<'a>(
+        &'a self,
+        weights: &'a SafeTensorsSet,
+        ggml_type: u32,
+    ) -> Result<write::Weights<'a>> {
+        use write::Weights;
+        if !self.transforms.is_empty() {
+            return self.values(weights).map(Weights::All);
+        }
+        Ok(match &self.source {
+            Source::Integers(n) => Weights::Encoded(Box::new(std::iter::once_with(move || {
+                integer_bytes(weights, n)
+            }))),
+            Source::Packed { kept, matrices } if ggml_type == *kept => {
+                Weights::Encoded(Box::new(matrices.iter().map(move |(n, scales)| {
+                    Ok(Fp4::open(weights, n, scales, *kept)?.blocks())
+                })))
+            }
+            Source::Packed { kept, matrices } => {
+                Weights::Rows(Box::new(matrices.iter().map(move |(n, scales)| {
+                    Fp4::open(weights, n, scales, *kept)?.values()
+                })))
+            }
+            Source::Stack(ns) => Weights::Rows(Box::new(ns.iter().map(move |n| {
+                weights
+                    .tensor(n)
+                    .map(|(values, _)| values)
+                    .with_context(|| n.clone())
+            }))),
+            Source::Rows(ns) => Weights::Rows(Box::new(ns.iter().flat_map(move |n| {
+                let shape = weights.info(n).map_or(&[][..], |(shape, _)| shape);
+                let columns = shape.last().copied().unwrap_or(1).max(1);
+                let rows = shape.iter().product::<usize>() / columns;
+                let step = (TABLE_BLOCK / columns).max(1);
+                (0..rows).step_by(step).map(move |first| {
+                    weights
+                        .rows(n, first..(first + step).min(rows))
+                        .with_context(|| n.clone())
+                })
+            }))),
+            _ => Weights::All(self.values(weights)?),
+        })
+    }
 }
 
 /// Refuses a conversion that leaves a checkpoint tensor unread.
@@ -368,6 +659,34 @@ pub fn check_all_read(
         );
     }
     Ok(())
+}
+
+/// The two per-head projections fused in `name` that expand a latent into
+/// block `layer`'s keys, `keys` wide and written transposed, and its values,
+/// `values` wide.
+fn latent_expansion(
+    name: &str,
+    layer: usize,
+    heads: usize,
+    keys: usize,
+    values: usize,
+) -> [Mapped; 2] {
+    let part = |to: &str, offset, count, transpose| {
+        Mapped::new(
+            format!("blk.{layer}.{to}.weight"),
+            Source::HeadRows {
+                name: name.to_string(),
+                heads,
+                offset,
+                count,
+                transpose,
+            },
+        )
+    };
+    [
+        part("attn_k_b", 0, keys, true),
+        part("attn_v_b", keys, values, false),
+    ]
 }
 
 /// What a checkpoint's multi-token-prediction tensors are called under.
@@ -430,16 +749,19 @@ pub struct Checkpoint {
 
 /// The files of a repository a conversion reads: the configuration, the
 /// tokenizer, the chat template, the model card and the weights. Top-level
-/// only; other formats of the same weights (ONNX, GGUF) are not fetched.
-fn wanted(path: &str) -> bool {
+/// only; other formats of the same weights (ONNX, GGUF) are not fetched, nor
+/// a second copy under Mistral's own names beside one in `all` under the
+/// usual ones.
+fn wanted(path: &str, all: &[String]) -> bool {
+    let usual = |p: &String| p.ends_with(".safetensors") && !p.starts_with("consolidated");
     !path.contains('/')
-        // Mistral's own copy of the same weights, under its own names.
-        && !path.starts_with("consolidated")
+        && !(path.starts_with("consolidated") && all.iter().any(usual))
         && (path.ends_with(".json")
             || path.ends_with(".jinja")
             || path.ends_with(".safetensors")
             || path == "README.md"
             || path == "tokenizer.model"
+            || path == "tiktoken.model"
             || path == "merges.txt")
 }
 
@@ -567,7 +889,7 @@ fn read_config(dir: &Path) -> Result<Value> {
 }
 
 /// The conversion for the checkpoint's architecture.
-fn plan(config: &Value, weights: &SafeTensorsSet, mtp: bool) -> Result<Conversion> {
+fn plan(config: &Value, weights: &SafeTensorsSet, dir: &Path, mtp: bool) -> Result<Conversion> {
     let hf = config["architectures"][0]
         .as_str()
         .ok_or_else(|| anyhow!("config.json names no architecture"))?;
@@ -593,6 +915,24 @@ fn plan(config: &Value, weights: &SafeTensorsSet, mtp: bool) -> Result<Conversio
         return Ok(conversion);
     }
     if let Some(conversion) = whisper::plan(hf, config, weights)? {
+        return Ok(conversion);
+    }
+    if let Some(conversion) = deepseek::plan(hf, config, weights, dir)? {
+        return Ok(conversion);
+    }
+    if let Some(conversion) = kimi::plan(hf, config, weights)? {
+        return Ok(conversion);
+    }
+    if let Some(conversion) = qwen3next::plan(hf, config, weights)? {
+        return Ok(conversion);
+    }
+    if let Some(conversion) = minimax::plan(hf, config, weights)? {
+        return Ok(conversion);
+    }
+    if let Some(conversion) = glm::plan(hf, config, weights, mtp)? {
+        return Ok(conversion);
+    }
+    if let Some(conversion) = mistral4::plan(hf, weights, dir)? {
         return Ok(conversion);
     }
     bail!("{hf} is not an architecture this tool converts")
@@ -646,7 +986,7 @@ pub fn run(
     let dir = checkpoint.dir.as_path();
     let config = read_config(dir)?;
     let weights = SafeTensorsSet::open_dir(dir)?;
-    let mut conversion = plan(&config, &weights, mtp)?;
+    let mut conversion = plan(&config, &weights, dir, mtp)?;
     // The order every published conversion has: computed tensors first,
     // then the checkpoint's own order, a stacked tensor where its last
     // source sits. A quantized file is listed block by block instead, the
@@ -700,6 +1040,9 @@ pub fn run(
     for (key, value) in &conversion.tokenizer_overrides {
         tokenizer::set(&mut vocab, key, value.clone());
     }
+    if !vocab.iter().any(|(k, _)| k == "tokenizer.chat_template") {
+        println!("note: the checkpoint has no chat template, so the file has none");
+    }
     metadata.extend(vocab);
     metadata.push(("general.quantization_version".into(), GgufValue::U32(2)));
 
@@ -737,7 +1080,9 @@ pub fn run(
         .zip(all_dims.iter().cloned())
         .zip(quant::plan_tensors(ftype, &inputs, &model))
     {
-        if let Some(from) = plan.fallback_from {
+        let columns = dims[0] as usize;
+        let kept = mapped.source.kept_as(ftype, plan.ggml_type, columns);
+        if let Some(from) = plan.fallback_from.filter(|_| kept.is_none()) {
             println!(
                 "note: {}: {} does not divide {}, writing {}",
                 mapped.name,
@@ -749,7 +1094,7 @@ pub fn run(
         plans.push(TensorPlan {
             name: mapped.name.clone(),
             dims,
-            ggml_type: plan.ggml_type,
+            ggml_type: kept.unwrap_or(plan.ggml_type),
         });
     }
 
@@ -775,23 +1120,7 @@ pub fn run(
         &output,
         &metadata,
         &plans,
-        |plan| {
-            let mapped = by_name[plan.name.as_str()];
-            match &mapped.source {
-                // Rows concatenated as they are: a shard at a time, never
-                // the whole table.
-                Source::Rows(names) if mapped.transforms.is_empty() => {
-                    let weights = &weights;
-                    Ok(write::Weights::Rows(Box::new(names.iter().map(move |n| {
-                        weights
-                            .tensor(n)
-                            .map(|(values, _)| values)
-                            .with_context(|| n.clone())
-                    }))))
-                }
-                _ => mapped.values(&weights).map(write::Weights::All),
-            }
-        },
+        |plan| by_name[plan.name.as_str()].weights(&weights, plan.ggml_type),
         &|plan| matrix.and_then(|m| m.for_plan(plan)),
         &|n, total, plan| {
             print!(
@@ -818,6 +1147,7 @@ fn reshape(transform: Transform, shape: &mut Vec<usize>) {
     match transform {
         Transform::Squeeze => shape.retain(|&d| d != 1),
         Transform::Column => *shape = vec![count, 1],
+        Transform::First(n) => *shape = vec![n.min(count)],
         Transform::Conv4d => {
             let kernel = *shape.last().unwrap_or(&1);
             *shape = vec![1, count / kernel.max(1), 1, kernel];
@@ -842,6 +1172,11 @@ fn apply(transform: Transform, mut values: Vec<f32>, shape: &mut Vec<usize>) -> 
                 .for_each(|v| *v = -(f64::from(*v).exp() as f32));
             values
         }
+        Transform::First(n) => {
+            values.truncate(n);
+            reshape(transform, shape);
+            values
+        }
         Transform::Squeeze | Transform::Column | Transform::Conv4d => {
             reshape(transform, shape);
             values
@@ -851,6 +1186,12 @@ fn apply(transform: Transform, mut values: Vec<f32>, shape: &mut Vec<usize>) -> 
             values
                 .iter_mut()
                 .for_each(|v| *v = f64::from(*v).exp() as f32);
+            values
+        }
+        Transform::ExpNeg => {
+            values
+                .iter_mut()
+                .for_each(|v| *v = (-f64::from(*v)).exp() as f32);
             values
         }
         Transform::TileHeads {
@@ -940,6 +1281,177 @@ pub fn require_usize(config: &Value, keys: &[&str]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orangu::dequantize::GGML_TYPE_MXFP4;
+
+    /// Every class the manual lists is one a table here converts, and every
+    /// one converted is listed.
+    #[test]
+    fn the_manual_lists_the_architectures_converted() {
+        let quoted = |text: &str, quote: char| -> std::collections::BTreeSet<String> {
+            text.split(quote)
+                .skip(1)
+                .step_by(2)
+                .filter(|n| n.ends_with("ForCausalLM") || n.ends_with("ForConditionalGeneration"))
+                .map(str::to_string)
+                .collect()
+        };
+        let mut converted = std::collections::BTreeSet::new();
+        for source in [
+            include_str!("bailing.rs"),
+            include_str!("deepseek.rs"),
+            include_str!("gemma.rs"),
+            include_str!("gemma3.rs"),
+            include_str!("glm.rs"),
+            include_str!("kimi.rs"),
+            include_str!("llama.rs"),
+            include_str!("minimax.rs"),
+            include_str!("mistral4.rs"),
+            include_str!("phi.rs"),
+            include_str!("qwen35.rs"),
+            include_str!("qwen3next.rs"),
+            include_str!("qwen4.rs"),
+            include_str!("whisper.rs"),
+        ] {
+            let code = source.split("mod tests {").next().unwrap();
+            for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                converted.extend(quoted(line, '"'));
+            }
+        }
+        // Only as the class of a Kimi K3 checkpoint's text model.
+        assert!(converted.remove("KimiLinearForCausalLM"));
+        let manual = include_str!("../../../../doc/manual/en/47-gguf.md");
+        let table = manual.split("Architectures converted:").nth(1).unwrap();
+        let table = table.split("Any other is refused").next().unwrap();
+        assert_eq!(quoted(table, '`'), converted);
+    }
+
+    /// Two codes to a byte and a scale per 32 columns become a block of a
+    /// scale and codes split by halves, with the same values.
+    #[test]
+    fn packed_floats_move_into_blocks_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let codes: Vec<u8> = (0..64u32).map(|i| (i * 37 % 256) as u8).collect();
+        let scales = [127u8, 128, 126, 130];
+        let header = serde_json::json!({
+            "w": {"dtype": "I8", "shape": [2, 32], "data_offsets": [0, 64]},
+            "s": {"dtype": "F8_E8M0", "shape": [2, 2], "data_offsets": [64, 68]},
+            "bad": {"dtype": "F8_E8M0", "shape": [4, 1], "data_offsets": [64, 68]},
+        })
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        bytes.extend(&codes);
+        bytes.extend(scales);
+        std::fs::write(dir.path().join("m.safetensors"), bytes).unwrap();
+        let set = SafeTensorsSet::open_dir(dir.path()).unwrap();
+
+        let matrix = Fp4::open(&set, "w", "s", GGML_TYPE_MXFP4).unwrap();
+        let e2m1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0f32];
+        let wanted: Vec<f32> = (0..128)
+            .map(|i| {
+                let code = (codes[i / 2] >> (4 * (i % 2))) & 0xF;
+                let sign = if code & 8 == 0 { 1.0 } else { -1.0 };
+                let scale = 2f32.powi(i32::from(scales[i / 32]) - 127);
+                sign * e2m1[usize::from(code & 7)] * scale
+            })
+            .collect();
+        assert_eq!(matrix.values().unwrap(), wanted);
+        assert_eq!(matrix.blocks().len(), row_bytes(GGML_TYPE_MXFP4, 128));
+        assert!(Fp4::open(&set, "w", "bad", GGML_TYPE_MXFP4).is_err());
+        assert!(Fp4::open(&set, "w", "s", GGML_TYPE_NVFP4).is_err());
+
+        let source = Source::Packed {
+            kept: GGML_TYPE_MXFP4,
+            matrices: vec![("w".into(), "s".into())],
+        };
+        let kept = |ftype, planned| source.kept_as(ftype, planned, 256);
+        assert_eq!(
+            kept(Ftype::Q4KM, quant::GGML_TYPE_Q4_K),
+            Some(GGML_TYPE_MXFP4)
+        );
+        assert_eq!(kept(Ftype::Q4KM, quant::GGML_TYPE_Q3_K), None);
+        assert_eq!(kept(Ftype::Bf16, quant::GGML_TYPE_BF16), None);
+    }
+
+    /// Four groups of sixteen codes and their scales become one block, with
+    /// the same values, and each matrix's own scale is inverted apart.
+    #[test]
+    fn packed_floats_with_eight_bit_scales_move_into_blocks_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let codes: Vec<u8> = (0..64u32).map(|i| (i * 73 % 256) as u8).collect();
+        // E4M3: 1, 1.5, 2 and 0.25, then the same halved and doubled.
+        let scales = [0x38u8, 0x3C, 0x40, 0x28, 0x30, 0x34, 0x48, 0x20];
+        let values = [1.0, 1.5, 2.0, 0.25, 0.5, 0.75, 4.0, 0.125f32];
+        let header = serde_json::json!({
+            "w": {"dtype": "U8", "shape": [2, 32], "data_offsets": [0, 64]},
+            "s": {"dtype": "F8_E4M3", "shape": [2, 4], "data_offsets": [64, 72]},
+            "g": {"dtype": "F32", "shape": [], "data_offsets": [72, 76]},
+        })
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        bytes.extend(&codes);
+        bytes.extend(scales);
+        bytes.extend(4f32.to_le_bytes());
+        std::fs::write(dir.path().join("m.safetensors"), bytes).unwrap();
+        let set = SafeTensorsSet::open_dir(dir.path()).unwrap();
+
+        let matrix = Fp4::open(&set, "w", "s", GGML_TYPE_NVFP4).unwrap();
+        let e2m1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0f32];
+        let wanted: Vec<f32> = (0..128)
+            .map(|i| {
+                let code = (codes[i / 2] >> (4 * (i % 2))) & 0xF;
+                let sign = if code & 8 == 0 { 1.0 } else { -1.0 };
+                sign * e2m1[usize::from(code & 7)] * values[i / 16]
+            })
+            .collect();
+        assert_eq!(matrix.values().unwrap(), wanted);
+        assert_eq!(matrix.blocks().len(), row_bytes(GGML_TYPE_NVFP4, 128));
+        assert!(Fp4::open(&set, "w", "s", GGML_TYPE_MXFP4).is_err());
+        let scale = Source::Reciprocals(vec!["g".into()]);
+        assert_eq!(scale.shape(&set).unwrap(), vec![1]);
+        assert_eq!(scale.read(&set).unwrap(), vec![0.25]);
+    }
+
+    /// Each run of rows comes from every head before the next run starts.
+    #[test]
+    fn parts_of_a_fused_projection_keep_their_heads_in_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = serde_json::json!({
+            "w": {"dtype": "F32", "shape": [8, 1], "data_offsets": [0, 32]},
+        })
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        bytes.extend((0..8).flat_map(|v| (v as f32).to_le_bytes()));
+        std::fs::write(dir.path().join("m.safetensors"), bytes).unwrap();
+        let set = SafeTensorsSet::open_dir(dir.path()).unwrap();
+        let part = |parts: &[(usize, usize)]| Source::HeadParts {
+            name: "w".into(),
+            heads: 2,
+            parts: parts.to_vec(),
+        };
+        let two = part(&[(0, 1), (1, 2)]);
+        assert_eq!(two.shape(&set).unwrap(), vec![6, 1]);
+        assert_eq!(two.read(&set).unwrap(), vec![0.0, 4.0, 1.0, 2.0, 5.0, 6.0]);
+        assert_eq!(part(&[(3, 1)]).read(&set).unwrap(), vec![3.0, 7.0]);
+        assert!(part(&[(3, 2)]).shape(&set).is_err());
+    }
+
+    #[test]
+    fn a_second_copy_of_the_weights_is_fetched_only_when_it_is_the_only_one() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let both = list(&[
+            "model-1-of-1.safetensors",
+            "consolidated-1-of-1.safetensors",
+        ]);
+        assert!(wanted("model-1-of-1.safetensors", &both));
+        assert!(!wanted("consolidated-1-of-1.safetensors", &both));
+        let one = list(&["consolidated-1-of-1.safetensors", "params.json"]);
+        assert!(wanted("consolidated-1-of-1.safetensors", &one));
+        assert!(wanted("params.json", &one));
+        assert!(!wanted("onnx/model.safetensors", &one));
+    }
 
     #[test]
     fn the_rotary_permutation_interleaves_each_heads_halves() {
@@ -1269,7 +1781,7 @@ mod tests {
                     let value = c.metadata.iter().find(|(k, _)| *k == key);
                     value.and_then(|(_, v)| v.as_u64())
                 };
-                let with = plan(&config, &weights, true).unwrap();
+                let with = plan(&config, &weights, Path::new(""), true).unwrap();
                 assert_eq!(with.layers, 2);
                 assert_eq!(number(&with, "block_count"), Some(2));
                 assert_eq!(number(&with, "nextn_predict_layers"), Some(1));
@@ -1284,7 +1796,7 @@ mod tests {
                     let name = format!("blk.1.{name}.weight");
                     assert!(with.tensors.iter().any(|t| t.name == name), "{name}");
                 }
-                let without = plan(&config, &weights, false).unwrap();
+                let without = plan(&config, &weights, Path::new(""), false).unwrap();
                 assert_eq!(number(&without, "block_count"), Some(1));
                 assert_eq!(number(&without, "nextn_predict_layers"), None);
                 let names = |c: &Conversion| -> Vec<String> {
@@ -1298,7 +1810,7 @@ mod tests {
         // The state's projection and the embedding's are one, side by side.
         let extra: Vec<&str> = qwen4.iter().chain(&norms).copied().collect();
         let (config, weights) = hybrid_with_a_head("Qwen4ExpForCausalLM", "mtp", &extra);
-        let with = plan(&config, &weights, true).unwrap();
+        let with = plan(&config, &weights, Path::new(""), true).unwrap();
         let find = |n: &str| with.tensors.iter().find(|t| t.name == n).unwrap();
         let joined = find("blk.1.nextn.eh_proj.weight");
         assert_eq!(joined.shape(&weights).unwrap(), [2, 4]);

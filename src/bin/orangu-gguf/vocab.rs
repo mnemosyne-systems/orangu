@@ -39,9 +39,10 @@
 //! them and this tool writes no chat template claiming otherwise.
 
 use anyhow::{Context, Result, bail};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::{cmp::Reverse, collections::BinaryHeap, fs, path::Path};
+use std::{cmp::Reverse, collections::BinaryHeap, fs, hash::BuildHasher, path::Path};
 
 /// The generic GPT-2-shaped pre-tokenizer split, character for character
 /// what a `"gpt2"` vocabulary with an unrecognised `tokenizer.ggml.pre` is
@@ -396,6 +397,12 @@ impl Vocab {
 }
 
 impl Encoder<'_> {
+    /// The bytes an id takes in a packed stream.
+    pub fn id_width(&self) -> usize {
+        // Two bytes number 65,536 tokens.
+        if self.vocab.len() <= 1 << 16 { 2 } else { 4 }
+    }
+
     /// Text to token ids, by the same route the inference side takes:
     /// pre-tokenize, map bytes into the alphabet, then merge by rank,
     /// lowest rank first and leftmost on ties.
@@ -610,7 +617,7 @@ pub fn byte_to_char_table() -> [char; 256] {
 /// `progress` is called with the number of merges learned so far, at a
 /// coarse interval, so a caller can show that a long run is moving.
 pub fn train(
-    documents: impl Iterator<Item = String>,
+    documents: &[String],
     vocab_size: usize,
     progress: &dyn Fn(usize, usize),
 ) -> Result<Vocab> {
@@ -626,18 +633,8 @@ pub fn train(
     // Pass one: how often each pre-token occurs. Working in *strings* here
     // rather than symbol vectors keeps the table small — the corpus is
     // mostly the same few hundred thousand words over and over.
-    let mut counts: FxHashMap<Vec<u8>, u64> = FxHashMap::default();
-    for doc in documents {
-        for piece in split.split(&doc) {
-            bump(&mut counts, piece.as_bytes());
-        }
-        if counts.len() > MAX_UNIQUE_WORDS * 2 {
-            prune(&mut counts, MAX_UNIQUE_WORDS);
-        }
-    }
-    if counts.len() > MAX_UNIQUE_WORDS {
-        prune(&mut counts, MAX_UNIQUE_WORDS);
-    }
+    let mut counts = count(documents, &split, COUNT_SHARD);
+    prune(&mut counts, MAX_UNIQUE_WORDS);
     if counts.is_empty() {
         bail!("the corpus produced no text to train a tokenizer on");
     }
@@ -772,31 +769,90 @@ pub fn train(
     })
 }
 
-/// Adds one occurrence of `word` to the pre-token counts.
-///
-/// The obvious `entry(word.to_vec())` allocates on every occurrence and
-/// throws the allocation away on all but the first — and a corpus is the
-/// same few hundred thousand words over and over, so nearly every
-/// occurrence is a repeat. Looking first costs a second hash on the rare
-/// miss and no allocation at all on the common hit.
-#[inline]
-fn bump(counts: &mut FxHashMap<Vec<u8>, u64>, word: &[u8]) {
-    if let Some(count) = counts.get_mut(word) {
-        *count += 1;
-    } else {
-        counts.insert(word.to_vec(), 1);
+/// Text counted at a time, in bytes.
+const COUNT_SHARD: usize = 1 << 20;
+/// Parts the shards' counts are added up in, by the words' hashes.
+const COUNT_PARTS: usize = 64;
+
+/// Pre-tokens, each once, and how often they occur.
+type Counts<'a> = Vec<(&'a [u8], u64)>;
+
+/// How often each pre-token of `documents` occurs. The text is counted in
+/// shards of about `shard` bytes and the shards added up, both in parallel;
+/// the sums do not depend on either. The words are borrowed from the text.
+fn count<'a>(documents: &'a [String], split: &Splitter, shard: usize) -> Counts<'a> {
+    let shards: Vec<&str> = documents.iter().flat_map(|d| shards(d, shard)).collect();
+    let part = |word: &[u8]| (FxBuildHasher.hash_one(word) >> 32) as usize % COUNT_PARTS;
+    // Neighbouring short documents are one job.
+    let mut jobs: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut start, mut held) = (0, 0);
+    for (i, text) in shards.iter().enumerate() {
+        held += text.len();
+        if held >= shard || i + 1 == shards.len() {
+            jobs.push(start..i + 1);
+            (start, held) = (i + 1, 0);
+        }
     }
+    let counted: Vec<Vec<Counts<'_>>> = jobs
+        .into_par_iter()
+        .map(|job| {
+            let mut counts: FxHashMap<&[u8], u64> = FxHashMap::default();
+            for text in &shards[job] {
+                for piece in split.split(text) {
+                    *counts.entry(piece.as_bytes()).or_default() += 1;
+                }
+            }
+            let mut parts = vec![Vec::new(); COUNT_PARTS];
+            for (word, n) in counts {
+                parts[part(word)].push((word, n));
+            }
+            parts
+        })
+        .collect();
+    (0..COUNT_PARTS)
+        .into_par_iter()
+        .flat_map_iter(|p| {
+            let mut counts: FxHashMap<&[u8], u64> = FxHashMap::default();
+            for &(word, n) in counted.iter().flat_map(|parts| &parts[p]) {
+                *counts.entry(word).or_default() += n;
+            }
+            counts
+        })
+        .collect()
+}
+
+/// `text` cut into pieces of at least `size` bytes, where the cut moves no
+/// pre-token: before an ASCII space that follows an ASCII character that is
+/// none. Every pre-token ends there, and what follows splits as it would on
+/// its own.
+fn shards(text: &str, size: usize) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let space = |b: u8| b < 0x80 && ASCII_CLASS[b as usize] == Class::Space;
+    let mut out = Vec::new();
+    let mut start = 0;
+    while bytes.len() - start > size {
+        let from = start + size.max(1);
+        let Some(cut) = (from..bytes.len())
+            .find(|&i| space(bytes[i]) && bytes[i - 1] < 0x80 && !space(bytes[i - 1]))
+        else {
+            break;
+        };
+        out.push(&text[start..cut]);
+        start = cut;
+    }
+    out.push(&text[start..]);
+    out
 }
 
 /// Keeps the `keep` most frequent entries, dropping the tail.
-fn prune(counts: &mut FxHashMap<Vec<u8>, u64>, keep: usize) {
-    let mut frequencies: Vec<u64> = counts.values().copied().collect();
-    if frequencies.len() <= keep {
+fn prune(counts: &mut Vec<(&[u8], u64)>, keep: usize) {
+    if counts.len() <= keep {
         return;
     }
+    let mut frequencies: Vec<u64> = counts.iter().map(|(_, n)| *n).collect();
     frequencies.sort_unstable_by(|a, b| b.cmp(a));
     let cutoff = frequencies[keep];
-    counts.retain(|_, &mut count| count > cutoff);
+    counts.retain(|&(_, count)| count > cutoff);
 }
 
 fn contains_pair(symbols: &[u32], pair: (u32, u32)) -> bool {
@@ -808,7 +864,37 @@ mod tests {
     use super::*;
 
     fn trained(text: &str, size: usize) -> Vocab {
-        train(std::iter::once(text.to_string()), size, &|_, _| {}).unwrap()
+        train(&[text.to_string()], size, &|_, _| {}).unwrap()
+    }
+
+    /// The counts are those of the documents split whole, wherever they are
+    /// cut, and the vocabulary is the same on any number of threads.
+    #[test]
+    fn counting_does_not_depend_on_shards_or_threads() {
+        let line = "fn  main() {\n\n    it's naïve\u{a0} x\u{2003}\t42 日本 語!\r\n\t\tend ' s \u{85} é }\n";
+        let documents: Vec<String> = (0..40)
+            .map(|i| format!("{i}{}", line.repeat(i % 7)))
+            .chain([String::new(), " ".repeat(90), "a".repeat(90)])
+            .collect();
+        let split = Splitter::new().unwrap();
+        let mut whole: FxHashMap<&[u8], u64> = FxHashMap::default();
+        for piece in documents.iter().flat_map(|d| split.split(d)) {
+            *whole.entry(piece.as_bytes()).or_default() += 1;
+        }
+        for shard in [1, 2, 7, 30, 1000, usize::MAX / 2] {
+            let counted = count(&documents, &split, shard);
+            assert_eq!(counted.len(), whole.len(), "shards of {shard}");
+            assert!(counted.iter().all(|(word, n)| whole[word] == *n));
+        }
+        let on = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            let vocab = pool
+                .build()
+                .unwrap()
+                .install(|| train(&documents, 320, &|_, _| {}).unwrap());
+            (vocab.tokens, vocab.merges)
+        };
+        assert_eq!(on(1), on(8));
     }
 
     /// Merges every pre-token through [`Merger`], whatever its length —
@@ -1046,7 +1132,7 @@ mod tests {
 
     #[test]
     fn a_vocabulary_smaller_than_the_alphabet_is_refused() {
-        assert!(train(std::iter::once("x".to_string()), 100, &|_, _| {}).is_err());
+        assert!(train(&["x".to_string()], 100, &|_, _| {}).is_err());
     }
 
     /// A corpus with nothing left to merge stops early rather than padding

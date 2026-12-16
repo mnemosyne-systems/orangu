@@ -69,7 +69,7 @@ pub fn resolve_bind_host(host: &str) -> &str {
 }
 
 /// The jobs a gguf node takes.
-pub const CAPABILITIES: [&str; 4] = ["imatrix", "perplexity", "quantize", "train"];
+pub const CAPABILITIES: [&str; 5] = ["imatrix", "kl", "perplexity", "quantize", "train"];
 
 /// The busiest a node may be and still be claimed.
 pub const MAX_LOAD: f32 = 0.8;

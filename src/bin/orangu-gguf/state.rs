@@ -14,7 +14,8 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! Where a run's state is kept: every weight, its gradient and the
-//! optimizer's two moments, four floats a parameter.
+//! optimizer's two moments, four floats a parameter unless the manifest has the
+//! moments kept shorter ([`crate::moments`]).
 //!
 //! In memory, unless the manifest's `state` is `disk`: then in files of the
 //! work directory that are mapped in their place, so a model larger than the
@@ -24,18 +25,10 @@
 //! anything is fetched.
 
 use crate::aligned;
+use crate::moments::Moments;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::path::Path;
-
-/// Bytes of state a parameter takes: the weight, the gradient and the two
-/// moments, or the gradient left out when a checkpoint is only written out.
-fn state_bytes(parameters: usize, training: bool) -> u64 {
-    parameters as u64 * if training { 16 } else { 12 }
-}
-
-/// Bytes a parameter takes in a checkpoint: the weight and the moments.
-const CHECKPOINT_BYTES: u64 = 12;
 
 /// What a run asks of the machine.
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +39,11 @@ pub struct Need {
     pub blocks: usize,
     /// Whether the run trains, rather than writing a checkpoint out.
     pub training: bool,
+    /// How the optimizer's moments are kept.
+    pub moments: Moments,
+    /// Whether a LoRA is trained beside the weights: the moments are then
+    /// the pairs', a few hundredths of the model's, and not counted.
+    pub adapted: bool,
     /// Checkpoints on the disk at once that are not there yet: the one being
     /// written, and the one before it.
     pub checkpoints: u64,
@@ -61,8 +59,24 @@ pub enum Place {
 }
 
 impl Need {
+    /// One checkpoint: the weights and the moments.
+    fn checkpoint(&self) -> u64 {
+        let moments = if self.adapted {
+            0
+        } else {
+            self.moments.bytes(self.parameters) * 2
+        };
+        (self.parameters * 4 + moments) as u64
+    }
+
+    /// What a checkpoint has, and the gradient unless one is only written out.
     fn state(&self) -> u64 {
-        state_bytes(self.parameters, self.training)
+        self.checkpoint()
+            + if self.training {
+                self.parameters as u64 * 4
+            } else {
+                0
+            }
     }
 
     /// The state, and a gradient buffer holding the blocks a pass has not
@@ -73,7 +87,7 @@ impl Need {
     }
 
     fn checkpoints(&self) -> u64 {
-        self.parameters as u64 * CHECKPOINT_BYTES * self.checkpoints
+        self.checkpoint() * self.checkpoints
     }
 
     /// Whether `place` holds this run's state on a machine with `memory` and
@@ -85,10 +99,21 @@ impl Need {
             size(self.state())
         );
         let on_disk = self.state() + self.checkpoints();
+        let less = Need {
+            moments: Moments::Bf16,
+            ..*self
+        };
+        // Only where it would be enough.
+        let shorter = if self.moments == Moments::F32 && memory.is_some_and(|m| less.memory() <= m)
+        {
+            format!(", set \"moments\": \"bf16\" to need {}", size(less.state()))
+        } else {
+            String::new()
+        };
         match place {
             Place::Memory => match memory {
                 Some(free) if self.memory() > free => bail!(
-                    "{taken}, and {} of memory is free. Choose a smaller \"training_size\", or \
+                    "{taken}, and {} of memory is free. Choose a smaller \"training_size\"{shorter}, or \
                      set \"state\": \"disk\" to keep it in files in \"work_dir\", which needs {} \
                      there, on an internal disk that takes constant writing",
                     size(free),
@@ -163,9 +188,22 @@ mod tests {
         parameters: 1_000_000_000,
         blocks: 20,
         training: true,
+        moments: Moments::F32,
+        adapted: false,
         checkpoints: 2,
     };
     const GB: u64 = 1_000_000_000;
+
+    /// A LoRA's state is the weights and their gradient.
+    #[test]
+    fn an_adapted_model_counts_its_weights_and_gradient() {
+        let need = Need {
+            adapted: true,
+            checkpoints: 0,
+            ..NEED
+        };
+        assert_eq!((need.state(), NEED.state()), (8 * GB, 16 * GB));
+    }
 
     /// 16 GB of state and the gradient of two blocks of twenty.
     #[test]
@@ -180,6 +218,25 @@ mod tests {
                 && refused.contains("needs 40.0 GB"),
             "{refused}"
         );
+    }
+
+    /// Shorter moments take less of both, and are named where they are enough.
+    #[test]
+    fn shorter_moments_are_counted_and_offered() {
+        let with = |moments| Need { moments, ..NEED };
+        assert_eq!(with(Moments::Bf16).state(), 12 * GB);
+        assert_eq!(with(Moments::Bf16).checkpoint(), 8 * GB);
+        let byte = with(Moments::Byte);
+        assert_eq!(byte.state(), 10 * GB + 2 * GB / 64);
+        assert_eq!(byte.checkpoint(), 6 * GB + 2 * GB / 64);
+        let refused = |need: Need, memory| {
+            let checked = need.check(Place::Memory, Some(memory), None);
+            checked.unwrap_err().to_string()
+        };
+        let offered = refused(NEED, 13 * GB);
+        assert!(offered.contains("\"bf16\" to need 12.0 GB"), "{offered}");
+        assert!(!refused(NEED, 8 * GB).contains("moments"));
+        assert!(!refused(with(Moments::Byte), 8 * GB).contains("moments"));
     }
 
     /// 16 GB of state and two checkpoints of 12.
