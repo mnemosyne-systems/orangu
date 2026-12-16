@@ -375,27 +375,39 @@ pub fn render(source: &str) -> Option<&'static Diagram> {
 
     let rendered = render_uncached(source);
 
-    if let Ok(mut cache) = cache().lock() {
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(key, rendered);
+    let Ok(mut cache) = cache().lock() else {
+        return rendered.map(leak);
+    };
+    // The lock is not held while rendering, so another thread may have
+    // stored this diagram meanwhile: the first one stored is the one every
+    // caller gets, and this copy is dropped.
+    if let Some(hit) = cache.get(&key) {
+        return *hit;
     }
-    rendered
+    if cache.len() >= CACHE_LIMIT {
+        cache.clear();
+    }
+    let kept = rendered.map(leak);
+    cache.insert(key, kept);
+    kept
 }
 
 /// Leaks the rendered pair deliberately: entries live in a process-wide
 /// cache for the life of the server anyway, and `&'static` lets [`render`]
 /// hand out a reference without cloning tens of KiB of SVG per token or
 /// holding the cache lock across the caller's use of it.
-fn render_uncached(source: &str) -> Option<&'static Diagram> {
+fn leak(diagram: Diagram) -> &'static Diagram {
+    Box::leak(Box::new(diagram))
+}
+
+fn render_uncached(source: &str) -> Option<Diagram> {
     // The renderer distinguishes "no diagram here" (`Svg(None)`, e.g. a
     // block mislabelled `mermaid`) from "a diagram, but it doesn't parse"
     // (`Err`). Both mean the same thing to the caller, so both collapse to
     // `None` in `render_svg`.
     let light = render_svg(source, false)?;
     let dark = render_svg(source, true)?;
-    Some(Box::leak(Box::new(Diagram::new(&light, &dark))))
+    Some(Diagram::new(&light, &dark))
 }
 
 /// Upper bound on diagrams drawn from one attachment. A design document can
