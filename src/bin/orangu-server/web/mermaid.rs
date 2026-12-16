@@ -544,6 +544,29 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_renders_share_one_diagram() {
+        const THREADS: usize = 8;
+        // A source no other test renders, so every thread starts on a miss.
+        let source = "flowchart TD\n    Race[Concurrent] --> Shared[Shared]";
+        let barrier = std::sync::Barrier::new(THREADS);
+        let diagrams: Vec<&'static Diagram> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        render(source).expect("renders")
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().expect("no panic"))
+                .collect()
+        });
+        assert!(diagrams.iter().all(|d| std::ptr::eq(*d, diagrams[0])));
+    }
+
+    #[test]
     fn labels_cannot_break_out_of_the_svg_document() {
         // The `</svg>` here is emitted raw by merman inside a label. It is
         // harmless only because the SVG is base64'd into an `<img>` — this
