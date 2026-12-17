@@ -287,8 +287,9 @@ mod tests {
                 for d in 0..hd {
                     let want: f32 = (0..nk).map(|j| s[j] * v[j * width + h * hd + d]).sum();
                     let got = out[t * width + h * hd + d];
+                    // `bf16` rounding is relative to the value, as the image tests measure it.
                     assert!(
-                        (got - want).abs() < tolerance,
+                        (got - want).abs() <= tolerance * want.abs().max(1.0),
                         "t {t} h {h} d {d}: {got} vs {want}"
                     );
                 }

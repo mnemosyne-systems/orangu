@@ -321,12 +321,18 @@ mod tests {
         let cpu = enc.encode(&CpuBackend, &audio, n, &mut Timings::default());
         let device = enc.encode(gpu, &audio, n, &mut Timings::default());
         assert_eq!(cpu.len(), device.len());
+        // The CPU's attention rounds to `bf16` where `bfmmla` exists; the device stays `f32`.
+        use crate::engine::image::transformer::{ValueProduct, value_product};
+        let tolerance = match value_product() {
+            ValueProduct::Bf16 => 1e-2,
+            ValueProduct::Rten | ValueProduct::Orangu => 2e-3,
+        };
         let worst = cpu
             .iter()
             .zip(&device)
-            .map(|(a, b)| (a - b).abs())
+            .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
             .fold(0.0f32, f32::max);
-        assert!(worst < 2e-3, "the device is {worst} off the CPU");
+        assert!(worst < tolerance, "the device is {worst} off the CPU");
     }
 
     #[test]
