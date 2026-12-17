@@ -45,10 +45,16 @@ thread_local! {
 /// unchanged for ordinary panics. A lost-device panic is the one exception:
 /// it is already turned into `device_lost`'s own one-paragraph log entry and
 /// process exit, so forwarding the original `wgpu` panic would only add a
-/// redundant backtrace. Call once, as early as possible in `main`, before
-/// any thread that might panic (in particular, any `spawn_blocking`
-/// closure) starts.
+/// redundant backtrace. Call as early as possible in `main`, before any
+/// thread that might panic (in particular, any `spawn_blocking` closure)
+/// starts. Only the first call installs: a second would swap the hook out
+/// and back, and a panic on another thread in between would go uncaptured.
 pub fn install() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(install_hook);
+}
+
+fn install_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info
