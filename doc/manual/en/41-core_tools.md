@@ -380,6 +380,40 @@ same way `/undo` does; `/rewind <turn> force` overwrites changes made since.
 
 \newpage
 
+## /plan
+
+Turns plan mode on or off for the active workspace tab. The status line shows
+`PLAN` while it is on.
+
+In plan mode the model can look but not change anything. It is offered only
+the tools that read: `show_file`, `expand_context`, `list_directory`,
+`search_text`, `fetch_url`, `web_search`, `browse`, `use_skill`, `knowledge`,
+the knowledge graph tools, `semantic_search`, and the `explore_repository`,
+`research_web` and `run_agent` subagents. MCP tools are left out, because
+nothing says which of them only read. A subagent started in plan mode is in
+plan mode too.
+
+Once it has explored enough, the model proposes its plan: the steps, the files
+it will change and how to check the result. The plan is shown in full in a
+panel:
+
+| Key | Action |
+| :-- | :-- |
+| `y` | Approve the plan. Plan mode turns off and the model carries it out |
+| `n` | Keep planning. The model asks what to change or revises the plan |
+| `r` | Keep planning with feedback. Type it, then `Enter` sends it with the plan back to the model, or `Esc` returns to the panel |
+
+`/plan` again turns plan mode off without a plan, and the model can change
+files again.
+
+**Examples**
+
+```text
+/plan
+```
+
+\newpage
+
 ## /model
 
 Selects the model used for requests on the active server.

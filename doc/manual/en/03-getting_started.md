@@ -249,6 +249,7 @@ Then start with:
 /usage
 /clear
 /compact
+/plan
 /undo
 /rewind
 /copy
