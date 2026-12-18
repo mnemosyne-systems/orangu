@@ -285,6 +285,45 @@ jobs:
         working-directory: contrib/visualstudio
         run: dotnet test -c Release
 
+  # The manual (PDF + HTML) and the cheat sheet, built the way the release's
+  # `manual` job builds them, minus the upload to the release. Otherwise a
+  # chapter or a renderer change that breaks the build is first seen when it
+  # breaks a release.
+  docs:
+    name: Build manual
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      # Both PDFs are drawn by orangu itself, so this job needs a toolchain;
+      # pandoc is left for the HTML manual alone.
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: docs
+
+      - name: Install pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
+
+      - name: Build the manual and the cheat sheet
+        run: bash doc/build.sh
+
+      # Kept with the run, so a reviewer can read the rendered result.
+      - name: Upload manual artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: manual
+          path: |
+            target/doc/orangu-en.pdf
+            target/doc/orangu-en.html
+            target/doc/orangu-cheatsheet-en.pdf
+          if-no-files-found: error
+
   # `cargo audit` reads the committed `Cargo.lock` and `.cargo/audit.toml`, so
   # this job reaches exactly the verdict a local `cargo audit` does.
   #
