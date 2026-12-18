@@ -881,6 +881,7 @@
   async function startFreshSession() {
     stopPlayback();
     const session = await createSession();
+    resetVoiceForSession(session.id);
     state.sessionId = session.id;
     localStorage.setItem("orangu-session-id", session.id);
     transcript.innerHTML = "";
@@ -915,6 +916,7 @@
 
   function renderSession(session) {
     stopPlayback();
+    resetVoiceForSession(session.id);
     state.sessionId = session.id;
     localStorage.setItem("orangu-session-id", session.id);
     transcript.innerHTML = "";
@@ -3755,13 +3757,21 @@
   async function startRecording() {
     stopPlayback();
     setMic("starting");
-    const capture = { stream: null, context: null, chunks: [], timer: null };
+    const capture = {
+      stream: null, context: null, chunks: [], timer: null, abort: new AbortController(),
+    };
+    voice.capture = capture;
     try {
       capture.stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
       });
+      if (voice.capture !== capture) {
+        releaseCapture(capture);
+        return;
+      }
       capture.context = new AudioContext();
       await capture.context.audioWorklet.addModule("/static/recorder.js");
+      if (voice.capture !== capture) return;
       const recorder = new AudioWorkletNode(capture.context, "recorder");
       const listening = new Promise((resolve) => {
         recorder.port.onmessage = (event) => {
@@ -3776,6 +3786,8 @@
       await Promise.race([listening, new Promise((resolve) => setTimeout(resolve, 5000))]);
     } catch (err) {
       releaseCapture(capture);
+      if (voice.capture !== capture) return;
+      voice.capture = null;
       setMic("idle");
       showNotice("Microphone", {
         NotAllowedError: "The browser did not allow the microphone.",
@@ -3783,7 +3795,7 @@
       }[err.name] || err.message);
       return;
     }
-    voice.capture = capture;
+    if (voice.capture !== capture) return;
     const started = performance.now();
     const tick = () => {
       const elapsed = performance.now() - started;
@@ -3796,36 +3808,46 @@
 
   function releaseCapture(capture) {
     clearInterval(capture.timer);
+    capture.timer = null;
     for (const track of capture.stream?.getTracks() || []) track.stop();
+    capture.stream = null;
     capture.context?.close();
-  }
-
-  function takeCapture() {
-    const capture = voice.capture;
-    voice.capture = null;
-    if (capture) releaseCapture(capture);
-    return capture;
+    capture.context = null;
   }
 
   function cancelRecording() {
-    takeCapture();
+    const capture = voice.capture;
+    voice.capture = null;
+    if (capture) {
+      capture.abort.abort();
+      releaseCapture(capture);
+    }
     setMic("idle");
   }
 
+  function resetVoiceForSession(id) {
+    if (state.sessionId === id) return;
+    if (voice.capture) cancelRecording();
+    voice.heard = null;
+  }
+
   async function finishRecording() {
-    const capture = takeCapture();
-    if (!capture) return;
+    const capture = voice.capture;
+    if (voice.mic !== "recording" || !capture) return;
+    const sampleRate = capture.context.sampleRate;
+    releaseCapture(capture);
     // A muted microphone gives zeros, in which a model still finds words.
     if (!capture.chunks.some((chunk) => chunk.some((s) => Math.abs(s) > 1e-4))) {
+      voice.capture = null;
       setMic("idle", "The microphone gave no sound");
       return;
     }
     setMic("transcribing", "Transcribing…");
     let note;
     try {
-      const sound = resample(capture.chunks, capture.context.sampleRate, SPEECH_RATE);
+      const sound = resample(capture.chunks, sampleRate, SPEECH_RATE);
       if (!spoken(sound)) {
-        setMic("idle", "No speech was heard");
+        note = "No speech was heard";
         return;
       }
       const prefs = audioPrefs();
@@ -3833,15 +3855,22 @@
       form.append("file", wavBlob(sound, SPEECH_RATE), "speech.wav");
       form.append("response_format", "json");
       if (prefs.speech_language !== "auto") form.append("language", prefs.speech_language);
-      const res = await fetch("/api/transcriptions", { method: "POST", body: form });
+      const res = await fetch("/api/transcriptions", {
+        method: "POST", body: form, signal: capture.abort.signal,
+      });
       if (!res.ok) throw new Error(await apiError(res));
       const { text, language } = await res.json();
+      if (voice.capture !== capture) return;
       if (text) takeTranscript(text.trim(), language, prefs.auto_send);
       else note = "No speech was heard";
     } catch (err) {
-      showNotice("Could not transcribe", err.message);
+      if (voice.capture === capture) showNotice("Could not transcribe", err.message);
+    } finally {
+      if (voice.capture === capture) {
+        voice.capture = null;
+        setMic("idle", note);
+      }
     }
-    setMic("idle", note);
   }
 
   function takeTranscript(text, language, send) {
