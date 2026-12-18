@@ -122,6 +122,34 @@ jobs:
             86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5 "$pdf_ocr_model_dir/text-recognition.onnx" | sha256sum --check
           ORANGU_OCR_MODEL_DIR="$pdf_ocr_model_dir" cargo test --lib pdf::ocr::tests::scanned_ -- --ignored --test-threads=1
 
+      # The manual (PDF + HTML) and the cheat sheet, built the way the
+      # release's `manual` job builds them, minus the upload to the release,
+      # so a chapter or renderer change that breaks them is seen before a
+      # release. Linux only: the documents are the same on every platform.
+      # Both PDFs are drawn by orangu itself, from this job's build; pandoc
+      # is needed for the HTML manual alone.
+      - name: Install pandoc
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
+
+      - name: Build the manual and the cheat sheet
+        if: matrix.os == 'ubuntu-latest'
+        run: bash doc/build.sh
+
+      # Kept with the run, so a reviewer can read the rendered result.
+      - name: Upload manual artifact
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: manual
+          path: |
+            target/doc/orangu-en.pdf
+            target/doc/orangu-en.html
+            target/doc/orangu-cheatsheet-en.pdf
+          if-no-files-found: error
+
       # `coop_tiles_are_vec4_only_where_component_stores_work` already probes
       # the one thing that decides whether the tiled GEMM's *weight* tile can
       # be `vec4` here: whether four threads writing four components of one
@@ -284,45 +312,6 @@ jobs:
       - name: Test the extension
         working-directory: contrib/visualstudio
         run: dotnet test -c Release
-
-  # The manual (PDF + HTML) and the cheat sheet, built the way the release's
-  # `manual` job builds them, minus the upload to the release. Otherwise a
-  # chapter or a renderer change that breaks the build is first seen when it
-  # breaks a release.
-  docs:
-    name: Build manual
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-
-      # Both PDFs are drawn by orangu itself, so this job needs a toolchain;
-      # pandoc is left for the HTML manual alone.
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: docs
-
-      - name: Install pandoc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pandoc
-
-      - name: Build the manual and the cheat sheet
-        run: bash doc/build.sh
-
-      # Kept with the run, so a reviewer can read the rendered result.
-      - name: Upload manual artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: manual
-          path: |
-            target/doc/orangu-en.pdf
-            target/doc/orangu-en.html
-            target/doc/orangu-cheatsheet-en.pdf
-          if-no-files-found: error
 
   # `cargo audit` reads the committed `Cargo.lock` and `.cargo/audit.toml`, so
   # this job reaches exactly the verdict a local `cargo audit` does.
