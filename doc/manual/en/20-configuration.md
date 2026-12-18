@@ -166,6 +166,8 @@ theme = classic
 | `diagnostics` | No | After a round of tool calls that edited files, run the workspace's checker and show its errors to the model with that round's results. Defaults to `on`. Options: `on`, `true`, `1`, `off`, `false`, `0`. See [Diagnostics after edits](#diagnostics-after-edits) |
 | `diagnostics_command` | No | Command to run instead of the detected checkers, through the shell, in the workspace. Its output is read as `file:line[:column]: message` lines. Unset by default |
 | `diagnostics_timeout` | No | Seconds a check may take before it is stopped and the round reported as unchecked. Defaults to `120` |
+| `diagnostics_lsp` | No | Collect errors for edited files from language servers found on PATH. Defaults to `on` |
+| `diagnostics_lsp_<extension>` | No | Override a server executable for a supported extension, or set it to `off` |
 
 ### Diagnostics after edits
 
@@ -186,6 +188,20 @@ check. When the errors are the same as after the previous round, a one-line
 note says so instead of repeating them. A checker that is not installed is
 skipped. Set `diagnostics_command` to use your own checker (for example
 `make check`), or `diagnostics = off` to turn the feature off.
+
+Language server diagnostics supplement the compiler checks. Orangu detects
+Rust, Python, Go, JavaScript, TypeScript, C and C++ by file extension and
+looks for `rust-analyzer`, `pyright-langserver`, `gopls`,
+`typescript-language-server` or `clangd` on PATH. Only errors for the edited
+file are reported. Missing servers and servers that do not respond in time
+are skipped. Short-lived servers have up to three seconds per file and six
+seconds per round, so a server that needs to index a large workspace may
+not finish. The existing compiler checks still run.
+
+Set `diagnostics_lsp = off` to keep compiler checks only, or use a setting
+such as `diagnostics_lsp_py = off` to skip one extension. To replace a server,
+use its executable name or path, with the same stdio arguments as the
+default server. A custom `diagnostics_command` replaces both built-in checks.
 
 The first `cargo check` of a large workspace can take longer than
 `diagnostics_timeout`; later rounds are incremental.
