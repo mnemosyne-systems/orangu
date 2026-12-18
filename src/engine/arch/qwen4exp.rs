@@ -1229,6 +1229,10 @@ impl ModelForward for Qwen4ExpModel {
     /// The trunk's own multi-position path — the whole of [`Self::forward`]
     /// already runs several positions at once, so this is that pass with
     /// every position's logits read out instead of the last one's.
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

@@ -258,6 +258,10 @@ impl ModelForward for Qwen35Model {
     /// The trunk's prompt loop with the head over every row; a recurrent
     /// layer's state takes in every token, and speculation returns it to a
     /// copy saved before the verify (`KvCache::rollback`).
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

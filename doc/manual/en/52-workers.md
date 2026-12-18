@@ -959,7 +959,8 @@ tokens.
 - A slot's next turn reuses its conversation's rows on the workers, and a
   new conversation copies a prompt prefix another slot's conversation has
   in common, on every worker. Paged KV, MTP heads and slot save/restore are
-  off on a top-level node with workers.
+  off while a top-level node spreads the model over workers. While its plan
+  uses no worker, the node serves alone and keeps paged KV and the MTP head.
 - One request runs through the machines one after another, so a single
   request is not faster than on one machine — but for a long prompt, which
   can run on one fast node of the tree (see **Where a long prompt runs**).

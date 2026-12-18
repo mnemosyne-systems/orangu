@@ -2066,6 +2066,19 @@ impl LoadedModel {
         })
     }
 
+    /// The share of the tensors `keep` picks that is in memory now, by
+    /// `mincore` over their mapped bytes; `None` where the system cannot say
+    /// or `keep` picks no mapped tensor.
+    pub fn resident_share(&self, keep: impl Fn(&str) -> bool) -> Option<f64> {
+        let (mut total, mut resident) = (0u64, 0u64);
+        for (_, loc) in self.tensors.iter().filter(|(name, _)| keep(name)) {
+            let bytes: &[u8] = &loc.bytes[loc.start..loc.start + loc.len];
+            resident += super::page_cache::resident_bytes_of(bytes)?;
+            total += loc.len as u64;
+        }
+        (total > 0).then(|| resident as f64 / total as f64)
+    }
+
     /// Reads the tensors `keep` names into the page cache, in file order,
     /// through the file rather than the mapping, twice.
     ///

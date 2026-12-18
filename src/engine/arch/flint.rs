@@ -703,6 +703,10 @@ impl ModelForward for FlintModel {
     /// Every input position's next-token logits, for the speculative
     /// verify step — sound because every cache slot here is positional, so
     /// `KvCache::truncate` rolls a rejected draft's tail back exactly.
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

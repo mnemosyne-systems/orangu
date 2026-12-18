@@ -2395,6 +2395,10 @@ impl ModelForward for DelegatingModel {
         self.run(cache, tokens, start_pos, Rows::None).map(|_| ())
     }
 
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

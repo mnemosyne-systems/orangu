@@ -61,7 +61,10 @@ fn choose(step: Duration, passes: &[(usize, Duration)]) -> Option<usize> {
 }
 
 /// The length `head` should draft at for `model`, up to `longest` tokens,
-/// or `None` where decoding without it is faster.
+/// or `None` where decoding without it is faster — and whether the counted
+/// rounds ran on weights already in memory
+/// ([`super::probe_cache::ReadWatch::warm`]), which an answer worth keeping
+/// needs.
 ///
 /// Runs on caches of its own, so nothing a request holds is touched. A first
 /// round of every pass is not counted: it reads the weights in.
@@ -69,7 +72,7 @@ pub fn draft_length(
     model: &dyn ModelForward,
     head: &dyn MtpHead,
     longest: usize,
-) -> Result<Option<usize>> {
+) -> Result<(Option<usize>, bool)> {
     let lengths: Vec<usize> = [1, 2, 4]
         .into_iter()
         .filter(|&l| l < longest)
@@ -85,7 +88,11 @@ pub fn draft_length(
     model.forward(&mut cache, &[0; CONTEXT], 0, 0)?;
     let mut step = Duration::MAX;
     let mut verifies = vec![Duration::MAX; lengths.len()];
+    let mut reads = None;
     for round in 0..=ROUNDS {
+        if round == 1 {
+            reads = Some(super::probe_cache::ReadWatch::start());
+        }
         let keep = |best: &mut Duration, took: Duration| {
             if round > 0 {
                 *best = took.min(*best);
@@ -114,7 +121,14 @@ pub fn draft_length(
     let mut cache = head.new_kv_cache(CONTEXT + ROUNDS + 1);
     head.forward(&mut cache, &[0; CONTEXT], &vec![0.0; CONTEXT * width], 0, 0)?;
     let mut draft = Duration::MAX;
+    let model_warm = reads
+        .as_ref()
+        .is_none_or(super::probe_cache::ReadWatch::warm);
+    let mut head_reads = None;
     for round in 0..=ROUNDS {
+        if round == 1 {
+            head_reads = Some(super::probe_cache::ReadWatch::start());
+        }
         let started = Instant::now();
         let pos = CONTEXT + round;
         head.forward(&mut cache, &[0], &vec![0.0; width], pos, 0)?;
@@ -129,7 +143,11 @@ pub fn draft_length(
         .map(|(&len, &verify)| (len, verify + draft * len as u32))
         .collect();
     log::debug!("draft head probe: a step {step:?}, a drafted token {draft:?}, passes {passes:?}");
-    Ok(choose(step, &passes))
+    let warm = model_warm
+        && head_reads
+            .as_ref()
+            .is_none_or(super::probe_cache::ReadWatch::warm);
+    Ok((choose(step, &passes), warm))
 }
 
 #[cfg(test)]

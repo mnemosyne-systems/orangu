@@ -1395,6 +1395,10 @@ impl ModelForward for Deepseek4Model {
     /// once per `ratio` tokens — so `KvCache::truncate` rolls a rejected
     /// draft's tail back exactly, leaving the state the accepted prefix
     /// alone would have produced.
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

@@ -1376,6 +1376,10 @@ impl ModelForward for PhiModel {
     /// Every position's logits for a multi-token forward — a speculative
     /// pair's verification pass: the host step path over every layer, then
     /// the head on every row.
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

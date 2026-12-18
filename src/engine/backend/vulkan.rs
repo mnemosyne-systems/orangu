@@ -3568,12 +3568,14 @@ mod readback_deadline_tests {
 /// `.expect()` in place.
 /// See `SCRATCH_POOL`.
 struct ScratchPool {
-    /// Buffers nobody is using, newest last.
-    free: Vec<(u64, wgpu::Buffer)>,
+    /// Buffers nobody is using, newest last, each with the device that made
+    /// it: a split model runs its devices from one thread, and a buffer
+    /// belongs to its own device alone.
+    free: Vec<(u64, wgpu::Device, wgpu::Buffer)>,
     /// Buffers handed out since the current lease began, `None` when no
     /// lease is open (then `scratch_buffer` allocates and forgets, as it
     /// always did).
-    leased: Option<Vec<(u64, wgpu::Buffer)>>,
+    leased: Option<Vec<(u64, wgpu::Device, wgpu::Buffer)>>,
     /// Bytes in `free`, kept under [`SCRATCH_POOL_BYTES`].
     bytes: u64,
 }
@@ -3607,12 +3609,12 @@ impl Drop for ScratchLease {
         SCRATCH_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
             if let Some(leased) = pool.leased.take() {
-                for (size, buffer) in leased {
+                for (size, device, buffer) in leased {
                     pool.bytes += size;
-                    pool.free.push((size, buffer));
+                    pool.free.push((size, device, buffer));
                 }
                 while pool.bytes > SCRATCH_POOL_BYTES && !pool.free.is_empty() {
-                    let (size, _) = pool.free.remove(0);
+                    let (size, _, _) = pool.free.remove(0);
                     pool.bytes -= size;
                 }
             }
@@ -12460,8 +12462,11 @@ impl VulkanBackend {
             let mut pool = pool.borrow_mut();
             let leased = pool.leased.as_ref()?;
             let _ = leased;
-            let at = pool.free.iter().rposition(|(s, _)| *s == size)?;
-            let (_, buffer) = pool.free.remove(at);
+            let at = pool
+                .free
+                .iter()
+                .rposition(|(s, device, _)| *s == size && *device == self.device)?;
+            let (_, _, buffer) = pool.free.remove(at);
             pool.bytes -= size;
             Some(buffer)
         });
@@ -12477,7 +12482,7 @@ impl VulkanBackend {
         });
         SCRATCH_POOL.with(|pool| {
             if let Some(leased) = pool.borrow_mut().leased.as_mut() {
-                leased.push((size, buffer.clone()));
+                leased.push((size, self.device.clone(), buffer.clone()));
             }
         });
         buffer

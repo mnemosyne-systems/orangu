@@ -479,6 +479,10 @@ impl ModelForward for MuseSparkModel {
         Ok(self.project(&mut last, 1))
     }
 
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

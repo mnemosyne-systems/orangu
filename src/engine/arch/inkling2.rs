@@ -1790,6 +1790,10 @@ impl ModelForward for Inkling2Model {
     /// convolutions' windows cannot be truncated, so this serves scoring
     /// (`/logits`) and not a speculative verify, which a model with
     /// recurrent state and no device verify does not run.
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

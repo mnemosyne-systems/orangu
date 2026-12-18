@@ -3755,6 +3755,10 @@ impl ModelForward for GemmaModel {
         true
     }
 
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

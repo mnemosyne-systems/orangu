@@ -4569,6 +4569,15 @@ pub trait ModelForward: Send + Sync {
     /// caller must not reach it for a model whose `forward` uses a KV path this
     /// can't stay consistent with (e.g. one that leaves keys/values GPU-only) —
     /// speculative decoding is gated to the plain CPU-KV path for that reason.
+    /// Whether [`Self::forward_all_logits`] is the architecture's own — a
+    /// multi-position path — rather than the default, which refuses. Declared
+    /// beside the override, so start-up need not run a forward over the whole
+    /// model to find out; `every_multi_position_path_is_declared` keeps the
+    /// two together.
+    fn has_multi_position(&self) -> bool {
+        false
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,
@@ -7027,5 +7036,49 @@ pub mod split_checks {
             super::warm_layers(model, at..n, prompt).unwrap();
         }
         cuts
+    }
+}
+
+#[cfg(test)]
+mod multi_position_declarations {
+    /// Every `ModelForward` that has its own `forward_all_logits` says so in
+    /// `has_multi_position`, and none says so without one: start-up takes
+    /// the declaration instead of running a forward to find out.
+    #[test]
+    fn every_multi_position_path_is_declared() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("src/engine/arch"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rs") && !p.ends_with("mod.rs"))
+            .collect();
+        files.push(root.join("src/bin/orangu-server/workers/pipeline.rs"));
+        let mut checked = 0;
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            if !text.contains("ModelForward for ") {
+                continue;
+            }
+            let path_ = path.display();
+            let overrides = text.contains("\n    fn forward_all_logits(\n");
+            let declares = text.contains("fn has_multi_position(&self) -> bool {\n        true\n");
+            assert_eq!(
+                overrides,
+                declares,
+                "{path_}: forward_all_logits {} but has_multi_position {}",
+                if overrides {
+                    "is overridden"
+                } else {
+                    "is the default"
+                },
+                if declares {
+                    "says true"
+                } else {
+                    "is the default"
+                },
+            );
+            checked += usize::from(declares);
+        }
+        assert!(checked >= 17, "only {checked} declarations found");
     }
 }

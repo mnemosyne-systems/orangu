@@ -1278,6 +1278,18 @@ fn prepare(args: Args) -> Result<Prepared> {
             workspace,
         });
     }
+    // The speech and text-to-speech models are read on threads of their
+    // own while the language model's devices are set up, and joined before
+    // the first timed probe, which they would otherwise share the cores
+    // with.
+    let speech_load = spawn_load("orangu-speech-load", {
+        let conf = conf.clone();
+        move || load_speech(&conf)
+    })?;
+    let tts_load = spawn_load("orangu-tts-load", {
+        let conf = conf.clone();
+        move || load_tts(&conf)
+    })?;
     let image_variant = architecture_key
         .as_deref()
         .and_then(engine::image::Variant::from_architecture);
@@ -2021,6 +2033,8 @@ fn prepare(args: Args) -> Result<Prepared> {
     // are read — see `engine::expert_store::set_streaming_regime`. Decided
     // before anything decodes: the probes below run real steps, and the
     // first expert read fixes the store for the life of the process.
+    let speech_loaded = join_load(speech_load, "the speech-to-text model")?;
+    let tts_loaded = join_load(tts_load, "the text-to-speech model")?;
     let streaming_experts = {
         let (device_bytes, host_bytes) =
             engine::backend::device_resident_split(loaded.resident_tensor_sizes());
@@ -2050,6 +2064,35 @@ fn prepare(args: Args) -> Result<Prepared> {
     // decodes, so nothing that exists for generated text applies to it.
     let encoder_only = image_variant.is_some() || video_companions.is_some();
     if !ranged && image_variant.is_none() && role.allows_generation() {
+        // A model's first start with most of its host weights still on
+        // storage: every timed probe below would read them in and time the
+        // disk, so they take their defaults (`probe_cache::cold_start`)
+        // without reading a byte. Only the first: weights read on demand,
+        // as streamed experts are, stay mostly on storage start after start,
+        // and the next start times the probes whatever is resident.
+        const SEEN: &str = "cold-start-seen";
+        let key = engine::probe_cache::model_key();
+        let seen = key
+            .and_then(|k| engine::probe_cache::count(SEEN, k))
+            .is_some();
+        if !seen
+            && let Some(share) = loaded.resident_share(engine::backend::is_cpu_only_tensor)
+            && share < engine::probe_cache::COLD_RESIDENT_SHARE
+        {
+            if let Some(k) = key {
+                engine::probe_cache::keep_count(SEEN, k, 1, &[]);
+            }
+            engine::probe_cache::note_cold_start();
+            engine::adapt::note(
+                "probes",
+                "untimed".to_string(),
+                format!(
+                    "{:.0}% of the host-resident weights are in memory on this model's first \
+                     start; the next start times the kernels",
+                    share * 100.0
+                ),
+            );
+        }
         choose_integer_dot(&model, &path);
         choose_q4k_short_rows(&model, &path);
         choose_mmq_toks_cap(&model, &path);
@@ -2129,6 +2172,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         // the pair already costs a second or so of start-up.
         let mut device_step: Option<f64> = None;
         let mut cpu_step: Option<f64> = None;
+        let reads = engine::probe_cache::ReadWatch::start();
         let keep_faster = |slot: &mut Option<f64>, s: Option<f64>| {
             if let Some(s) = s {
                 *slot = Some(slot.map_or(s, |b: f64| b.min(s)));
@@ -2219,10 +2263,12 @@ fn prepare(args: Args) -> Result<Prepared> {
                         ),
                     );
                     if let Some(key) = &probe_key {
-                        engine::probe_cache::keep_decode_probe(
-                            key,
-                            engine::probe_cache::DecodeProbe { device_s, cpu_s },
-                        );
+                        reads.keep_if_warm("decode", || {
+                            engine::probe_cache::keep_decode_probe(
+                                key,
+                                engine::probe_cache::DecodeProbe { device_s, cpu_s },
+                            )
+                        });
                     }
                     (backend, backend_label, model, false, None)
                 }
@@ -2735,10 +2781,24 @@ fn prepare(args: Args) -> Result<Prepared> {
         && engine::generate::speculation_enabled()
         && !model.new_kv_cache(1).has_recurrent()
     {
+        // An architecture with its own multi-position path declares it; for
+        // any other the probe's pass is kept per model, device and build: it
+        // is a forward over every layer, which on a model streamed from disk
+        // reads gigabytes.
+        const WHAT: &str = "multi-position";
+        let key = engine::probe_cache::model_key();
         let probed = if workers::fetch::incomplete() {
             Err(anyhow!("the model is only partly downloaded"))
+        } else if model.has_multi_position()
+            || key.and_then(|k| engine::probe_cache::choice(WHAT, k)) == Some(true)
+        {
+            Ok(())
         } else {
-            supports_multi_position(model.as_ref(), &architecture)
+            let probed = supports_multi_position(model.as_ref(), &architecture);
+            if let (Some(k), Ok(())) = (key, &probed) {
+                engine::probe_cache::keep_choice(WHAT, k, true, 0.0, 0.0);
+            }
+            probed
         };
         if let Err(err) = probed {
             log::info!("orangu-server: [speculative] prompt lookup off: {err:#}");
@@ -2811,7 +2871,7 @@ fn prepare(args: Args) -> Result<Prepared> {
             draft_footprint.as_ref().map_or(0, |f| f.kv_bytes_per_step),
         ),
     };
-    let mut speech = load_speech(&conf)?;
+    let mut speech = speech_loaded;
     let speech_device_bytes = speech.as_mut().map_or(0, |speech| {
         place_speech_encoder(
             speech,
@@ -3248,6 +3308,9 @@ fn prepare(args: Args) -> Result<Prepared> {
     });
     let mtp = match head_source {
         Some(source) if !crate::engine::env::flag_on("ORANGU_NO_MTP") => {
+            // Set when the head was left untimed on a cold start, so the log
+            // does not call it slower.
+            let untimed = std::cell::Cell::new(false);
             let attach = || -> Result<Option<engine::generate::MtpDraft>> {
                 let head = load_mtp_head(
                     &source,
@@ -3269,17 +3332,62 @@ fn prepare(args: Args) -> Result<Prepared> {
                 // unless a draft length was asked for.
                 if matches!(source, HeadSource::Within) && !draft_tokens_set(&conf) {
                     let longest = head.tokens;
-                    let tokens = engine::head_probe::draft_length(
-                        model.as_ref(),
-                        head.head.as_ref(),
-                        longest,
-                    )
-                    .context("timing the draft head")?;
+                    // Kept per model, device and build like the kernel
+                    // choices: the probe runs a dozen passes over the whole
+                    // model. 0 keeps "decode without the head".
+                    let what = format!("mtp-draft-{longest}");
+                    let key = engine::probe_cache::model_key();
+                    let kept = key
+                        .and_then(|k| engine::probe_cache::count(&what, k))
+                        .filter(|&n| n <= longest);
+                    let tokens = match kept {
+                        Some(n) => (n > 0).then_some(n),
+                        // Timed on a model still on storage, the head would
+                        // be judged by the disk; this run decodes without it.
+                        None if engine::probe_cache::cold_start() => {
+                            untimed.set(true);
+                            None
+                        }
+                        None => {
+                            let (tokens, warm) = engine::head_probe::draft_length(
+                                model.as_ref(),
+                                head.head.as_ref(),
+                                longest,
+                            )
+                            .context("timing the draft head")?;
+                            if let Some(k) = key {
+                                if warm {
+                                    engine::probe_cache::keep_count(
+                                        &what,
+                                        k,
+                                        tokens.unwrap_or(0),
+                                        &[],
+                                    );
+                                } else {
+                                    log::info!(
+                                        "orangu-server: [adapt] multi-token-prediction head: not \
+                                         kept in the probe cache — its timed rounds read the \
+                                         model from storage, so the next start measures it again"
+                                    );
+                                }
+                            }
+                            tokens
+                        }
+                    };
                     return Ok(tokens.map(|tokens| engine::generate::MtpDraft { tokens, ..head }));
                 }
                 Ok(Some(head))
             };
             match attach() {
+                Ok(None) if untimed.get() => {
+                    log::info!(
+                        "orangu-server: multi-token-prediction head {} not used on this start: \
+                         the model is still being read from storage, so it was not timed; a \
+                         start with the model in memory times it",
+                        source.label()
+                    );
+                    None
+                }
                 Ok(None) => {
                     log::info!(
                         "orangu-server: multi-token-prediction head {} not used: decoding \
@@ -3384,11 +3492,14 @@ fn prepare(args: Args) -> Result<Prepared> {
                     // forward through the tree, rolled back where they miss —
                     // both of which reach the workers. An MTP head reads the
                     // last layer's hidden state at every position, which a
-                    // tree does not bring back.
+                    // tree does not bring back. While the plan uses no
+                    // worker the model's own paths serve (`ServingSwitch`),
+                    // and those keep the head.
                     if mtp.is_some() {
-                        log::warn!(
-                            "orangu-server: the multi-token-prediction head is not used while \
-                             [workers] spreads the model; a draft_model is"
+                        log::info!(
+                            "orangu-server: the multi-token-prediction head drafts while this \
+                             node serves alone; while [workers] spreads the model over other \
+                             nodes it is set aside, and a draft_model drafts instead"
                         );
                     }
                     // The model alone, with what the tree turns off, for `POST
@@ -3490,7 +3601,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         &backend,
     )?;
     let speech = speech.map(Arc::new);
-    let tts = load_tts(&conf)?;
+    let tts = tts_loaded;
     // Start-up's reads are done: later ones are not recorded as reads made
     // before a tuning profile was installed.
     engine::backend::tuning_profile::settled();
@@ -3929,6 +4040,24 @@ fn draft_tokens(configured: usize) -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(configured)
+}
+
+/// Runs `load` on a thread named `name`, for [`join_load`].
+fn spawn_load<T: Send + 'static>(
+    name: &str,
+    load: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<std::thread::JoinHandle<Result<T>>> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(load)
+        .with_context(|| format!("starting {name}"))
+}
+
+/// What a [`spawn_load`] thread loaded, its error as this start's own.
+fn join_load<T>(handle: std::thread::JoinHandle<Result<T>>, what: &str) -> Result<T> {
+    handle
+        .join()
+        .map_err(|_| anyhow!("loading {what} panicked"))?
 }
 
 /// `[orangu-server].speech`, on the CPU until [`place_speech_encoder`]
@@ -4611,6 +4740,37 @@ fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) 
             );
             continue;
         }
+        // One untimed pass first, on the integer dot. Where it had to read
+        // the weights from storage, a timing now would rank the families by
+        // the order they faulted the model in, not by their kernels: the
+        // integer dot, which keeps a tie, serves this run, and a start that
+        // finds the weights in memory times the two.
+        if engine::probe_cache::cold_start() {
+            set(true);
+            engine::adapt::note(
+                layer,
+                "integer dot".to_string(),
+                engine::probe_cache::COLD_START_REASON.to_string(),
+            );
+            continue;
+        }
+        let warm_up = engine::probe_cache::ReadWatch::start();
+        set(true);
+        let _ = time();
+        if !warm_up.warm() {
+            engine::probe_cache::note_cold_start();
+            engine::adapt::note(
+                layer,
+                "integer dot".to_string(),
+                format!(
+                    "not timed: a first pass read {} from storage, so a timing would \
+                     measure the disk; a start with the model in memory times it",
+                    orangu::format::format_bytes(warm_up.read().unwrap_or(0))
+                ),
+            );
+            continue;
+        }
+        let reads = engine::probe_cache::ReadWatch::start();
         let (on_s, off_s) = timed_arms(&mut |on| {
             set(on);
             time()
@@ -4622,7 +4782,9 @@ fn choose_integer_dot(model: &Arc<dyn engine::arch::ModelForward>, path: &Path) 
         let on = on_s <= off_s * tie;
         set(on);
         if let Some(k) = key.as_deref() {
-            engine::probe_cache::keep_choice(what, k, on, on_s, off_s);
+            reads.keep_if_warm(layer, || {
+                engine::probe_cache::keep_choice(what, k, on, on_s, off_s)
+            });
         }
         engine::adapt::note(
             layer,
@@ -4733,7 +4895,19 @@ fn choose_q4k_short_rows(model: &Arc<dyn engine::arch::ModelForward>, path: &Pat
         );
         return;
     }
+    if engine::probe_cache::cold_start() {
+        // The count built first, as the timing's own default below.
+        let rows = choices.get(1).copied().unwrap_or(choices[0]);
+        vulkan.set_q4k_short_rows(rows);
+        engine::adapt::note(
+            "short-row Q4_K",
+            describe(rows),
+            engine::probe_cache::COLD_START_REASON.to_string(),
+        );
+        return;
+    }
     let mut best = vec![f64::INFINITY; choices.len()];
+    let reads = engine::probe_cache::ReadWatch::start();
     for _ in 0..2 {
         for (i, &rows) in choices.iter().enumerate() {
             vulkan.set_q4k_short_rows(rows);
@@ -4767,7 +4941,9 @@ fn choose_q4k_short_rows(model: &Arc<dyn engine::arch::ModelForward>, path: &Pat
     vulkan.set_q4k_short_rows(rows);
     let timings: Vec<(usize, f64)> = choices.iter().copied().zip(best.iter().copied()).collect();
     if let Some(k) = key.as_deref() {
-        engine::probe_cache::keep_count(WHAT, k, rows, &timings);
+        reads.keep_if_warm("short-row Q4_K", || {
+            engine::probe_cache::keep_count(WHAT, k, rows, &timings)
+        });
     }
     engine::adapt::note(
         "short-row Q4_K",
@@ -4823,10 +4999,28 @@ fn choose_mmq_toks_cap(model: &Arc<dyn engine::arch::ModelForward>, path: &Path)
     }
     // Priced from a narrow pass: the wide one on a slow device would cost
     // more start-up than the tile could ever return to it.
+    if engine::probe_cache::cold_start() {
+        vulkan.set_mmq_toks_cap(choices[0]);
+        engine::adapt::note(
+            "prompt GEMM tile",
+            format!("up to {} tokens", choices[0]),
+            engine::probe_cache::COLD_START_REASON.to_string(),
+        );
+        return;
+    }
+    let reads = engine::probe_cache::ReadWatch::start();
     let Some(narrow) = engine::prefill_backend::seconds_per_prompt_pass_of(model, WIDTH / 8) else {
         return;
     };
     if narrow * 8.0 > PASS_BUDGET_S {
+        // Kept like a timed choice: the narrow pass is a prompt pass over
+        // the whole model, which the next start would otherwise pay again
+        // for the same answer.
+        if let Some(k) = key.as_deref() {
+            reads.keep_if_warm("prompt GEMM tile", || {
+                engine::probe_cache::keep_count(WHAT, k, choices[0] as usize, &[])
+            });
+        }
         engine::adapt::note(
             "prompt GEMM tile",
             format!("up to {} tokens", choices[0]),
@@ -4865,7 +5059,9 @@ fn choose_mmq_toks_cap(model: &Arc<dyn engine::arch::ModelForward>, path: &Path)
         .zip(best.iter().copied())
         .collect();
     if let Some(k) = key.as_deref() {
-        engine::probe_cache::keep_count(WHAT, k, cap as usize, &timings);
+        reads.keep_if_warm("prompt GEMM tile", || {
+            engine::probe_cache::keep_count(WHAT, k, cap as usize, &timings)
+        });
     }
     engine::adapt::note(
         "prompt GEMM tile",

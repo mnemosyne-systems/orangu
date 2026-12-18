@@ -36,6 +36,11 @@
 //! keeps its answers, and one replaced at the same path (another
 //! quantization, a re-download) does not inherit them.
 //!
+//! A timing that read the model from storage timed the disk, not the
+//! kernels: such an answer serves its own run but is not kept
+//! ([`ReadWatch`]), so the next start measures again on weights already in
+//! memory.
+//!
 //! `ORANGU_PROBE_CACHE=0` measures every time.
 
 use std::path::{Path, PathBuf};
@@ -43,6 +48,94 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long a kept answer is trusted.
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Storage reads during a timing above which its answer is not kept: a
+/// warm timing reads only the few routed experts its new positions pick for
+/// the first time, and a cold one reads every weight it touches, which on a
+/// model of any size is far more than this.
+pub const COLD_READ_BYTES: u64 = 128 << 20;
+
+/// Bytes this process has fetched from storage so far: `read_bytes` of
+/// `/proc/self/io`, which counts page faults on a mapped file and leaves out
+/// what the page cache already held. `None` where the system does not say.
+pub fn storage_read_bytes() -> Option<u64> {
+    parse_read_bytes(&std::fs::read_to_string("/proc/self/io").ok()?)
+}
+
+fn parse_read_bytes(io: &str) -> Option<u64> {
+    io.lines()
+        .find_map(|l| l.strip_prefix("read_bytes:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// What a start-up timing read from storage, so its answer is kept only
+/// when it timed the kernels rather than the disk.
+pub struct ReadWatch {
+    started: Option<u64>,
+}
+
+impl ReadWatch {
+    /// Starts watching, before the timing.
+    pub fn start() -> Self {
+        Self {
+            started: storage_read_bytes(),
+        }
+    }
+
+    /// Bytes read from storage since [`Self::start`], or `None` where the
+    /// system does not say.
+    pub fn read(&self) -> Option<u64> {
+        Some(storage_read_bytes()?.saturating_sub(self.started?))
+    }
+
+    /// Whether the timing ran on weights already in memory. Where reads
+    /// cannot be counted it is taken as warm, as it always was.
+    pub fn warm(&self) -> bool {
+        is_warm(self.read())
+    }
+
+    /// Runs `keep` when the timing was warm; otherwise says, once for
+    /// `what`, that the answer serves this run only.
+    pub fn keep_if_warm(&self, what: &str, keep: impl FnOnce()) {
+        if self.warm() {
+            keep();
+        } else {
+            log::info!(
+                "orangu-server: [adapt] {what}: not kept in the probe cache — the timing read \
+                 {} from storage, so the next start measures it again",
+                crate::format::format_bytes(self.read().unwrap_or(0))
+            );
+        }
+    }
+}
+
+fn is_warm(read: Option<u64>) -> bool {
+    read.is_none_or(|b| b < COLD_READ_BYTES)
+}
+
+/// Whether this start found the model still on storage: set by the first
+/// probe whose warm-up read it in, and read by the probes after it, which
+/// then take their defaults rather than time the disk again.
+static COLD_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The share of the host-resident weights below which a model's first
+/// start counts as cold before any probe runs: the probes would then read
+/// the model in rather than time their kernels.
+pub const COLD_RESIDENT_SHARE: f64 = 0.5;
+
+/// Notes that this start found the model still on storage.
+pub fn note_cold_start() {
+    COLD_START.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a probe of this start found the model still on storage.
+pub fn cold_start() -> bool {
+    COLD_START.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The `[adapt]` reason a probe gives for not timing on a cold start.
+pub const COLD_START_REASON: &str =
+    "not timed: the model is still being read from storage; a start with it in memory times it";
 
 /// One decode-placement measurement.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -415,6 +508,22 @@ pub fn keep_decode_probe(key: &str, probe: DecodeProbe) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_timing_that_read_the_model_is_not_warm() {
+        assert!(is_warm(None));
+        assert!(is_warm(Some(0)));
+        assert!(is_warm(Some(COLD_READ_BYTES - 1)));
+        assert!(!is_warm(Some(COLD_READ_BYTES)));
+        assert!(!is_warm(Some(6 << 30)));
+    }
+
+    #[test]
+    fn read_bytes_is_parsed_from_proc_io() {
+        let io = "rchar: 10\nwchar: 2\nsyscr: 1\nsyscw: 1\nread_bytes: 4096\nwrite_bytes: 0\n";
+        assert_eq!(parse_read_bytes(io), Some(4096));
+        assert_eq!(parse_read_bytes("rchar: 10\n"), None);
+    }
+
     use super::*;
 
     #[test]

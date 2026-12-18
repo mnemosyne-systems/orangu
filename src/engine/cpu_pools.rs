@@ -154,6 +154,7 @@ fn choose(
         );
         return chosen;
     }
+    let reads = crate::engine::probe_cache::ReadWatch::start();
     let (Some(all), Some(big)) = (time(Pool::All), time(Pool::Big)) else {
         return Pool::All;
     };
@@ -163,7 +164,9 @@ fn choose(
         Pool::All
     };
     if let Some((name, key)) = key {
-        crate::engine::probe_cache::keep_choice(name, key, chosen == Pool::Big, big, all);
+        reads.keep_if_warm(phase, || {
+            crate::engine::probe_cache::keep_choice(name, key, chosen == Pool::Big, big, all)
+        });
     }
     crate::engine::adapt::note(
         phase,

@@ -1127,6 +1127,10 @@ impl ModelForward for MistralModel {
         self.forward(cache, tokens, start_pos, slot_id).map(|_| ())
     }
 
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

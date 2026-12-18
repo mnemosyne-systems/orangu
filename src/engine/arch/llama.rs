@@ -2547,6 +2547,10 @@ impl ModelForward for LlamaModel {
     /// fused decode step before this) is read where those rows are: a
     /// layer's attention runs on its device while it has such rows
     /// (`engine::attention`).
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

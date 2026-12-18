@@ -183,10 +183,13 @@ pub fn cpu_for_prompts_by(
         record(on_cpu);
         return on_cpu.then_some(cpu);
     }
+    let reads = crate::engine::probe_cache::ReadWatch::start();
     let (Some(on_device), Some(on_cpu)) = (time_pass(None), time_pass(Some(cpu.clone()))) else {
         return cpu_for_prompts(device, w);
     };
-    keep_choice(on_cpu < on_device, on_cpu, on_device);
+    reads.keep_if_warm("prompts", || {
+        keep_choice(on_cpu < on_device, on_cpu, on_device)
+    });
     let winner = if on_cpu < on_device {
         "the cpu"
     } else {
@@ -219,9 +222,12 @@ fn cpu_for_prompts_unrecorded(
             if let Some(on_cpu) = kept_choice() {
                 return on_cpu.then_some(cpu);
             }
+            let reads = crate::engine::probe_cache::ReadWatch::start();
             let on_device = time_gemm(device.as_ref(), w);
             let on_cpu = time_gemm(cpu.as_ref(), w);
-            keep_choice(on_cpu < on_device, on_cpu, on_device);
+            reads.keep_if_warm("prompts", || {
+                keep_choice(on_cpu < on_device, on_cpu, on_device)
+            });
             let winner = if on_cpu < on_device {
                 "the cpu"
             } else {

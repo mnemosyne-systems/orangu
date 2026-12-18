@@ -1471,6 +1471,10 @@ impl ModelForward for Deepseek41Model {
     /// step. Sound because the whole cache is positional — the token ids, the
     /// compressor state and the strided blocks included — so
     /// `KvCache::truncate` rolls a rejected draft back exactly.
+    fn has_multi_position(&self) -> bool {
+        true
+    }
+
     fn forward_all_logits(
         &self,
         cache: &mut KvCache,

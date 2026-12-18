@@ -2588,8 +2588,11 @@ says so and decodes without the head:
 orangu-server: multi-token-prediction head in the model's own file not used: decoding without it is faster on this machine
 ```
 
-Setting `draft_tokens` or `ORANGU_SPEC_DRAFT` attaches it at that length
-without timing it. A model whose architecture has no head support here, or
+The answer is kept in the probe cache (`ORANGU_PROBE_CACHE`) under the model
+file, the device and the build, so a later start takes it without timing the
+head again. A start that finds the model still on storage does not time the
+head, and decodes without it until a start with the model in memory has. Setting `draft_tokens` or `ORANGU_SPEC_DRAFT` attaches it at that
+length without timing it. A model whose architecture has no head support here, or
 whose passes do not export the state the head reads, is served as if the file
 had none.
 
