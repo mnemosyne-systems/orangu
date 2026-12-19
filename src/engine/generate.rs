@@ -474,6 +474,10 @@ pub enum StreamEvent {
     /// [`GenerateRequest::logprobs`]. Follows the text it describes, and is
     /// not sent for text a stop rule took away.
     Logprob(super::sampling::TokenLogprob),
+    /// [`StreamEvent::Logprob`] for a token whose text was sent as
+    /// [`StreamEvent::Reasoning`]: a chat reply's `logprobs` describe its
+    /// answer only, a raw completion's the whole text.
+    ReasoningLogprob(super::sampling::TokenLogprob),
     Done {
         stats: GenerateStats,
         finish_reason: FinishReason,
@@ -2082,8 +2086,12 @@ fn run_leg(
     let mut last_report = Instant::now();
     let mut reported = false;
     let mut spec_buf: VecDeque<u32> = VecDeque::new();
-    let mut draft_control =
-        super::draft_control::DraftControl::new(drafter.as_ref().map_or(0, Drafter::price_id));
+    let mut draft_control = match &drafter {
+        Some(d) if d.drafts_by_confidence() => {
+            super::draft_control::DraftControl::by_confidence(d.price_id())
+        }
+        d => super::draft_control::DraftControl::new(d.as_ref().map_or(0, Drafter::price_id)),
+    };
     let mut spec_accepted = 0usize;
     let mut spec_steps = 0usize;
     let CarriedText {
@@ -2214,6 +2222,9 @@ fn run_leg(
             if header.in_reasoning() {
                 reply.flush();
                 let _ = tx.send(StreamEvent::Reasoning(text));
+                if let Some(record) = logprob {
+                    let _ = tx.send(StreamEvent::ReasoningLogprob(record));
+                }
             } else if reply.push(text, logprob) {
                 // Stopped by what it wrote, the token that finished the text
                 // is not in the cache: a stop token is not either.
@@ -2472,7 +2483,13 @@ fn run_leg(
         // plain step.
         let planned = if spec_buf.is_empty() && rows_in_reach {
             drafter.as_ref().and_then(|d| {
-                if d.verifies_with_states() || echo {
+                if d.drafts_by_confidence() {
+                    // A plain step runs through the verify as well, with no
+                    // draft: the next draft starts from its state.
+                    draft_control
+                        .plan(sharing, in_batch, d.draft_len(false))
+                        .or(Some(0))
+                } else if d.verifies_with_states() || echo {
                     Some(d.draft_len(wide))
                 } else {
                     draft_control.plan(sharing, in_batch, d.draft_len(false))
@@ -2482,8 +2499,11 @@ fn run_leg(
             None
         };
         // A draft the control planned the length of is also cut by its
-        // proposals' confidence; an echo's and a head's are verified whole.
-        let gated = !echo && drafter.as_ref().is_some_and(|d| !d.verifies_with_states());
+        // proposals' confidence; an echo's is verified whole, and so is a
+        // head's that does not draft by confidence.
+        let by_confidence = drafter.as_ref().is_some_and(Drafter::drafts_by_confidence);
+        let gated =
+            by_confidence || !echo && drafter.as_ref().is_some_and(|d| !d.verifies_with_states());
         let speculated = if let Some(draft_len) = planned
             && let Some(drafter) = drafter.as_mut()
         {
@@ -2524,7 +2544,9 @@ fn run_leg(
                     rows: ran,
                     took,
                 })) => {
-                    if !drafter.verifies_with_states() || echo {
+                    if by_confidence && bins.is_empty() {
+                        draft_control.stepped(took, sharing);
+                    } else if !drafter.verifies_with_states() || echo || by_confidence {
                         draft_control.verified(
                             yielded,
                             bins.len(),
@@ -3849,9 +3871,7 @@ fn prefill(
     // failed.
     store_chunk_cost(cost);
     // What the prefill borrowed from the card goes back before decode.
-    if let Some(vulkan) = model.vulkan_backend() {
-        vulkan.prompt_prefilled();
-    }
+    model.prompt_prefilled();
     out
 }
 
@@ -4050,9 +4070,7 @@ pub fn embedding_hidden_states(model: &dyn ModelForward, tokens: &[u32]) -> Resu
         &mut |_| Ok(()),
     );
     store_chunk_cost(cost);
-    if let Some(vulkan) = model.vulkan_backend() {
-        vulkan.prompt_prefilled();
-    }
+    model.prompt_prefilled();
     out.map(|_| hidden)
 }
 
@@ -4299,19 +4317,20 @@ fn keep_pictures_whole(rest: &[u32], n: usize, limit: usize) -> usize {
 /// (`ModelForward::verifies_recurrent_on_device`) or drafts with its own
 /// multi-token-prediction head (`with_head`), whose guesses are accepted
 /// often enough to pay for a host verify — unless the model says a verify
-/// costs more than they yield (`ModelForward::head_verify_pays`), or its
-/// experts are read from the disk (`expert_store::streaming_regime`), where
-/// a verify reads every row's selection and costs several steps; always in
-/// this module's tests, which check the rollback.
+/// costs more than they yield (`ModelForward::head_verify_pays`) — or where
+/// prompt lookup alone pays for one (`ModelForward::lookup_verify_pays`).
+/// Neither where its experts are read from the disk
+/// (`expert_store::streaming_regime`), where a verify reads every row's
+/// selection and costs several steps; always in this module's tests, which
+/// check the rollback.
 fn spec_recurrent(model: &dyn ModelForward, with_head: bool) -> bool {
     static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     cfg!(test)
         || SET
             .get_or_init(|| crate::engine::env::flag_setting("ORANGU_SPEC_RECURRENT"))
             .unwrap_or_else(|| {
-                (with_head
-                    && model.head_verify_pays()
-                    && !crate::engine::expert_store::streaming_regime())
+                let pays = with_head && model.head_verify_pays() || model.lookup_verify_pays();
+                (pays && !crate::engine::expert_store::streaming_regime())
                     || model.verifies_recurrent_on_device()
             })
 }
@@ -5348,6 +5367,7 @@ impl Drafter<'_> {
             _ => unreachable!("guarded by wants_states"),
         };
         let mut drafted = Vec::with_capacity(want);
+        let by_confidence = self.drafts_by_confidence();
         let committed = self.mtp_committed();
         anyhow::ensure!(
             committed < history.len(),
@@ -5399,6 +5419,18 @@ impl Drafter<'_> {
             // draft model uses one: a guess's only effect is how often it is
             // accepted.
             drafted.push(crate::engine::sampling::argmax(&logits));
+            if by_confidence {
+                let p = top_probability(&logits);
+                DRAFT_PROBABILITIES.with(|all| {
+                    let mut all = all.borrow_mut();
+                    all.truncate(i);
+                    all.push(p);
+                });
+                // A token after an unsure one is rarely reached.
+                if super::draft_control::bin_of_probability(p) < 2 {
+                    break;
+                }
+            }
             // Nothing would read the last guess's own logits, and caching
             // its row would put the head a position ahead of anything the
             // served model can accept.
@@ -5538,10 +5570,11 @@ impl Drafter<'_> {
     /// just made, in `engine::draft_control`'s bins: prompt lookup by how
     /// far back its match runs and whether the earlier occurrences of its
     /// window agree on each token, a draft model by the probability it gave
-    /// each token, a head in the middle bin (a head's draft is verified
-    /// whole, so its bins cut nothing).
+    /// each token and so a head that drafts by confidence, any other head in
+    /// the middle bin (its draft is verified whole, so its bins cut
+    /// nothing).
     fn confidence_bins(&mut self, history: &[u32], len: usize) -> Vec<u8> {
-        use super::draft_control::{bin_of_lookup, bin_of_probability};
+        use super::draft_control::bin_of_lookup;
         match self {
             Drafter::PromptLookup { index, .. } => {
                 let context = index.find(history).map_or(0, |(c, _)| c);
@@ -5553,14 +5586,16 @@ impl Drafter<'_> {
                     })
                     .collect()
             }
-            Drafter::Model { .. } => DRAFT_PROBABILITIES.with(|p| {
-                let p = p.borrow();
-                (0..len)
-                    .map(|i| bin_of_probability(p.get(i).copied().unwrap_or(0.0)))
-                    .collect()
-            }),
+            Drafter::Model { .. } => probability_bins(len),
+            _ if self.drafts_by_confidence() => probability_bins(len),
             _ => vec![2; len],
         }
+    }
+
+    /// Whether the control plans and cuts this drafter's drafts although it
+    /// is a head — see `MtpHead::drafts_by_confidence`.
+    fn drafts_by_confidence(&self) -> bool {
+        matches!(self, Drafter::Mtp { head, .. } if head.drafts_by_confidence())
     }
 
     /// Whether this drafter has a wider draft for echoes than its own.
@@ -5593,18 +5628,21 @@ impl Drafter<'_> {
     /// rest of this refuses to paper over.
     ///
     /// A block head that copies an echo caches its context later, in one
-    /// batch ([`Self::draft_from_head`]), so it keeps every row from the
-    /// first its next catch-up reads — the rows a verify rewrote dropped,
+    /// batch ([`Self::draft_from_head`]), and a head that drafts by
+    /// confidence reads nothing on a plain step, so they keep every row from
+    /// the first the next catch-up reads — the rows a verify rewrote dropped,
     /// for this batch's in their place.
     fn observe_states(&mut self, start_pos: usize, rows: &[f32]) {
         if let Drafter::Mtp {
+            head,
             states,
             states_start,
             width,
             committed,
-            echo: Some(_),
+            echo,
             ..
         } = self
+            && (echo.is_some() || head.drafts_by_confidence())
         {
             let end = *states_start + states.len() / *width;
             let keep_from = committed.saturating_sub(1).max(*states_start);
@@ -5851,6 +5889,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The bins of the last `len`-token draft's [`DRAFT_PROBABILITIES`].
+fn probability_bins(len: usize) -> Vec<u8> {
+    DRAFT_PROBABILITIES.with(|p| {
+        let p = p.borrow();
+        (0..len)
+            .map(|i| super::draft_control::bin_of_probability(p.get(i).copied().unwrap_or(0.0)))
+            .collect()
+    })
+}
+
 /// The probability of `logits`' most likely token.
 fn top_probability(logits: &[f32]) -> f32 {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -5981,7 +6029,9 @@ fn speculative_next(
     // decoding picks it, and nothing is picked past it that a context shift
     // would then have to take back from the sampler.
     let mut room = capacity.saturating_sub(start_pos + 2).min(draft_len);
+    let draft_started = Instant::now();
     let mut draft = drafter.draft(history, room, cache, slot_id)?;
+    let drafting = draft_started.elapsed();
     // Each proposal's confidence, and the draft cut where its proposals stop
     // paying for their rows (`DraftControl::cut`): a cut draft then runs at
     // the narrowest of the control's widths that holds what is kept. An uncut
@@ -6017,8 +6067,8 @@ fn speculative_next(
     // A recurrent state takes in every token the verify runs, so it is saved
     // here, at the anchor, for a rejected draft to return to.
     let mut ran = input.len();
-    let checkpoint = cache
-        .has_recurrent()
+    // With no draft there is nothing to reject.
+    let checkpoint = (cache.has_recurrent() && !draft.is_empty())
         .then(|| cache.rollback_point(start_pos))
         .transpose()?;
     if checkpoint.is_some() {
@@ -6040,7 +6090,7 @@ fn speculative_next(
     // Not on a recurrent cache, whose rejected rows are taken back from a
     // checkpoint: a row no candidate settles stops the verify early, which
     // only a cache cut back by length can do.
-    let constrained_k = if checkpoint.is_none() {
+    let constrained_k = if !cache.has_recurrent() {
         sampler.device_constrained_k()
     } else {
         0
@@ -6213,9 +6263,16 @@ fn speculative_next(
         }
         // Every token verified was accepted: the state is already right.
         Some(_) => {}
+        // Without a draft nothing was rejected.
+        None if draft.is_empty() => {}
         None => cache.truncate(committed_tokens)?,
     }
     took += rollback_started.elapsed();
+    // A head's passes are part of what its verify costs; a step whose draft
+    // was cut to nothing is priced as the plain step it was.
+    if !draft.is_empty() && drafter.drafts_by_confidence() {
+        took += drafting;
+    }
     cache.end_verify_rows();
     // The draft's cache follows the target's exactly, which is what keeps the
     // two models looking at the same context. A drafter with no cache of its
@@ -7191,7 +7248,8 @@ mod tests {
                 StreamEvent::Token(t) | StreamEvent::Reasoning(t) => text.push_str(&t),
                 StreamEvent::PromptProgress { .. }
                 | StreamEvent::Timings(_)
-                | StreamEvent::Logprob(_) => {}
+                | StreamEvent::Logprob(_)
+                | StreamEvent::ReasoningLogprob(_) => {}
                 StreamEvent::Done { .. } => ok = true,
                 StreamEvent::Error(e) => panic!("unexpected generation error: {e}"),
                 StreamEvent::NoRoom(e) => panic!("unexpected refusal: {e}"),
@@ -8107,7 +8165,7 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             match event {
                 StreamEvent::Token(t) | StreamEvent::Reasoning(t) => text.push_str(&t),
-                StreamEvent::Logprob(_) => logprobs += 1,
+                StreamEvent::Logprob(_) | StreamEvent::ReasoningLogprob(_) => logprobs += 1,
                 StreamEvent::PromptProgress { .. } => progress_events += 1,
                 StreamEvent::Timings(_) => {}
                 StreamEvent::Done {
@@ -8989,6 +9047,7 @@ mod tests {
     struct RecordingHead {
         calls: std::sync::Mutex<Vec<HeadCall>>,
         next: std::sync::atomic::AtomicU32,
+        by_confidence: bool,
     }
 
     impl RecordingHead {
@@ -8996,6 +9055,7 @@ mod tests {
             Self {
                 calls: std::sync::Mutex::new(Vec::new()),
                 next: std::sync::atomic::AtomicU32::new(1),
+                by_confidence: false,
             }
         }
 
@@ -9011,6 +9071,10 @@ mod tests {
 
         fn new_kv_cache(&self, capacity: usize) -> KvCache {
             KvCache::new(1, capacity, 1)
+        }
+
+        fn drafts_by_confidence(&self) -> bool {
+            self.by_confidence
         }
 
         fn forward(
@@ -9261,6 +9325,37 @@ mod tests {
         assert_eq!(calls[2].start_pos, 8);
         // Nothing was skipped, so every position is attendable.
         assert!(calls.iter().all(|c| c.first_pos == 0));
+    }
+
+    /// A head that drafts by confidence runs no pass on a plain step, and
+    /// its next draft reads every token since, each with its own state.
+    #[test]
+    fn a_head_that_sat_out_plain_steps_catches_up_in_one_pass() {
+        let head = RecordingHead {
+            by_confidence: true,
+            ..RecordingHead::new()
+        };
+        let mut drafter = mtp_drafter(&head, 2);
+        let history: Vec<u32> = (100..106).collect();
+        let served = KvCache::new(1, 64, 1);
+        let state = |pos: usize| vec![pos as f32; STATE_WIDTH];
+        drafter.observe_states(0, &[state(0), state(1), state(2)].concat());
+        drafter.draft(&history[..4], 2, &served, 0).unwrap();
+        drafter.commit(4).unwrap();
+        // Two plain steps, and a verify whose second row was rejected.
+        for pos in [3, 4] {
+            let drafted = drafter.draft(&history[..pos + 1], 0, &served, 0).unwrap();
+            assert!(drafted.is_empty());
+            drafter.observe_states(pos, &[state(pos), state(99)].concat());
+            drafter.commit(pos + 1).unwrap();
+        }
+        let before = head.calls().len();
+        drafter.draft(&history, 1, &served, 0).unwrap();
+        let calls = head.calls();
+        assert_eq!(calls.len(), before + 1, "one pass for all it missed");
+        assert_eq!(calls[before].tokens, history[4..]);
+        assert_eq!(calls[before].states, vec![3.0, 4.0]);
+        assert_eq!(calls[before].start_pos, 4);
     }
 
     /// A prompt prefix served out of the KV cache never reaches the head:

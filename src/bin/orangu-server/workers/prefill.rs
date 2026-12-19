@@ -460,8 +460,8 @@ pub fn run_whole(
     if let Some(vulkan) = model.vulkan_backend() {
         vulkan.fill_deferred_kv_rows(&mut cache);
         cache.pull_decoded_rows(vulkan);
-        vulkan.prompt_prefilled();
     }
+    model.prompt_prefilled();
     let held = cache.host_committed_len();
     ensure!(
         held >= tokens.len(),

@@ -282,6 +282,17 @@ impl DraftControl {
         )
     }
 
+    /// [`Self::new`] for a head whose proposals are binned by the
+    /// probability it gave them ([`bin_of_probability`]): until proposals
+    /// have been verified, a bin is accepted as often as its probabilities
+    /// say.
+    pub fn by_confidence(drafter: u8) -> Self {
+        Self {
+            accept_bin: [[0.15, 0.45, 0.75, 0.95]; DEPTHS],
+            ..Self::new(drafter)
+        }
+    }
+
     fn with(adaptive: bool, drafter: u8) -> Self {
         Self {
             adaptive,
@@ -921,6 +932,27 @@ mod tests {
 
     /// A surer bin read below a less sure one is pooled with it, weighted by
     /// what each saw; bins already in order are kept as measured.
+    /// A head drafts while that pays by its average; of what it drafts the
+    /// sure proposals are verified and the unsure ones are not, from the
+    /// first draft on.
+    #[test]
+    fn a_head_verifies_what_it_is_sure_of() {
+        let _held = pricing();
+        priced(206, 1, false, 100.0, &[(2, 160.0), (3, 190.0), (5, 280.0)]);
+        let mut c = DraftControl {
+            adaptive: true,
+            ..DraftControl::by_confidence(206)
+        };
+        c.accept = [0.95; DEPTHS];
+        assert_eq!(c.plan(1, false, 4), Some(4));
+        assert_eq!(c.cut(&[3, 3, 3, 3]), 4);
+        assert_eq!(c.cut(&[3, 3, 0]), 2);
+        assert_eq!(c.cut(&[1]), 0);
+        c.accept = [0.1; DEPTHS];
+        c.reached = [10; DEPTHS];
+        assert_eq!(c.plan(1, false, 4), None);
+    }
+
     #[test]
     fn calibration_is_monotonic_in_the_bin() {
         let mut c = DraftControl::with(true, 210);

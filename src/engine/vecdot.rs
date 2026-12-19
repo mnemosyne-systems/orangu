@@ -48,11 +48,11 @@ use super::quant;
 use super::quant::unpack_block_pq2_0_neon;
 use super::quant::{
     GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL,
-    GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_PQ2_0, GGML_TYPE_PTQ1_0, GGML_TYPE_Q2_0,
-    GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-    GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, PQ2_0_BLOCK_BYTES, PTQ1_0_BLOCK_BYTES,
-    Q2_0_BLOCK_BYTES, QK_PRISM, QK2_0, get_scale_min_k4, read_f16, unpack_block_pq2_0,
-    unpack_block_ptq1_0, unpack_block_q2_0, unpack_q3_k_scales,
+    GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_PQ2_0, GGML_TYPE_PTQ1_0,
+    GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0,
+    GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, PQ2_0_BLOCK_BYTES,
+    PTQ1_0_BLOCK_BYTES, Q2_0_BLOCK_BYTES, QK_PRISM, QK2_0, get_scale_min_k4, read_f16,
+    unpack_block_pq2_0, unpack_block_ptq1_0, unpack_block_q2_0, unpack_q3_k_scales,
 };
 use rayon::prelude::*;
 
@@ -282,9 +282,8 @@ fn quantize_block<const SUMS: bool>(chunk: &[f32], out: &mut [i8], sums: &mut Ve
 /// `q5_k_matches_dequantize_reference` test is what caught it.
 pub fn supports(ggml_type: u32, in_dim: usize) -> bool {
     match ggml_type {
-        GGML_TYPE_Q8_0 | GGML_TYPE_Q5_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q5_1 | GGML_TYPE_IQ4_NL => {
-            in_dim.is_multiple_of(32)
-        }
+        GGML_TYPE_Q8_0 | GGML_TYPE_Q5_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q5_1 | GGML_TYPE_IQ4_NL
+        | GGML_TYPE_MXFP4 => in_dim.is_multiple_of(32),
         GGML_TYPE_Q2_K | GGML_TYPE_Q3_K | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
         | GGML_TYPE_IQ3_S | GGML_TYPE_IQ4_XS => in_dim.is_multiple_of(256),
         GGML_TYPE_Q2_0 => in_dim.is_multiple_of(QK2_0),
@@ -385,6 +384,7 @@ pub fn unpack_row(ggml_type: u32, row: &[u8], in_dim: usize, out: &mut UnpackedR
         GGML_TYPE_Q4_0 => unpack_q4_0(row, out),
         GGML_TYPE_Q5_1 => unpack_q5_1(row, out),
         GGML_TYPE_IQ4_NL => unpack_iq4_nl(row, out),
+        GGML_TYPE_MXFP4 => unpack_mxfp4(row, out),
         GGML_TYPE_IQ4_XS => unpack_iq4_xs(row, out),
         GGML_TYPE_IQ3_S => unpack_iq3_s(row, out),
         GGML_TYPE_NVFP4 => unpack_nvfp4(row, out),
@@ -957,11 +957,18 @@ unsafe fn dot16_sse41(w: &[i8], x: &[i8]) -> i32 {
 /// register-resident table, not a bit-shuffle worth intrinsics.
 #[inline(always)]
 fn unpack_block_iq4_nl(qs: &[u8], w: &mut [i8; 32]) {
+    unpack_block_nibble_table(qs, w, &KVALUES_IQ4NL)
+}
+
+/// [`unpack_block_iq4_nl`]'s nibble layout looked up in any 16-entry
+/// `i8` table: `IQ4_NL`'s levels, or `MXFP4`'s doubled E2M1 codebook.
+#[inline(always)]
+fn unpack_block_nibble_table(qs: &[u8], w: &mut [i8; 32], table: &[i8; 16]) {
     #[cfg(target_arch = "aarch64")]
     {
         // Safety: NEON (`asimd`) is architecturally mandatory on aarch64, so
         // this needs no runtime check — unlike `dotprod`/`i8mm`.
-        return unsafe { unpack_block_iq4_nl_neon(qs, w) };
+        return unsafe { unpack_block_iq4_nl_neon(qs, w, table) };
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -971,19 +978,19 @@ fn unpack_block_iq4_nl(qs: &[u8], w: &mut [i8; 32]) {
         // it saves.
         if is_x86_feature_detected!("ssse3") {
             // Safety: guarded by the runtime feature check above.
-            return unsafe { unpack_block_iq4_nl_ssse3(qs, w) };
+            return unsafe { unpack_block_iq4_nl_ssse3(qs, w, table) };
         }
     }
     #[allow(unreachable_code)]
-    unpack_block_iq4_nl_scalar(qs, w)
+    unpack_block_nibble_table_scalar(qs, w, table)
 }
 
 /// The reference form, and the fallback where no byte-shuffle exists.
 #[inline(always)]
-fn unpack_block_iq4_nl_scalar(qs: &[u8], w: &mut [i8; 32]) {
+fn unpack_block_nibble_table_scalar(qs: &[u8], w: &mut [i8; 32], table: &[i8; 16]) {
     for j in 0..16 {
-        w[j] = KVALUES_IQ4NL[(qs[j] & 0x0F) as usize];
-        w[j + 16] = KVALUES_IQ4NL[(qs[j] >> 4) as usize];
+        w[j] = table[(qs[j] & 0x0F) as usize];
+        w[j + 16] = table[(qs[j] >> 4) as usize];
     }
 }
 
@@ -997,10 +1004,10 @@ fn unpack_block_iq4_nl_scalar(qs: &[u8], w: &mut [i8; 32]) {
 /// multiply-accumulate. The kernel was not computing, it was gathering bytes.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn unpack_block_iq4_nl_neon(qs: &[u8], w: &mut [i8; 32]) {
+unsafe fn unpack_block_iq4_nl_neon(qs: &[u8], w: &mut [i8; 32], table: &[i8; 16]) {
     use std::arch::aarch64::*;
     unsafe {
-        let table = vld1q_s8(KVALUES_IQ4NL.as_ptr());
+        let table = vld1q_s8(table.as_ptr());
         let packed = vld1q_u8(qs.as_ptr());
         // Low nibbles land in elements 0..16, high nibbles in 16..32 — the
         // layout both `IQ4_NL` and `IQ4_XS` blocks use.
@@ -1017,10 +1024,10 @@ unsafe fn unpack_block_iq4_nl_neon(qs: &[u8], w: &mut [i8; 32]) {
 /// path above.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
-unsafe fn unpack_block_iq4_nl_ssse3(qs: &[u8], w: &mut [i8; 32]) {
+unsafe fn unpack_block_iq4_nl_ssse3(qs: &[u8], w: &mut [i8; 32], table: &[i8; 16]) {
     use std::arch::x86_64::*;
     unsafe {
-        let table = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+        let table = _mm_loadu_si128(table.as_ptr() as *const __m128i);
         let packed = _mm_loadu_si128(qs.as_ptr() as *const __m128i);
         let lo = _mm_and_si128(packed, _mm_set1_epi8(0x0F));
         // No 8-bit shift on x86: shift 16-bit lanes and mask the borrowed bits.
@@ -1558,6 +1565,25 @@ fn unpack_iq4_nl(row: &[u8], out: &mut UnpackedRow) {
         let w: &mut [i8; 32] = (&mut out.q[b * 32..b * 32 + 32]).try_into().unwrap();
         unpack_block_iq4_nl(&block[2..], w);
         out.scale[b] = dw;
+        out.min[b] = 0.0;
+    }
+}
+
+// ---------------------------------------------------------------- MXFP4
+
+/// `block_mxfp4`: one E8M0 exponent, then 16 bytes of E2M1 nibbles in
+/// `IQ4_NL`'s layout, 32 elements.
+const MXFP4_BLOCK_BYTES: usize = 1 + 16;
+
+/// `MXFP4` into the generic [`UnpackedRow`] form: the doubled E2M1
+/// codebook ([`quant::KVALUES_MXFP4`]) as `int8`, the exponent halved into
+/// the per-32 scale, no min.
+fn unpack_mxfp4(row: &[u8], out: &mut UnpackedRow) {
+    out.has_min = false;
+    for (b, block) in row.as_chunks::<MXFP4_BLOCK_BYTES>().0.iter().enumerate() {
+        let w: &mut [i8; 32] = (&mut out.q[b * 32..b * 32 + 32]).try_into().unwrap();
+        unpack_block_nibble_table(&block[1..], w, &quant::KVALUES_MXFP4);
+        out.scale[b] = quant::e8m0_to_fp32_half(block[0]);
         out.min[b] = 0.0;
     }
 }
@@ -5999,6 +6025,7 @@ pub fn supports_flat(ggml_type: u32, in_dim: usize) -> bool {
             | GGML_TYPE_Q5_0
             | GGML_TYPE_Q4_0
             | GGML_TYPE_IQ4_NL
+            | GGML_TYPE_MXFP4
             | GGML_TYPE_Q2_0
             | GGML_TYPE_PQ2_0
             | GGML_TYPE_PTQ1_0
@@ -6627,6 +6654,7 @@ fn dot_row_impl<const ISA: u8>(ggml_type: u32, row: &[u8], act: &ActQ8) -> f32 {
             GGML_TYPE_Q5_0 => return unsafe { dot_q5_x_avx2::<false>(row, act) },
             GGML_TYPE_Q5_1 => return unsafe { dot_q5_x_avx2::<true>(row, act) },
             GGML_TYPE_IQ4_NL => return unsafe { dot_iq4_nl_avx2(row, act) },
+            GGML_TYPE_MXFP4 => return unsafe { dot_mxfp4_avx2(row, act) },
             GGML_TYPE_NVFP4 => return unsafe { dot_nvfp4_avx2(row, act) },
             _ => {}
         }
@@ -6637,6 +6665,7 @@ fn dot_row_impl<const ISA: u8>(ggml_type: u32, row: &[u8], act: &ActQ8) -> f32 {
         GGML_TYPE_Q4_0 => dot_q4_0::<ISA>(row, act),
         GGML_TYPE_Q5_1 => dot_q5_1::<ISA>(row, act),
         GGML_TYPE_IQ4_NL => dot_iq4_nl::<ISA>(row, act),
+        GGML_TYPE_MXFP4 => dot_mxfp4::<ISA>(row, act),
         GGML_TYPE_Q2_K => dot_q2_k::<ISA>(row, act),
         GGML_TYPE_Q3_K => dot_q3_k::<ISA>(row, act),
         GGML_TYPE_Q4_K => dot_q4_k::<ISA>(row, act),
@@ -7342,6 +7371,38 @@ unsafe fn dot_iq4_nl_avx2(row: &[u8], act: &ActQ8) -> f32 {
     }
 }
 
+/// `MXFP4`: [`dot_iq4_nl_avx2`] over 17-byte blocks, the nibbles looked
+/// up in the doubled E2M1 codebook and the scale an E8M0 exponent.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_mxfp4_avx2(row: &[u8], act: &ActQ8) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+            quant::KVALUES_MXFP4.as_ptr() as *const __m128i
+        ));
+        let ones = _mm256_set1_epi16(1);
+        let m4 = _mm256_set1_epi8(0x0F);
+        let mut acc = [_mm256_setzero_ps(); 2];
+        for (b, block) in row.as_chunks::<MXFP4_BLOCK_BYTES>().0.iter().enumerate() {
+            let dw = quant::e8m0_to_fp32_half(block[0]);
+            let q = _mm_loadu_si128(block.as_ptr().add(1) as *const __m128i);
+            // Low nibbles in the low lane, high nibbles in the high lane.
+            let both = _mm256_set_m128i(_mm_srli_epi16(q, 4), q);
+            let w = _mm256_shuffle_epi8(table, _mm256_and_si256(both, m4));
+            let x = _mm256_loadu_si256(act.q.as_ptr().add(b * 32) as *const __m256i);
+            let p = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(w, x));
+            let sum = _mm256_madd_epi16(p, ones);
+            acc[b & 1] = _mm256_fmadd_ps(
+                _mm256_set1_ps(dw * act.d[b]),
+                _mm256_cvtepi32_ps(sum),
+                acc[b & 1],
+            );
+        }
+        hsum_ps_avx2(_mm256_add_ps(acc[0], acc[1]))
+    }
+}
+
 /// `NVFP4`: a 64-element block is two 32-element activation blocks. The
 /// 32 packed bytes are split into nibbles and regrouped so each 256-bit
 /// register holds two whole sub-blocks in element order, looked up in the
@@ -7494,6 +7555,19 @@ fn dot_iq4_nl<const ISA: u8>(row: &[u8], act: &ActQ8) -> f32 {
     for (b, block) in row.as_chunks::<BLOCK_BYTES>().0.iter().enumerate() {
         let dw = read_f16(block, 0);
         unpack_block_iq4_nl(&block[2..], &mut w);
+        total += dw * act.d[b] * dot32::<ISA>(&w, &act.q[b * 32..]) as f32;
+    }
+    total
+}
+
+/// `block_mxfp4`, 32 elements: [`dot_iq4_nl`] with the E2M1 codebook and
+/// an E8M0 exponent for the scale.
+fn dot_mxfp4<const ISA: u8>(row: &[u8], act: &ActQ8) -> f32 {
+    let mut total = 0f32;
+    let mut w = [0i8; 32];
+    for (b, block) in row.as_chunks::<MXFP4_BLOCK_BYTES>().0.iter().enumerate() {
+        let dw = quant::e8m0_to_fp32_half(block[0]);
+        unpack_block_nibble_table(&block[1..], &mut w, &quant::KVALUES_MXFP4);
         total += dw * act.d[b] * dot32::<ISA>(&w, &act.q[b * 32..]) as f32;
     }
     total
@@ -9438,6 +9512,7 @@ mod tests {
             GGML_TYPE_PQ2_0 => (34, 128),
             GGML_TYPE_PTQ1_0 => (28, 128),
             GGML_TYPE_NVFP4 => (36, 64),
+            GGML_TYPE_MXFP4 => (17, 32),
             other => panic!("unhandled {other}"),
         };
         let row_bytes = in_dim / block_elems * block_bytes;
@@ -9484,6 +9559,8 @@ mod tests {
                         *s = (((*s >> 3) % 14 + 1) << 3) | (i as u8 & 0x7);
                     }
                 }
+                // An E8M0 exponent near 2^-3, varied a little per block.
+                GGML_TYPE_MXFP4 => block[0] = 122 + block[0] % 4,
                 other => panic!("unhandled {other}"),
             }
         }
@@ -9668,6 +9745,7 @@ mod tests {
             GGML_TYPE_PQ2_0 => (34, 128),
             GGML_TYPE_PTQ1_0 => (28, 128),
             GGML_TYPE_NVFP4 => (36, 64),
+            GGML_TYPE_MXFP4 => (17, 32),
             other => panic!("unhandled {other}"),
         };
         let mut row = pseudo_bytes(in_dim / block_elems * block_bytes, seed);
@@ -9692,6 +9770,8 @@ mod tests {
                         *s = (((*s >> 3) % 14 + 1) << 3) | (i as u8 & 0x7);
                     }
                 }
+                // An E8M0 exponent near 2^-3, varied a little per block.
+                GGML_TYPE_MXFP4 => block[0] = 122 + block[0] % 4,
                 other => panic!("unhandled {other}"),
             }
         }
@@ -9731,6 +9811,7 @@ mod tests {
                 GGML_TYPE_Q5_K,
                 GGML_TYPE_Q6_K,
                 GGML_TYPE_NVFP4,
+                GGML_TYPE_MXFP4,
             ] {
                 let row = fixture_row(ggml_type, in_dim, 5);
                 let acts: Vec<ActQ8> = (0..n_tokens)
@@ -9939,7 +10020,7 @@ mod tests {
                 .collect();
             let mut want = [0i8; 32];
             let mut got = [0i8; 32];
-            unpack_block_iq4_nl_scalar(&qs, &mut want);
+            unpack_block_nibble_table_scalar(&qs, &mut want, &KVALUES_IQ4NL);
             unpack_block_iq4_nl(&qs, &mut got);
             assert_eq!(got, want, "qs = {qs:?}");
         }
@@ -9947,7 +10028,7 @@ mod tests {
         let qs: Vec<u8> = (0..16u8).map(|j| j | (15 - j) << 4).collect();
         let mut want = [0i8; 32];
         let mut got = [0i8; 32];
-        unpack_block_iq4_nl_scalar(&qs, &mut want);
+        unpack_block_nibble_table_scalar(&qs, &mut want, &KVALUES_IQ4NL);
         unpack_block_iq4_nl(&qs, &mut got);
         assert_eq!(got, want);
     }
@@ -9961,6 +10042,17 @@ mod tests {
         for seed in [1, 7, 99] {
             check(GGML_TYPE_IQ4_NL, 896, seed);
             check(GGML_TYPE_IQ4_NL, 4864, seed);
+        }
+    }
+
+    /// `MXFP4` at a latent expert's two widths (768 in, 3072 out of the
+    /// shared projection): the decode dot and the unpack against the
+    /// dequantizer.
+    #[test]
+    fn mxfp4_matches_dequantize_reference() {
+        for seed in [1, 7, 99] {
+            check(GGML_TYPE_MXFP4, 768, seed);
+            check(GGML_TYPE_MXFP4, 2688, seed);
         }
     }
 

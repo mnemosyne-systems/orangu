@@ -76,6 +76,7 @@ pub mod mistral;
 pub mod mistral_large4;
 pub mod muse;
 pub mod muse_spark;
+pub mod nemochonk;
 pub mod nemotron;
 pub mod phi;
 pub mod position;
@@ -1082,7 +1083,7 @@ pub fn evaluate_routed_experts_staging_next(
 /// keep the whole routed feed-forward in one submission
 /// (`VulkanBackend::moe_ffn_experts`). `None` keeps the activation on the
 /// host, whatever the closure does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FusedActivation {
     /// `gelu(gate) * up`.
     Geglu,
@@ -1090,12 +1091,17 @@ pub enum FusedActivation {
     Swiglu,
     /// `relu(up)²`, with no gate projection.
     ReluSquared,
+    /// `relu(c · tanh(up / c))²` at this `c`, with no gate projection.
+    ClampedReluSquared(f32),
 }
 
 impl FusedActivation {
     /// Whether the activation reads a gate projection beside the up one.
     fn takes_gate(self) -> bool {
-        !matches!(self, FusedActivation::ReluSquared)
+        !matches!(
+            self,
+            FusedActivation::ReluSquared | FusedActivation::ClampedReluSquared(_)
+        )
     }
 
     fn on_device(self) -> crate::engine::backend::vulkan::MoeActivation {
@@ -1104,6 +1110,7 @@ impl FusedActivation {
             FusedActivation::Geglu => MoeActivation::Geglu,
             FusedActivation::Swiglu => MoeActivation::Swiglu,
             FusedActivation::ReluSquared => MoeActivation::ReluSquared,
+            FusedActivation::ClampedReluSquared(c) => MoeActivation::ClampedReluSquared(c),
         }
     }
 }
@@ -1192,7 +1199,7 @@ fn evaluate_routed_experts_batched_views_inner(
         if force_host || min == 0 || selection.len() < min {
             return None;
         }
-        let vulkan = backend.as_wgpu()?;
+        let vulkan = backend.expert_card()?;
         let gate_stack = gate.map(|g| g.exps.stack_matrix());
         let up_stack = up.exps.stack_matrix();
         let down_stack = down.exps.stack_matrix();
@@ -1606,7 +1613,9 @@ fn evaluate_routed_experts_batched_views_inner(
     // are one `[total, ffn_dim]` run in group order, so each group's rows
     // are a consecutive range of it.
     let grouped_down_out: Option<Vec<Vec<f32>>> = grouped_down.as_ref().map(|stack| {
-        let vulkan = backend.as_wgpu().expect("the grouped path ran on the card");
+        let vulkan = backend
+            .expert_card()
+            .expect("the grouped path ran on the card");
         let total: usize = members.iter().map(Vec::len).sum();
         let mut x2 = Vec::with_capacity(total * ffn_dim);
         let mut ranges: Vec<(usize, Vec<usize>)> = Vec::with_capacity(experts.len());
@@ -2113,10 +2122,10 @@ pub fn moe_overlap(
     if shared.is_empty() {
         return true;
     }
-    // On the host either way — because this backend *is* the host, because it
+    // On the host either way — because the weight is on the host, because it
     // has no kernel for one of these types (`matmul_host_fallback` will send
     // it to the host), or because the size rule will.
-    let shared_on_host = backend.is_host()
+    let shared_on_host = shared.iter().any(|w| backend.runs_on_host(w, n_tokens))
         || shared.iter().any(|w| !backend.supports_type(w.ggml_type()))
         || crate::engine::backend::weights_prefer_host_matmul(n_tokens, shared);
     !shared_on_host
@@ -2706,16 +2715,36 @@ pub fn hold_clock_for_step(
     // the token, are what this is for.
     let vulkan = backend.as_wgpu()?;
     vulkan.hold_clock(true);
-    Some(ClockHoldGuard { vulkan })
+    Some(ClockHoldGuard { held: vec![vulkan] })
+}
+
+/// [`hold_clock_for_step`] for a mixture that may be split: every card in
+/// `devices` — those the model's layers were placed on — is held, at any
+/// width. The host's routed experts sit between a card's turns whatever the
+/// placement, which is what parks it.
+pub fn hold_clocks_for_mixture<'a>(
+    backend: &'a dyn crate::engine::backend::Backend,
+    devices: &[usize],
+) -> Option<ClockHoldGuard<'a>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::engine::env::flag_on_unless_disabled("ORANGU_CLOCK_HOLD")) {
+        return None;
+    }
+    let held: Vec<_> = devices
+        .iter()
+        .filter_map(|&device| backend.as_wgpu_on(device))
+        .collect();
+    held.iter().for_each(|vulkan| vulkan.hold_clock(true));
+    (!held.is_empty()).then_some(ClockHoldGuard { held })
 }
 
 pub struct ClockHoldGuard<'a> {
-    vulkan: &'a crate::engine::backend::vulkan::VulkanBackend,
+    held: Vec<&'a crate::engine::backend::vulkan::VulkanBackend>,
 }
 
 impl Drop for ClockHoldGuard<'_> {
     fn drop(&mut self) {
-        self.vulkan.hold_clock(false);
+        self.held.iter().for_each(|vulkan| vulkan.hold_clock(false));
     }
 }
 
@@ -3728,6 +3757,16 @@ impl<'s, 'c> Seqs<'s, 'c> {
         }
     }
 
+    /// The batch slot of the row the pass's token `t` belongs to; `None` for
+    /// one sequence's run, whose caller knows it.
+    pub fn slot(&self, t: usize) -> Option<usize> {
+        match self {
+            Seqs::One { .. } => None,
+            Seqs::Rows(rows) => Some(rows[t].slot),
+            Seqs::Runs { rows, owner } => Some(rows[owner[t].0].slot),
+        }
+    }
+
     /// The cache the pass's token `t` belongs to.
     pub fn cache(&mut self, t: usize) -> &mut KvCache {
         match self {
@@ -4385,6 +4424,14 @@ pub trait ModelForward: Send + Sync {
         None
     }
 
+    /// A prompt has been read: what its passes borrowed from the card goes
+    /// back before the first generated token (`VulkanBackend::prompt_prefilled`).
+    fn prompt_prefilled(&self) {
+        if let Some(vulkan) = self.vulkan_backend() {
+            vulkan.prompt_prefilled();
+        }
+    }
+
     /// A fresh KV cache sized for `capacity` positions, for a new sequence.
     fn new_kv_cache(&self, capacity: usize) -> KvCache;
 
@@ -4758,6 +4805,15 @@ pub trait ModelForward: Send + Sync {
         true
     }
 
+    /// Whether prompt lookup's drafts are worth a verify by default on a
+    /// model whose recurrent layers verify on the host
+    /// (`ORANGU_SPEC_RECURRENT` overrides it either way): the model keeps
+    /// the state behind each row, so a rejected draft costs no second pass,
+    /// and the control (`engine::draft_control`) prices the verify.
+    fn lookup_verify_pays(&self) -> bool {
+        false
+    }
+
     /// How many tokens this model's own multi-token-prediction head drafts
     /// a verify when `draft_tokens` is not configured; `None` takes the
     /// server's default.
@@ -4846,6 +4902,23 @@ pub trait MtpHead: Send + Sync {
         start_pos: usize,
         first_pos: usize,
     ) -> Result<MtpStep>;
+
+    /// Whether this head's drafts are verified by price: a draft ends at its
+    /// first unsure token and only the part that pays for its rows is
+    /// verified — none of it, and the step is a plain one
+    /// (`engine::draft_control`). `false` drafts and verifies the configured
+    /// length every step, which suits a model whose verify costs little more
+    /// than a step.
+    fn drafts_by_confidence(&self) -> bool {
+        false
+    }
+
+    /// The share of this head's drafted tokens accepted on ordinary text, at
+    /// each depth given the ones before it: what `engine::head_probe` weighs
+    /// the time of a draft against.
+    fn expected_acceptance(&self) -> f64 {
+        0.8
+    }
 
     /// Whether this head attends over the *served model's* cache instead of
     /// one of its own — a head with query projections only, which reads the

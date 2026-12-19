@@ -224,6 +224,11 @@ pub enum ArchFamily {
     /// file's own per-layer `feed_forward_length` and
     /// `attention.head_count_kv`. See `engine::arch::nemotron`.
     NemotronHMoe,
+    /// NemoChonk (`nemochonk`) — a hybrid of a gated delta product and an
+    /// unrotated multi-query attention with a lightning indexer, a latent
+    /// mixture of experts, and a residual of static hyper-connection
+    /// streams. See `engine::arch::nemochonk`.
+    NemoChonk,
     /// Qwen-Image (`qwen_image`, e.g. `unsloth/Qwen-Image-2512-GGUF`) — not
     /// a language model at all: the dual-stream diffusion transformer that
     /// turns a prompt into a picture. It is served through
@@ -412,6 +417,11 @@ const INKLING2_ARCHITECTURES: &[&str] = &["inkling2", "inkling2_loop"];
 /// `bartowski/nvidia_NVIDIA-Nemotron-Nano-9B-v2-GGUF`. The unrelated,
 /// ordinary-transformer `nemotron` is *not* here.
 const NEMOTRON_ARCHITECTURES: &[&str] = &["nemotron_h_moe", "nemotron_h"];
+/// `nemochonk` (e.g. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`) — see
+/// [`ArchFamily::NemoChonk`] and `engine::arch::nemochonk`. The `mtp-*.gguf`
+/// and `mmproj-*.gguf` shipped alongside are a draft head and a vision
+/// tower, not this.
+const NEMOCHONK_ARCHITECTURES: &[&str] = &["nemochonk"];
 /// `bailingmoe3` (e.g. `bartowski/Ling-3.0-tiny-GGUF`,
 /// `bartowski/Ling-3.0-flash-GGUF`) — see [`ArchFamily::BailingMoe3`] and
 /// `engine::arch::bailingmoe`. Ling 1.0's `bailingmoe` and Ling 2.0's
@@ -556,6 +566,9 @@ pub fn resolve_arch_family(architecture: &str) -> Result<ArchFamily> {
     if NEMOTRON_ARCHITECTURES.contains(&architecture) {
         return Ok(ArchFamily::NemotronHMoe);
     }
+    if NEMOCHONK_ARCHITECTURES.contains(&architecture) {
+        return Ok(ArchFamily::NemoChonk);
+    }
     if BAILINGMOE3_ARCHITECTURES.contains(&architecture) {
         return Ok(ArchFamily::BailingMoe3);
     }
@@ -627,6 +640,7 @@ fn supported_architecture_names() -> Vec<&'static str> {
         .chain(INKLING_ARCHITECTURES)
         .chain(INKLING2_ARCHITECTURES)
         .chain(NEMOTRON_ARCHITECTURES)
+        .chain(NEMOCHONK_ARCHITECTURES)
         .chain(BAILINGMOE3_ARCHITECTURES)
         .chain(QWEN_IMAGE_ARCHITECTURES)
         .chain(LTXV_ARCHITECTURES)
@@ -3269,6 +3283,7 @@ mod tests {
             (ArchFamily::Inkling, "inkling"),
             (ArchFamily::Inkling2, "inkling2"),
             (ArchFamily::NemotronHMoe, "nemotron_h_moe"),
+            (ArchFamily::NemoChonk, "nemochonk"),
             (ArchFamily::BailingMoe3, "bailingmoe3"),
             (ArchFamily::QwenImage, "qwen_image"),
             (ArchFamily::Ltxv, "ltxv"),
@@ -3301,6 +3316,7 @@ mod tests {
                 ArchFamily::Inkling => "Inkling",
                 ArchFamily::Inkling2 => "Inkling2",
                 ArchFamily::NemotronHMoe => "NemotronHMoe",
+                ArchFamily::NemoChonk => "NemoChonk",
                 ArchFamily::BailingMoe3 => "BailingMoe3",
                 ArchFamily::QwenImage => "QwenImage",
                 ArchFamily::Ltxv => "Ltxv",

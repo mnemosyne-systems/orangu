@@ -4242,6 +4242,7 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
 dependencies = [
+ "indexmap",
  "serde",
 ]
 
@@ -4854,7 +4855,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orangu"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aho-corasick",
  "ansi-to-tui",

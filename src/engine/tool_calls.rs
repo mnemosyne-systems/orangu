@@ -631,9 +631,46 @@ fn parse_json_object(body: &str) -> Option<ParsedToolCall> {
 
 fn parse_json_array(body: &str) -> Vec<ParsedToolCall> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(body.trim()) else {
-        return Vec::new();
+        return parse_args_calls(body);
     };
     items.iter().filter_map(from_named_value).collect()
+}
+
+/// What separates a call's name from its arguments in Mistral's newer
+/// format: `[TOOL_CALLS]name[ARGS]{...}`, one opener per call.
+const ARGS_MARKER: &str = "[ARGS]";
+
+/// The `[TOOL_CALLS]name[ARGS]{...}` form, every call after the first
+/// opening with its own `[TOOL_CALLS]`. All or nothing: one call that does
+/// not read leaves the whole span as prose.
+fn parse_args_calls(body: &str) -> Vec<ParsedToolCall> {
+    let mut calls = Vec::new();
+    for piece in body.split("[TOOL_CALLS]") {
+        let Some((name, at)) = args_call_head(piece) else {
+            return Vec::new();
+        };
+        let raw = piece[at..].trim();
+        let Ok(arguments) = serde_json::from_str::<Value>(raw) else {
+            return Vec::new();
+        };
+        calls.push(ParsedToolCall {
+            name,
+            arguments: arguments.to_string(),
+        });
+    }
+    calls
+}
+
+/// The name before `[ARGS]` and where the arguments' object starts.
+fn args_call_head(text: &str) -> Option<(String, usize)> {
+    let at = text.find(ARGS_MARKER)?;
+    let name = text[..at].trim();
+    if name.is_empty() || name.contains(|c: char| c.is_whitespace() || "{}[]\"".contains(c)) {
+        return None;
+    }
+    let after = at + ARGS_MARKER.len();
+    let value_at = after + text[after..].find(|c: char| !c.is_whitespace())?;
+    (text.as_bytes()[value_at] == b'{').then(|| (name.to_string(), value_at))
 }
 
 /// `{"name": ..., "arguments"|"parameters": {...}}` in either spelling — both
@@ -1054,7 +1091,7 @@ fn json_call_head(span: &str) -> Option<(String, usize)> {
     let mut i = match text.as_bytes().first()? {
         b'{' => 1,
         b'[' => text[1..].find('{')? + 2,
-        _ => return None,
+        _ => return args_call_head(text).map(|(name, at)| (name, offset + at)),
     };
     let mut name = None;
     loop {
@@ -1559,6 +1596,8 @@ pub fn marker_text(token: &str) -> Option<&'static str> {
         "<arg_value>" => Some("<arg_value>"),
         "</arg_value>" => Some("</arg_value>"),
         "<|\"|>" => Some(DSL_QUOTE),
+        "[TOOL_CALLS]" => Some("[TOOL_CALLS]"),
+        "[ARGS]" => Some(ARGS_MARKER),
         _ => None,
     }
 }
@@ -2015,6 +2054,31 @@ mod tests {
         assert_eq!(split.calls.len(), 2);
         assert_eq!(split.calls[1].name, "b");
         assert_eq!(split.calls[1].arguments, "{}");
+    }
+
+    /// Mistral's v15 form: one `[TOOL_CALLS]` per call, the name, `[ARGS]`,
+    /// then the arguments object.
+    #[test]
+    fn the_mistral_args_form_is_understood() {
+        let split =
+            split("Let me look.[TOOL_CALLS]read[ARGS]{\"path\": \"a.rs\"}[TOOL_CALLS]ls[ARGS] {}");
+        assert_eq!(split.content, "Let me look.");
+        assert_eq!(split.calls.len(), 2);
+        assert_eq!(split.calls[0].name, "read");
+        assert_eq!(split.calls[0].arguments, "{\"path\":\"a.rs\"}");
+        assert_eq!(split.calls[1].name, "ls");
+        assert_eq!(split.calls[1].arguments, "{}");
+        assert_eq!(
+            call_name("[TOOL_CALLS]", "read[ARGS]{\"pa").as_deref(),
+            Some("read")
+        );
+    }
+
+    /// An `[ARGS]` call whose arguments are not JSON stays prose.
+    #[test]
+    fn a_broken_args_call_is_left_as_text() {
+        let split = split("[TOOL_CALLS]read[ARGS]{oops");
+        assert!(split.calls.is_empty());
     }
 
     #[test]

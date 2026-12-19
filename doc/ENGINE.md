@@ -1,7 +1,7 @@
 # The inference engine: a contributor's map
 
-`orangu-server` carries twenty-four architecture modules across twenty-six
-servable architecture families — twenty-three language models, two diffusion
+`orangu-server` carries twenty-five architecture modules across twenty-seven
+servable architecture families — twenty-four language models, two diffusion
 transformers, one for pictures and one for video, and one speech model, each
 of the last three with a module of its own outside `engine::arch` — and six
 device backends.
@@ -255,12 +255,13 @@ Architectures, by what they are rather than by name:
 | `inkling2` | `inkling`'s rotation-free attention on block attention residuals, with clipped queries and keys, an attention sink, SiTU experts and an optional looped core |
 | `muse_spark` | `muse`'s attention in front of a latent mixture of experts, on a norm-preserving (`alpha`/`beta`) residual |
 | `nemotron` | one sub-layer per block, rectangular SSM state, gate-less squared-ReLU FFN — routed (`nemotron_h_moe`) or dense (`nemotron_h`) |
+| `nemochonk` | a gated delta product or an indexed MQA, then a dense or latent-expert clamped squared-ReLU FFN, on static hyper-connection streams |
 | `dflash` | not a servable model — a draft sidecar that resolves to its target |
 
-Thirty-one modules above, twenty-four architecture modules: `qwen_hybrid`, `kda`,
+Thirty-two modules above, twenty-five architecture modules: `qwen_hybrid`, `kda`,
 `hyper`, `indexer`, `dsa`, `ffn` and `position` are shared parts, not
 architectures of their own.
-Twenty-seven `ArchFamily` variants, twenty-six *servable* families: `dflash` is a
+Twenty-eight `ArchFamily` variants, twenty-seven *servable* families: `dflash` is a
 module and a variant but resolves to the model it drafts for rather than
 serving itself, and `QwenImage`, `Ltxv` and `Qwen3Tts` are variants whose
 modules live outside `engine::arch` altogether (below). Those are the two

@@ -60,6 +60,7 @@
 mod layouts;
 mod meta;
 mod pipeline_cache;
+pub mod stream_chain;
 use layouts::{
     argmax_bind_group_layout, argmax_split_bind_group_layout, attn_bind_group_layout,
     attn_paged_bind_group_layout, bind_group_layout, elem2_bind_group_layout,
@@ -855,8 +856,8 @@ pub struct VulkanBackend {
     /// (`reserve_stream_region`) and whether the last attempt to bring it
     /// back found the card too full — see `stream_region_ready`.
     stream_region: Mutex<(u64, bool)>,
-    /// Device buffers the routed feed-forward reuses call to call, by
-    /// size — see [`Self::moe_buffer`].
+    /// Device buffers the routed feed-forward reuses call to call, with
+    /// their sizes — see [`Self::moe_buffer`].
     moe_scratch: Mutex<Vec<(u64, wgpu::Buffer)>>,
     /// The mapped staging pair every streamed weight crosses the bus
     /// through — see [`UploadStaging`] — and the size a half must exceed to
@@ -1020,6 +1021,8 @@ pub struct VulkanBackend {
     /// Per recurrent layer (keyed by its `ssm_out` weight), the buffers
     /// [`Self::fused_recurrent_tail`] uploads into and reads back from.
     gated_delta_resources: Mutex<HashMap<(usize, usize), GatedDeltaResources>>,
+    /// The residual-stream decode chain's resources — see [`stream_chain`].
+    stream_chains: stream_chain::StreamChains,
     /// [`Self::fused_ffn_prefill`]'s activation meta and bind group, per
     /// (gate, up, down, token count).
     #[allow(clippy::type_complexity)]
@@ -1064,7 +1067,8 @@ pub struct VulkanBackend {
     /// nothing else in a fused chain changes.
     silu_mul_pipeline: wgpu::ComputePipeline,
     /// `vulkan_shaders::shader_source_relu_squared`, the gate-less expert
-    /// activation of the routed feed-forward (`MoeActivation::ReluSquared`).
+    /// activation of the routed feed-forward (`MoeActivation::ReluSquared` and
+    /// its clamped form).
     relu_squared_pipeline: wgpu::ComputePipeline,
     /// `vulkan_shaders::shader_source_sigmoid_gate` — attention's output
     /// gated in place by the sigmoid of its own projection.
@@ -2538,6 +2542,40 @@ impl CachedOpResources {
 ///
 /// Sweepable as `ORANGU_COOP_MIN_TOKENS`.
 const COOP_MIN_N_TOKENS: usize = 24;
+
+/// From this size a pooled routed-FFN buffer also serves a smaller request.
+const SCRATCH_FIT_FROM_BYTES: u64 = 1 << 20;
+
+/// The pooled buffer to serve a request of `size` bytes: one of exactly that
+/// size, or, for a large request, the smallest of up to twice it. The card's
+/// share of a layer's routed rows differs layer to layer, so exact sizes
+/// alone would never meet again and the pool would fill with buffers nothing
+/// asks for. On a miss the largest buffer the request has outgrown, down to
+/// half of it, is dropped: the one about to be created takes its place.
+fn take_scratch<T>(pool: &mut Vec<(u64, T)>, size: u64) -> Option<T> {
+    let most = if size >= SCRATCH_FIT_FROM_BYTES {
+        size * 2
+    } else {
+        size
+    };
+    let pick = |pool: &[(u64, T)], fits: &dyn Fn(u64) -> bool, largest: bool| {
+        let fitting = pool.iter().enumerate().filter(|(_, (s, _))| fits(*s));
+        if largest {
+            fitting.max_by_key(|(_, (s, _))| *s).map(|(at, _)| at)
+        } else {
+            fitting.min_by_key(|(_, (s, _))| *s).map(|(at, _)| at)
+        }
+    };
+    if let Some(at) = pick(pool, &|s| (size..=most).contains(&s), false) {
+        return Some(pool.swap_remove(at).1);
+    }
+    if size >= SCRATCH_FIT_FROM_BYTES
+        && let Some(at) = pick(pool, &|s| (size / 2..size).contains(&s), true)
+    {
+        pool.swap_remove(at);
+    }
+    None
+}
 
 /// Below this many 128 × 128 workgroups the wide integer-dot kernel leaves
 /// compute units idle and the narrow one is faster; see
@@ -6658,6 +6696,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             hybrid_chains: Mutex::new(HashMap::new()),
             ffn_decode_bind_groups: Mutex::new(HashMap::new()),
             gated_delta_resources: Mutex::new(HashMap::new()),
+            stream_chains: stream_chain::StreamChains::default(),
             fused_ffn_activation_cache: Mutex::new(HashMap::new()),
             hadamard_pipelines: Mutex::new(HashMap::new()),
             hadamard_q8_pipelines: Mutex::new(HashMap::new()),
@@ -7200,6 +7239,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         // reusing it would run on part of its grid and disagree with the
         // tuned answer for that alone.
         self.op_cache.lock().expect("op cache poisoned").clear();
+        self.stream_chains.clear();
         let plain: Vec<Vec<f32>> = cases
             .iter()
             .map(|(x, n, w)| self.matmul(x, *n, w))
@@ -9075,6 +9115,7 @@ impl VulkanBackend {
             measured.map(|us| (us, name))
         };
         self.op_cache.lock().expect("op cache poisoned").clear();
+        self.stream_chains.clear();
         self.release_weight_cache();
         measured
     }
@@ -9936,6 +9977,7 @@ impl VulkanBackend {
     /// gated-delta layers').
     fn drop_cached_op_resources(&self) {
         self.op_cache.lock().expect("op cache poisoned").clear();
+        self.stream_chains.clear();
         self.hybrid_chains
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -11334,7 +11376,9 @@ impl VulkanStateMirror {
                 let b = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("orangu-server recurrent row states"),
                     size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
                 *held = Some(b.clone());
@@ -12290,7 +12334,7 @@ type ExpertGemmPlan = (Vec<MmqKernel>, Vec<Vec<u32>>, Vec<(u32, u32, u32)>, usiz
 /// scale, `0` where a token has fewer picks than `k`.
 /// The activation between a routed expert's projections and its down
 /// projection, run on the card by `VulkanBackend::moe_ffn_experts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MoeActivation {
     /// `gelu(gate) * up`.
     Geglu,
@@ -12298,12 +12342,17 @@ pub enum MoeActivation {
     Swiglu,
     /// `relu(up)²` — no gate projection at all.
     ReluSquared,
+    /// `relu(c · tanh(up / c))²` at this `c`, with no gate projection.
+    ClampedReluSquared(f32),
 }
 
 impl MoeActivation {
     /// Whether the activation reads a gate projection beside the up one.
     pub fn takes_gate(self) -> bool {
-        !matches!(self, MoeActivation::ReluSquared)
+        !matches!(
+            self,
+            MoeActivation::ReluSquared | MoeActivation::ClampedReluSquared(_)
+        )
     }
 }
 
@@ -13405,7 +13454,7 @@ impl VulkanBackend {
             );
         }
 
-        let mut back = vec![x_buffer, q8, y];
+        let mut back = vec![x_buffer, y];
         back.extend(keep.into_iter().map(|(ids, _)| ids));
         self.moe_buffer_back(back);
 
@@ -13597,7 +13646,11 @@ impl VulkanBackend {
         let gu_len = total * n_ff;
         let y_gu = self.moe_buffer(gu_ops.len() * gu_len);
         let h = self.moe_buffer(gu_len);
-        let act_meta = self.elem_meta_buffer(gu_len as u32, 0.0);
+        let clamp = match activation {
+            MoeActivation::ClampedReluSquared(c) => c,
+            _ => 0.0,
+        };
+        let act_meta = self.elem_meta_buffer(gu_len as u32, clamp);
         // Gated: gate then up out of `y_gu` into the product; gate-less: the
         // up projection alone.
         let act_bg = if gate.is_some() {
@@ -13653,7 +13706,9 @@ impl VulkanBackend {
             pass.set_pipeline(match activation {
                 MoeActivation::Geglu => &self.gelu_mul_pipeline,
                 MoeActivation::Swiglu => &self.silu_mul_pipeline,
-                MoeActivation::ReluSquared => &self.relu_squared_pipeline,
+                MoeActivation::ReluSquared | MoeActivation::ClampedReluSquared(_) => {
+                    &self.relu_squared_pipeline
+                }
             });
             pass.set_bind_group(0, &act_bg, &[]);
             pass.dispatch_workgroups(
@@ -13920,7 +13975,7 @@ impl VulkanBackend {
         }
         // Everything the call allocated goes back to the pool: the readback
         // has been waited for, so nothing on the card still reads them.
-        let mut back = vec![x_buffer, q8, y_gu, h, q8_h, y];
+        let mut back = vec![x_buffer, y_gu, h, y];
         for (ids, _) in keep_gu.into_iter().chain(keep_dn) {
             back.push(ids);
         }
@@ -14056,18 +14111,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         self.ensure_stream_capacity_bytes(need);
     }
 
-    /// A device buffer of `len_f32` elements for the routed feed-forward,
-    /// from the pool when one of that size is there, else created — and
-    /// returned with [`Self::moe_buffer_back`] once the call's readback has
-    /// been waited for. A fresh allocation per layer on a card this model
-    /// fills lands in host memory, and the activation kernels reading it
-    /// then ran at a tenth of their rate; a pooled buffer keeps its place.
+    /// A device buffer of at least `len_f32` elements for the routed
+    /// feed-forward, from the pool when it has one ([`take_scratch`]), else
+    /// created — and returned with [`Self::moe_buffer_back`] once the call's
+    /// readback has been waited for. A fresh allocation per layer on a card
+    /// this model fills lands in host memory, and the activation kernels
+    /// reading it then ran at a tenth of their rate; a pooled buffer keeps
+    /// its place.
     fn moe_buffer(&self, len_f32: usize) -> wgpu::Buffer {
         let size = (len_f32.max(1) as u64) * 4;
         if let Ok(mut pool) = self.moe_scratch.lock()
-            && let Some(at) = pool.iter().position(|(s, _)| *s == size)
+            && let Some(buffer) = take_scratch(&mut pool, size)
         {
-            return pool.swap_remove(at).1;
+            return buffer;
         }
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("orangu-server routed FFN scratch"),
@@ -14077,6 +14133,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    /// Drops the routed feed-forward's pooled buffers, so the card has
+    /// their memory back — see `ModelForward::prompt_prefilled`.
+    pub fn release_expert_scratch(&self) {
+        if let Ok(mut pool) = self.moe_scratch.lock() {
+            pool.clear();
+        }
     }
 
     /// Returns [`Self::moe_buffer`]'s buffers to the pool. Bounded: a pool
@@ -20358,6 +20422,81 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         Some(out)
     }
 
+    /// A recurrent state's device copy: this backend's own mirror of the
+    /// right layout, made (and the host state uploaded) on first use,
+    /// uploaded again whenever the host wrote since, otherwise left exactly
+    /// where the last step put it. The caller sets the returned freshness to
+    /// [`Fresh::Device`](crate::engine::kv_cache::Fresh::Device) once its
+    /// step is recorded.
+    fn state_mirror<'a>(
+        &self,
+        state: crate::engine::kv_cache::DeviceStateAccess<'a>,
+        layout: RecurrentScratch,
+    ) -> (
+        &'a VulkanStateMirror,
+        &'a mut crate::engine::kv_cache::Fresh,
+    ) {
+        let crate::engine::kv_cache::DeviceStateAccess {
+            host,
+            conv,
+            mirror,
+            fresh,
+        } = state;
+        let mine = mirror
+            .as_ref()
+            .and_then(|m| m.as_any().downcast_ref::<VulkanStateMirror>())
+            .is_some_and(|m| m.backend == self.identity() && m.layout == layout);
+        if !mine {
+            let scratch = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("orangu-server recurrent state mirror"),
+                size: (layout.len() as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("orangu-server recurrent state mirror readback"),
+                size: ((layout.state_len + layout.conv_len).max(4) as u64) * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *mirror = Some(Box::new(VulkanStateMirror {
+                device: self.device.clone(),
+                queue: self.queue.clone(),
+                scratch,
+                readback,
+                layout,
+                backend: self.identity(),
+                bind_groups: Mutex::new(HashMap::new()),
+                row_states: Mutex::new(None),
+                row_states_current: std::sync::atomic::AtomicUsize::new(0),
+            }));
+            *fresh = crate::engine::kv_cache::Fresh::Host;
+        }
+        let mirror: &'a Option<Box<dyn crate::engine::kv_cache::DeviceStateMirror>> = mirror;
+        let vm = mirror
+            .as_ref()
+            .and_then(|m| m.as_any().downcast_ref::<VulkanStateMirror>())
+            .expect("the mirror was just checked or made");
+        // A step of any kind leaves the rows behind the last rows pass
+        // stale; that pass marks its own afterwards.
+        vm.row_states_current
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if *fresh != crate::engine::kv_cache::Fresh::Device {
+            self.queue
+                .write_buffer(&vm.scratch, 0, bytemuck::cast_slice(host));
+            if !conv.is_empty() {
+                self.queue.write_buffer(
+                    &vm.scratch,
+                    (layout.conv_off() as u64) * 4,
+                    bytemuck::cast_slice(conv),
+                );
+            }
+        }
+        (vm, fresh)
+    }
+
     /// What the two recurrent entry points share: the shape checks, the
     /// delta pipeline, the per-layer resources, the state's mirror (made or
     /// uploaded as the cache's freshness says), `ssm_out`'s entry and the
@@ -20483,57 +20622,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 .clone_handles()
         };
 
-        // The state's device copy: this backend's own mirror of the right
-        // layout, made (and the host state uploaded) on first use, uploaded
-        // again whenever the host wrote since, otherwise left exactly where
-        // the last step put it.
-        let crate::engine::kv_cache::DeviceStateAccess {
-            host,
-            conv,
-            mirror,
-            fresh,
-        } = state;
-        let mine = mirror
-            .as_ref()
-            .and_then(|m| m.as_any().downcast_ref::<VulkanStateMirror>())
-            .is_some_and(|m| m.backend == self.identity() && m.layout == layout);
-        if !mine {
-            let scratch = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("orangu-server recurrent state mirror"),
-                size: (layout.len() as u64) * 4,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("orangu-server recurrent state mirror readback"),
-                size: ((layout.state_len + layout.conv_len).max(4) as u64) * 4,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            *mirror = Some(Box::new(VulkanStateMirror {
-                device: self.device.clone(),
-                queue: self.queue.clone(),
-                scratch,
-                readback,
-                layout,
-                backend: self.identity(),
-                bind_groups: Mutex::new(HashMap::new()),
-                row_states: Mutex::new(None),
-                row_states_current: std::sync::atomic::AtomicUsize::new(0),
-            }));
-            *fresh = crate::engine::kv_cache::Fresh::Host;
-        }
-        let mirror: &'a Option<Box<dyn crate::engine::kv_cache::DeviceStateMirror>> = mirror;
-        let vm = mirror
-            .as_ref()
-            .and_then(|m| m.as_any().downcast_ref::<VulkanStateMirror>())
-            .expect("the mirror was just checked or made");
-        // A step of any kind leaves the rows behind the last rows pass
-        // stale; that pass marks its own afterwards.
-        vm.row_states_current
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let (vm, fresh) = self.state_mirror(state, layout);
         let scratch = vm.scratch.clone();
         let bgs = {
             // The slot too: `ssm_out`'s entry, which the matmul writes
@@ -20575,17 +20664,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 })
                 .clone()
         };
-        if *fresh != crate::engine::kv_cache::Fresh::Device {
-            self.queue
-                .write_buffer(&scratch, 0, bytemuck::cast_slice(host));
-            if !conv.is_empty() {
-                self.queue.write_buffer(
-                    &scratch,
-                    (layout.conv_off() as u64) * 4,
-                    bytemuck::cast_slice(conv),
-                );
-            }
-        }
         Some(RecurrentPrepared {
             pipeline,
             res,

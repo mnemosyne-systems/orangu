@@ -495,7 +495,8 @@ impl Summarizer<'_> {
                 StreamEvent::Reasoning(_)
                 | StreamEvent::PromptProgress { .. }
                 | StreamEvent::Timings(_)
-                | StreamEvent::Logprob(_) => {}
+                | StreamEvent::Logprob(_)
+                | StreamEvent::ReasoningLogprob(_) => {}
             }
         }
         let text = text.trim();

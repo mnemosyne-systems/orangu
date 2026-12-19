@@ -1434,15 +1434,20 @@ impl Tokenizer {
     /// MiniMax's vocabulary carries both `<think>`/`</think>` and its own
     /// `<mm:think>`/`</mm:think>`, and its chat template writes — so the
     /// model emits — only the latter. Its pair is tried first; a vocabulary
-    /// without it falls through to the common spelling.
+    /// without it falls through to the common spelling, and Mistral's
+    /// (`[THINK]`/`[/THINK]`) after that.
     pub fn think_framing(&self) -> Option<(u32, u32)> {
-        [("<mm:think>", "</mm:think>"), ("<think>", "</think>")]
-            .into_iter()
-            .find_map(|(open, close)| {
-                let open = *self.token_to_id.get(open)?;
-                let close = *self.token_to_id.get(close)?;
-                (self.is_special(open) && self.is_special(close)).then_some((open, close))
-            })
+        [
+            ("<mm:think>", "</mm:think>"),
+            ("<think>", "</think>"),
+            ("[THINK]", "[/THINK]"),
+        ]
+        .into_iter()
+        .find_map(|(open, close)| {
+            let open = *self.token_to_id.get(open)?;
+            let close = *self.token_to_id.get(close)?;
+            (self.is_special(open) && self.is_special(close)).then_some((open, close))
+        })
     }
 
     /// The marker a reasoning body opens with, and the markers every other

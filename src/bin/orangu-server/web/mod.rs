@@ -1384,7 +1384,8 @@ async fn send_message(
             match event {
                 StreamEvent::PromptProgress { .. }
                 | StreamEvent::Timings(_)
-                | StreamEvent::Logprob(_) => {}
+                | StreamEvent::Logprob(_)
+                | StreamEvent::ReasoningLogprob(_) => {}
                 StreamEvent::Reasoning(text) => {
                     reasoning.push_str(&text);
                     let html = render::render_reasoning_to_html(&reasoning);

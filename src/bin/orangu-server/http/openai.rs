@@ -503,6 +503,9 @@ async fn collect(
             StreamEvent::Reasoning(text) if merge_reasoning => got.text.push_str(&text),
             StreamEvent::Reasoning(text) => got.reasoning.push_str(&text),
             StreamEvent::Logprob(record) => got.logprobs.push(record),
+            // In step with the text: whichever field the reasoning went to.
+            StreamEvent::ReasoningLogprob(record) if merge_reasoning => got.logprobs.push(record),
+            StreamEvent::ReasoningLogprob(_) => {}
             // Progress and per-token timings only mean something to a reader
             // watching the stream; a whole response already carries the final
             // `timings`/`usage`.
@@ -909,6 +912,19 @@ pub(crate) const EMPTY_THINK_BLOCK: &str = "<think>\n\n</think>\n\n";
 /// `</mm:think>` prefix".
 pub(crate) const MINIMAX_EMPTY_THINK_BLOCK: &str = "</mm:think>";
 
+/// [`EMPTY_THINK_BLOCK`] in Mistral's spelling, as its templates write a
+/// turn's reasoning: the markers with nothing around them.
+pub(crate) const MISTRAL_EMPTY_THINK_BLOCK: &str = "[THINK][/THINK]";
+
+/// The empty reasoning pair of the vocabulary whose opening marker is `open`.
+fn empty_think_block(open: Option<&str>) -> &'static str {
+    match open {
+        Some("<mm:think>") => MINIMAX_EMPTY_THINK_BLOCK,
+        Some("[THINK]") => MISTRAL_EMPTY_THINK_BLOCK,
+        _ => EMPTY_THINK_BLOCK,
+    }
+}
+
 /// Appends [`EMPTY_THINK_BLOCK`] to a rendered prompt when — and only
 /// when — that approximation is the right tool for this model.
 ///
@@ -971,11 +987,7 @@ pub(crate) fn append_empty_think_block(
         && tokenizer.content_kinds().is_none()
         && let Some((open, _)) = tokenizer.think_framing()
     {
-        prompt.push_str(if tokenizer.token_text(open) == Some("<mm:think>") {
-            MINIMAX_EMPTY_THINK_BLOCK
-        } else {
-            EMPTY_THINK_BLOCK
-        });
+        prompt.push_str(empty_think_block(tokenizer.token_text(open)));
     }
 }
 
@@ -1361,7 +1373,7 @@ pub(crate) fn encode_with_pictures(
 }
 
 /// What a request's reasoning settings render as, when it set any.
-fn reasoning_of<'a>(
+pub(crate) fn reasoning_of<'a>(
     state: &'a AppState,
     role: crate::config::Role,
     effort: Option<&str>,
@@ -1806,6 +1818,7 @@ pub async fn chat_completions(
                         yield sse(&chunk(index, delta, None));
                     }
                 }
+                StreamEvent::ReasoningLogprob(_) => {}
                 StreamEvent::Logprob(record) => {
                     if let Some(bytes) = &token_bytes {
                         let mut entry = chunk(index, json!({}), None);
@@ -2471,7 +2484,7 @@ pub async fn completions(
                             "choices": [{"index": index, "text": text, "finish_reason": null}],
                         }));
                     }
-                    StreamEvent::Logprob(record) => {
+                    StreamEvent::Logprob(record) | StreamEvent::ReasoningLogprob(record) => {
                         if let Some(bytes) = &token_bytes {
                             let logprobs = legacy_logprobs(
                                 bytes,
@@ -2710,6 +2723,41 @@ pub(crate) async fn pooled_embedding(
 
 #[cfg(test)]
 mod tests {
+
+    /// Each format closes its reasoning with its own markers.
+    #[test]
+    fn the_empty_think_block_is_spelled_as_the_vocabulary_spells_it() {
+        assert_eq!(empty_think_block(Some("[THINK]")), "[THINK][/THINK]");
+        assert_eq!(empty_think_block(Some("<mm:think>")), "</mm:think>");
+        assert_eq!(empty_think_block(Some("<think>")), EMPTY_THINK_BLOCK);
+    }
+
+    /// A raw completion's text holds the reasoning, so its `logprobs` do too;
+    /// a chat reply's describe the answer alone.
+    #[tokio::test]
+    async fn reasoning_logprobs_follow_the_reasoning_text() {
+        let record = |id| TokenLogprob {
+            id,
+            logprob: -0.5,
+            top: Vec::new(),
+        };
+        for (merge, want) in [(true, vec![1, 2]), (false, vec![2])] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for event in [
+                StreamEvent::Reasoning("a".into()),
+                StreamEvent::ReasoningLogprob(record(1)),
+                StreamEvent::Token("b".into()),
+                StreamEvent::Logprob(record(2)),
+            ] {
+                tx.send(event).ok().unwrap();
+            }
+            drop(tx);
+            let got = collect(&mut rx, merge).await.ok().unwrap();
+            let ids: Vec<u32> = got.logprobs.iter().map(|r| r.id).collect();
+            assert_eq!(ids, want);
+            assert_eq!(got.text, if merge { "ab" } else { "b" });
+        }
+    }
 
     #[test]
     fn pictures_are_held_in_place_by_numbered_sentinels() {

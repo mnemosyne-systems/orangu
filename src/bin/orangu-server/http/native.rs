@@ -1092,7 +1092,8 @@ pub(super) async fn serve_generation(
             match event {
                 StreamEvent::PromptProgress { .. }
                 | StreamEvent::Timings(_)
-                | StreamEvent::Logprob(_) => {}
+                | StreamEvent::Logprob(_)
+                | StreamEvent::ReasoningLogprob(_) => {}
                 // `/completion` is llama.cpp's raw endpoint: one `content`
                 // field, no message shape to split reasoning out into, so
                 // the thinking stays where it has always been. The chat
@@ -1136,7 +1137,8 @@ pub(super) async fn serve_generation(
             match event {
                 StreamEvent::PromptProgress { .. }
                 | StreamEvent::Timings(_)
-                | StreamEvent::Logprob(_) => {}
+                | StreamEvent::Logprob(_)
+                | StreamEvent::ReasoningLogprob(_) => {}
                 // See the non-streaming arm above: one field, no shape.
                 StreamEvent::Token(text) | StreamEvent::Reasoning(text) => {
                     yield Ok::<_, std::convert::Infallible>(
@@ -1216,6 +1218,10 @@ pub struct ApplyTemplateRequest {
     /// of an `orangu` turn.
     #[serde(default)]
     tools: Option<serde_json::Value>,
+    /// A chat request's `reasoning_effort`, rendered as the chat endpoint
+    /// renders it.
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1243,20 +1249,21 @@ pub async fn apply_template(
         .tools
         .as_ref()
         .filter(|t| !matches!(t.as_array(), Some(a) if a.is_empty()));
-    match template.render_with_tools(
-        &req.messages,
-        true,
-        "",
-        "",
-        state.engine.reasoning_as(role),
-        tools,
-    ) {
+    let (reasoning, suppress) =
+        match super::openai::reasoning_of(&state, role, req.reasoning_effort.as_deref()) {
+            Ok(Some(chosen)) => chosen,
+            Ok(None) => (state.engine.reasoning_as(role), role.suppresses_reasoning()),
+            Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        };
+    match template.render_with_tools(&req.messages, true, "", "", reasoning, tools) {
         Ok(mut prompt) => {
             // Mirror `openai::chat_completions`'s own reasoning-suppression
             // prefill, so this endpoint's whole point — showing exactly
             // what will be sent to the model — stays accurate for `Role::
-            // Review`.
-            super::openai::append_reasoning_suppression(&mut prompt, role, &state.engine.tokenizer);
+            // Review` and for `reasoning_effort: "none"`.
+            if suppress {
+                super::openai::append_empty_think_block(&mut prompt, &state.engine.tokenizer);
+            }
             Json(ApplyTemplateResponse { prompt }).into_response()
         }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),

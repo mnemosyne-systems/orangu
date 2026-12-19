@@ -2476,7 +2476,7 @@ other, a reply with a draft can take the other one. Under a `response_format` co
 each position in order and the grammar advances once per pick, so at every
 position it has seen exactly the tokens accepted before it; a drafted token the
 grammar forbids differs from the pick and ends the accepted run. A hybrid model — `qwen35`, `qwen35moe`,
-`qwen3next`, `qwen4exp`, `nemotron_h_moe`, `kimi3`, `inkling` and the other
+`qwen3next`, `qwen4exp`, `nemotron_h_moe`, `nemochonk`, `kimi3`, `inkling` and the other
 linear-attention families — carries a state with no per-position history, and
 a verify steps it through every drafted token. Such a model speculates
 where it verifies on its device: a dense `qwen35` file on a Vulkan card runs
@@ -2484,7 +2484,9 @@ the whole draft through every layer at once with its state on the card,
 and keeps the state behind each drafted token, so when part of a draft is
 rejected the state behind the last accepted token is put back and nothing
 runs again, so it decodes faster with speculation than without, on prose
-and on a reply that echoes its context alike. Elsewhere — a mixture-of-experts hybrid, the
+and on a reply that echoes its context alike. `nemochonk` speculates with prompt
+lookup too: its layers keep the state behind each drafted token wherever they
+run. Elsewhere — a mixture-of-experts hybrid, the
 other recurrent families, the CPU — the verify is the model's host prompt
 path, which costs more than the decode steps the draft saves, so those
 speculate only with `ORANGU_SPEC_RECURRENT=1`: the state is saved before
@@ -2566,7 +2568,8 @@ alongside the model, that predicts the token _after_ the one just produced.
 It is either in the model's own file, as the block after its last layer — how
 `orangu-gguf` writes one, see
 [Multi-token prediction](#multi-token-prediction) — or in a file of its own:
-`unsloth/Qwen3.8-Flash-Next-GGUF` carries several in an `MTP/` folder.
+`unsloth/Qwen3.8-Flash-Next-GGUF` carries several in an `MTP/` folder, and
+`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` one beside its model folders.
 
 There is nothing to configure. A head in the model's file is found there, in
 the first shard or any other. Otherwise `orangu-server download` fetches the
@@ -2590,7 +2593,10 @@ orangu-server: multi-token-prediction head in the model's own file not used: dec
 
 The answer is kept in the probe cache (`ORANGU_PROBE_CACHE`) under the model
 file, the device and the build, so a later start takes it without timing the
-head again. A start that finds the model still on storage does not time the
+head again. A NemoChonk head is timed the same way although it is a file of
+its own, since that model's verify costs far more than a step; it also drafts
+only while drafting pays, and ends a draft at the first token it is unsure of.
+A start that finds the model still on storage does not time the
 head, and decodes without it until a start with the model in memory has. Setting `draft_tokens` or `ORANGU_SPEC_DRAFT` attaches it at that
 length without timing it. A model whose architecture has no head support here, or
 whose passes do not export the state the head reads, is served as if the file
@@ -3382,9 +3388,10 @@ tokens inside `<think>` — drafting the program three times and checking
 its own index arithmetic — before writing a word of the answer.
 
 **`reasoning_effort`** is the other half of that. It is passed straight
-into the chat template as the same-named variable, and it defaults to
-`medium` rather than to nothing, because _nothing_ is not neutral: it hands
-the choice to the template, and a template's own default can be the most
+into the chat template as the same-named variable (and as
+`reasoning_strength`, the name Muse-Glimmer-30B's template reads), and it
+defaults to `medium` rather than to nothing, because _nothing_ is not
+neutral: it hands the choice to the template, and a template's own default can be the most
 expensive setting it has. Qwen3.x's asks for
 `reasoning_effort|default('xhigh')` and prepends a system message telling
 the model to think carefully, validate its assumptions and consider
@@ -3764,6 +3771,11 @@ take the slower path when split; dense gemma-4 is unaffected.
 What a split buys is **capacity**: a model larger than any single card runs
 at all, rather than the driver paging VRAM on every token.
 
+A split mixture-of-experts model runs its routed experts on the host.
+`nemochonk` is the exception: for a long prompt, the routed experts of every
+layer are streamed to the first card, whichever device the layer is on
+(`ORANGU_EXPERT_GEMM_TOKENS`).
+
 That is why `off` is the default and why `auto` splits only when the model
 does not fit. If a model fits one card, put it on one card.
 
@@ -3835,6 +3847,21 @@ there). The 80% is a heuristic and the only one here: the KV cache cannot be
 sized until the model is built, and the model cannot be built until
 placement is decided. Explicit proportions set the boundary exactly if you
 would rather do it by hand.
+
+A device has to earn its layers in this mode. Before the fill, one of the
+model's own largest layer linears is timed at one token — the width a
+decode runs at — on each device and on the CPU, and a device slower than
+the CPU gets no layers: the host runs them instead. An integrated GPU
+reads the same memory the CPU does, so on a model whose experts already
+run on the host it can lose outright, and its layers would only add a
+device boundary to every token. Each verdict is logged:
+
+```
+[split] blk.N.<tensor> x 1 token: <device> … ms, cpu … ms — layers may go there
+[split] blk.N.<tensor> x 1 token: <device> … ms, cpu … ms — no layers there, the CPU takes them
+```
+
+An explicit ratio is honoured as given, without the timing.
 
 Only the `wgpu` backends (`vulkan`, `metal`, `dx12`) can be split. Asking
 for a split on `cpu`/`cuda`/`opencl`/`rocm` is a startup error naming the
@@ -5443,7 +5470,7 @@ that apply to all of them.
 ## Scope
 
 Text-in/text-out GGUF chat, completion, and embedding models — and one
-text-to-image model, one text-to-video model and one text-to-speech model — for twenty-six
+text-to-image model, one text-to-video model and one text-to-speech model — for twenty-seven
 servable architecture families: Llama-style (`general.architecture` one of `llama`,
 `qwen2`, `qwen3`, `mistral`, `qwen3vl` — Qwen3-VL's text backbone,
 _text-only_ input — and `qwen2vl`, Qwen2.5-VL's, the same way; and
@@ -5529,7 +5556,11 @@ several times), and Nemotron-H
 `bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF` — a hybrid whose
 blocks are a _single_ sub-layer each rather than the usual
 attention-plus-FFN pair: a selective state-space mixer, an unrotated
-attention, or a squared-ReLU mixture-of-experts FFN), and Ling 3.0
+attention, or a squared-ReLU mixture-of-experts FFN), and NemoChonk
+(`nemochonk`, e.g. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` — a gated
+delta product beside an unrotated multi-query attention with a lightning
+indexer, a latent mixture of experts, and three hyper-connected residual
+streams), and Ling 3.0
 (`bailingmoe3`, e.g. `bartowski/Ling-3.0-tiny-GGUF` — three-in-four Kimi
 Delta Attention layers alternating with gated, _rotated_ absorbed latent
 attention, over sigmoid-routed experts whose selection is group-limited:
@@ -5947,10 +5978,10 @@ governs reasoning everywhere else. A reasoning-suppressing role
 (`--review`) shows the message addressed to you and nothing else; every
 other role reports the reasoning in `reasoning_content`, apart from the
 answer — the same treatment a `<think>`-style model's reasoning gets here.
-Note that this model reasons on every turn: its template writes
-`Reasoning strength: high` into the system block itself and does not read
-the `enable_thinking` flag, so `--review` is what turns the reasoning off
-in the reply, not in the generation.
+Note that this model reasons on every turn: its template writes the
+`reasoning_effort` level into the system block as its reasoning strength and
+does not read the `enable_thinking` flag, so `--review` is what turns the
+reasoning off in the reply, not in the generation.
 
 Its tool calls — an `atem:`-namespaced `invoke` block — come back parsed
 into `tool_calls`.
@@ -6063,6 +6094,39 @@ convolution state for every pass, so its cache holds more layer slots than
 the file has layers. Matrix products run on the selected backend and the
 attention loop runs on the host. The vision projector shipped beside the
 text weights is not loaded.
+
+NemoChonk (`nemochonk`, e.g. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`)
+is a hybrid whose block is a mixer and, on most blocks, an FFN, each
+chosen by the file's per-layer arrays: where `attention.head_count_kv` is
+zero the mixer is a **gated delta product** — a delta-rule recurrence that
+takes three key/value/strength updates per token, decays its state before
+the first and is read by the query after the last — and elsewhere it is an
+unrotated multi-query attention (one key/value head) whose positions are
+chosen by a lightning indexer once a query can see more than
+`attention.indexer.top_k` of them. The FFN is a two-matrix squared-ReLU FFN
+where `feed_forward_length` is nonzero, a **latent mixture of experts**
+where `expert_feed_forward_length` is (the routed experts run
+`moe_latent_size` wide, beside a full-width shared expert), and absent
+where both are zero. Every squared ReLU is soft-clamped,
+`relu(16·tanh(x/16))²`. The residual is not one vector but
+`hyper_connection.count` streams, all seeded with the token's embedding:
+each sub-layer reads a fixed weighted sum of them and writes its output back
+through a fixed mixing matrix, and the head reads them with its own
+weights. Nothing is rotated anywhere. Only the attention blocks keep
+per-position cache rows (plus the indexer's one narrow key per position);
+the delta-product blocks keep a fixed-size state, so a long conversation
+costs far less cache than its context length suggests. Where consecutive
+layers are on a GPU, a decode step keeps the streams there between them and
+leaves only the attention and the routed experts to the host; a smaller
+`--context` leaves the card room for more such layers. Concurrent slots
+decode as one batched step. The model writes its reasoning between
+`[THINK]` and `[/THINK]`, which is returned as reasoning, and its tool calls
+as `[TOOL_CALLS]NAME[ARGS]{…}`. Prompt lookup is on
+although its verify runs partly on the host, so a reply that copies its
+context decodes faster. The multi-token-prediction head (`mtp-*.gguf`) beside
+the model is timed at start-up and used only where drafting with it is faster
+than decoding; it then takes the place of prompt lookup. The vision projector
+(`mmproj-*.gguf`) is not loaded.
 
 Nemotron-H (`nemotron_h_moe` and the dense `nemotron_h`, e.g.
 `bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF` and

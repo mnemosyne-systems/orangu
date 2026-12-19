@@ -33,6 +33,7 @@ use crate::engine::arch::llama::LlamaModel;
 use crate::engine::arch::mistral::MistralModel;
 use crate::engine::arch::muse::MuseModel;
 use crate::engine::arch::muse_spark::MuseSparkModel;
+use crate::engine::arch::nemochonk::NemoChonkModel;
 use crate::engine::arch::nemotron::NemotronModel;
 use crate::engine::arch::phi::PhiModel;
 use crate::engine::arch::qwen3next::Qwen3NextModel;
@@ -143,6 +144,9 @@ pub fn model(loaded: &LoadedModel, backend: &Arc<dyn Backend>) -> Result<Arc<dyn
         ),
         ArchFamily::NemotronHMoe => Arc::new(
             NemotronModel::load_with_backend(loaded, backend.clone()).context("building model")?,
+        ),
+        ArchFamily::NemoChonk => Arc::new(
+            NemoChonkModel::load_with_backend(loaded, backend.clone()).context("building model")?,
         ),
         ArchFamily::BailingMoe3 => Arc::new(
             BailingMoeModel::load_with_backend(loaded, backend.clone())

@@ -1903,7 +1903,8 @@ async fn drive_turns(
                 }
                 StreamEvent::PromptProgress { .. }
                 | StreamEvent::Timings(_)
-                | StreamEvent::Logprob(_) => {}
+                | StreamEvent::Logprob(_)
+                | StreamEvent::ReasoningLogprob(_) => {}
                 StreamEvent::Done {
                     finish_reason,
                     stats: done,

@@ -2838,7 +2838,11 @@ fn the_indexed_expert_gemm_matches_the_per_expert_cpu_product() {
     let mut seed = 0x1DE7_E4A7_u64;
     // (type, in_dim, rows per expert, (first_row, n_rows) per op)
     type Case = (u32, usize, usize, Vec<(usize, usize)>);
-    let cases: [Case; 3] = [
+    let cases: [Case; 5] = [
+        // Blocks of 17 bytes, starting at every offset of a word; the second
+        // row is not whole super-blocks.
+        (GGML_TYPE_MXFP4, 512, 256, vec![(0, 256)]),
+        (GGML_TYPE_MXFP4, 704, 256, vec![(0, 128), (128, 128)]),
         (GGML_TYPE_Q4_K, 512, 256, vec![(0, 128), (128, 128)]),
         (
             crate::engine::quant::GGML_TYPE_Q8_0,
@@ -17662,7 +17666,19 @@ fn fused_post_attention_gate_up_pair_matches_the_two_dispatches() {
 /// the gated form's, which is what the test is for.
 #[test]
 fn the_fused_routed_ffn_without_a_gate_matches_the_cpu_computation() {
-    use crate::engine::backend::vulkan::{ExpertOp, MoeCombine};
+    gateless_routed_ffn_matches(None);
+}
+
+/// The same with the rows saturating at a clamp before the square, at half
+/// of the largest row the up projection gives.
+#[test]
+fn the_fused_routed_ffn_clamps_before_the_square() {
+    gateless_routed_ffn_matches(Some(0.5));
+}
+
+/// `clamp`: the saturation, as a share of the largest up row.
+fn gateless_routed_ffn_matches(clamp: Option<f32>) {
+    use crate::engine::backend::vulkan::{ExpertOp, MoeActivation, MoeCombine};
     let _gpu_lock = super::gpu_test_lock();
     let Some(vulkan) = shared_vulkan() else {
         eprintln!("{NO_GPU_SKIP}");
@@ -17687,6 +17703,14 @@ fn the_fused_routed_ffn_without_a_gate_matches_the_cpu_computation() {
     let x: Vec<f32> = (0..N_TOKENS * N_EMBD)
         .map(|_| (next_byte(&mut seed) as f32 - 128.0) / 65536.0)
         .collect();
+    let clamp = clamp.map(|share| {
+        let rows = CpuBackend.matmul_dequant(&x, N_TOKENS, &up_stack);
+        share * rows.iter().fold(0.0f32, |m, &v| m.max(v))
+    });
+    let activation = clamp.map_or(
+        MoeActivation::ReluSquared,
+        MoeActivation::ClampedReluSquared,
+    );
     let mut groups: Vec<(usize, Vec<usize>)> = (0..N_EXPERT).map(|e| (e, Vec::new())).collect();
     for t in 0..N_TOKENS {
         groups[t % 3].1.push(t);
@@ -17721,7 +17745,7 @@ fn the_fused_routed_ffn_without_a_gate_matches_the_cpu_computation() {
         &up,
         &down,
         &groups,
-        MoeActivation::ReluSquared,
+        activation,
         None,
         &[],
     );
@@ -17735,7 +17759,7 @@ fn the_fused_routed_ffn_without_a_gate_matches_the_cpu_computation() {
         let wd = dn_stack.rows(expert * N_EMBD, N_EMBD);
         let mut h = CpuBackend.matmul_dequant(&gathered, tokens.len(), &wu);
         for v in h.iter_mut() {
-            let r = v.max(0.0);
+            let r = clamp.map_or(*v, |c| c * (*v / c).tanh()).max(0.0);
             *v = r * r;
         }
         let want = CpuBackend.matmul_dequant(&h, tokens.len(), &wd);
@@ -17781,7 +17805,7 @@ fn the_fused_routed_ffn_without_a_gate_matches_the_cpu_computation() {
             &up,
             &down,
             &groups,
-            MoeActivation::ReluSquared,
+            activation,
             Some(&combine),
             &[],
         )
@@ -18387,4 +18411,26 @@ fn a_paged_layer_brings_its_device_only_rows_home() {
             assert!(worst <= tolerance, "position {pos} is off by {worst}");
         }
     }
+}
+
+/// Requests whose sizes drift from layer to layer share a few buffers: each
+/// one that outgrows its buffer replaces it instead of adding another, and a
+/// small request is only served by its own size.
+#[test]
+fn routed_ffn_scratch_serves_drifting_sizes_from_one_buffer() {
+    const MIB: u64 = 1 << 20;
+    let mut pool: Vec<(u64, u64)> = Vec::new();
+    for size in [100, 96, 104, 90, 110, 101].map(|m| m * MIB) {
+        let held = take_scratch(&mut pool, size).unwrap_or(size);
+        assert!((size..=2 * size).contains(&held));
+        pool.push((held, held));
+        assert_eq!(pool.len(), 1, "a drifting size adds no buffer");
+    }
+    assert_eq!(pool[0].0, 110 * MIB);
+    // Far smaller: neither served by the large buffer nor displacing it.
+    assert_eq!(take_scratch(&mut pool, 20 * MIB), None);
+    assert_eq!(pool.len(), 1);
+    pool.push((64, 64));
+    assert_eq!(take_scratch(&mut pool, 60), None);
+    assert_eq!(take_scratch(&mut pool, 64), Some(64));
 }

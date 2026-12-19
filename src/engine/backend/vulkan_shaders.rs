@@ -7947,6 +7947,7 @@ pub fn shader_source_mmq_wide_bytes_toks(ggml_type: u32, rows: u32, toks: u32) -
         GGML_TYPE_IQ4_XS => (136, 256),
         GGML_TYPE_IQ3_S => (110, 256),
         GGML_TYPE_IQ2_S => (82, 256),
+        GGML_TYPE_MXFP4 => (17, 32),
         t => panic!("no byte-unpacked integer-dot kernel for ggml type {t}"),
     };
     // `Q2_K`, `Q3_K` and `IQ2_S` scale each *sixteen* values, so a sub-block
@@ -7955,8 +7956,9 @@ pub fn shader_source_mmq_wide_bytes_toks(ggml_type: u32, rows: u32, toks: u32) -
     let halves = matches!(ggml_type, GGML_TYPE_Q2_K | GGML_TYPE_Q3_K | GGML_TYPE_IQ2_S);
     let row_words: u32 = if halves { 13 } else { 11 };
     // Whether a block can start two bytes into a word: only when its size
-    // is not a multiple of four.
-    let may_shift = !block_bytes.is_multiple_of(4);
+    // is not a multiple of four. `MXFP4`'s 17 bytes start at any of a word's
+    // four, so its staging shifts by the block's own offset instead.
+    let may_shift = !block_bytes.is_multiple_of(4) && ggml_type != GGML_TYPE_MXFP4;
 
     // WGSL for "the four block bytes at `off`" and "the half-word at
     // `off`" under a given parity, with `w0` the block's first (possibly
@@ -8030,6 +8032,26 @@ pub fn shader_source_mmq_wide_bytes_toks(ggml_type: u32, rows: u32, toks: u32) -
                         half_at(2, parity)
                     );
                 }
+            }
+            GGML_TYPE_MXFP4 => {
+                // The exponent byte at 0, sixteen bytes of nibbles at 1.
+                o += "            let scale = (weights[w0] >> (8u * (byte0 & 3u))) & 0xFFu;
+            let w1 = (byte0 + 1u) / 4u;
+            let sh = 8u * ((byte0 + 1u) & 3u);
+";
+                for i in 0..4u32 {
+                    o += &format!(
+                        "            let q{i} = (weights[w1 + {i}u] >> sh) | ((weights[w1 + {}u] << 1u) << (31u - sh));
+            u{i} = mxfp4_bytes(q{i} & 0x0F0F0F0Fu);
+            u{} = mxfp4_bytes((q{i} >> 4u) & 0x0F0F0F0Fu);
+",
+                        i + 1,
+                        i + 4
+                    );
+                }
+                o += "            sa = mxfp4_scale(scale);
+            sb = 0.0;
+";
             }
             GGML_TYPE_Q5_0 | GGML_TYPE_Q5_1 => {
                 let (qh, qs) = if ggml_type == GGML_TYPE_Q5_0 {
@@ -8294,6 +8316,24 @@ fn iq4nl_byte(i: u32) -> u32 {{
 fn iq4nl_bytes(n: u32) -> u32 {{
     return iq4nl_byte(n & 0xFu) | (iq4nl_byte((n >> 8u) & 0xFu) << 8u)
         | (iq4nl_byte((n >> 16u) & 0xFu) << 16u) | (iq4nl_byte((n >> 24u) & 0xFu) << 24u);
+}}
+// `mxfp4_scale` as the decode kernels have it.
+fn mxfp4_scale(e: u32) -> f32 {{
+    if (e < 2u) {{
+        return bitcast<f32>(0x00200000u << e);
+    }}
+    return bitcast<f32>((e - 1u) << 23u);
+}}
+// Each nibble of `n` to its signed `KVALUES_MXFP4` entry: the low three bits
+// are the magnitude, the steps past 4 widened (`5 -> 6`, `6 -> 8`,
+// `7 -> 12`), the top bit the sign. Subtracting from `0x80` per byte borrows
+// nothing from the next one.
+fn mxfp4_bytes(n: u32) -> u32 {{
+    let a = (n >> 2u) & n & 0x01010101u;
+    let b = (n >> 2u) & (n >> 1u) & 0x01010101u;
+    let mag = (n & 0x07070707u) + a + ((b + (a & b)) << 1u);
+    let neg = ((n >> 3u) & 0x01010101u) * 0xFFu;
+    return (0x80808080u + (mag & ~neg) - (mag & neg)) ^ 0x80808080u;
 }}
 // A lattice word's four (small, positive) bytes, each negated where its
 // bit of the four-bit `signs` is set: two's complement per byte lane,
@@ -8610,6 +8650,7 @@ pub fn mmq_wide_bytes_types() -> &'static [u32] {
         GGML_TYPE_IQ4_XS,
         GGML_TYPE_IQ3_S,
         GGML_TYPE_IQ2_S,
+        GGML_TYPE_MXFP4,
     ]
 }
 
@@ -11396,6 +11437,305 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     )
 }
 
+/// The uniform of the residual-stream kernels: widths, then up to four
+/// streams' weights and their mix, a row a destination stream.
+const STREAM_META: &str = r#"
+struct StreamMeta {
+    n_embd: u32,
+    n_stream: u32,
+    two_inputs: u32,
+    eps: f32,
+    weights: vec4<f32>,
+    mix: array<vec4<f32>, 4>,
+}
+"#;
+
+/// `y = rmsnorm(Σₛ weights[s] · streams[s]) * norm` — a sub-layer's read of
+/// the residual streams (`[n_stream, n_embd]`), one workgroup for the row.
+pub fn shader_source_stream_read() -> String {
+    format!(
+        r#"{STREAM_META}
+@group(0) @binding(0) var<storage, read> streams: array<f32>;
+@group(0) @binding(1) var<storage, read> norm: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> sm: StreamMeta;
+
+var<workgroup> partial: array<f32, 256>;
+
+fn collapsed(e: u32) -> f32 {{
+    var v: f32 = 0.0;
+    for (var s: u32 = 0u; s < sm.n_stream; s = s + 1u) {{
+        v = v + sm.weights[s] * streams[s * sm.n_embd + e];
+    }}
+    return v;
+}}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) lane: u32) {{
+    var sum: f32 = 0.0;
+    for (var e: u32 = lane; e < sm.n_embd; e = e + 256u) {{
+        let v = collapsed(e);
+        sum = sum + v * v;
+    }}
+    partial[lane] = sum;
+    // A tree over the lanes: each round adds the sum a stride away.
+    for (var stride: u32 = 128u; stride > 0u; stride = stride / 2u) {{
+        workgroupBarrier();
+        if (lane < stride) {{
+            partial[lane] = partial[lane] + partial[lane + stride];
+        }}
+    }}
+    workgroupBarrier();
+    let scale = 1.0 / sqrt(partial[0] / f32(sm.n_embd) + sm.eps);
+    for (var e: u32 = lane; e < sm.n_embd; e = e + 256u) {{
+        y[e] = collapsed(e) * scale * norm[e];
+    }}
+}}
+"#
+    )
+}
+
+/// `streams[i] = Σₖ mix[i][k] · streams[k] + weights[i] · (a + b)`, in place
+/// — a sub-layer's write back into the residual streams; `b` only where
+/// `two_inputs` is set.
+pub fn shader_source_stream_write() -> String {
+    format!(
+        r#"{STREAM_META}
+@group(0) @binding(0) var<storage, read> a: array<f32>;
+@group(0) @binding(1) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> streams: array<f32>;
+@group(0) @binding(3) var<uniform> sm: StreamMeta;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let e = gid.x;
+    if (e >= sm.n_embd) {{
+        return;
+    }}
+    var update = a[e];
+    if (sm.two_inputs == 1u) {{
+        update = update + b[e];
+    }}
+    var old = vec4<f32>(0.0);
+    for (var s: u32 = 0u; s < sm.n_stream; s = s + 1u) {{
+        old[s] = streams[s * sm.n_embd + e];
+    }}
+    for (var s: u32 = 0u; s < sm.n_stream; s = s + 1u) {{
+        streams[s * sm.n_embd + e] = dot(sm.mix[s], old) + sm.weights[s] * update;
+    }}
+}}
+"#
+    )
+}
+
+/// `y = relu(c · tanh(x / c))²` over `em.len` values, `c` in `em.extra`.
+pub fn shader_source_clamped_relu_squared() -> String {
+    format!(
+        r#"{ELEM_META}
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> unused: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> em: ElemMeta;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let e = gid.x;
+    if (e >= em.len) {{
+        return;
+    }}
+    // `tanh` is 1 to the last bit well inside 10, and some drivers expand
+    // it through `exp`, which overflows further out.
+    let v = em.extra * tanh(clamp(x[e] / em.extra, 0.0, 10.0));
+    y[e] = v * v;
+}}
+"#
+    )
+}
+
+/// A gated product's causal convolution and its SiLU: channel `i`'s window
+/// `[history | proj[i]]` against its kernel, the history (at `conv_off`)
+/// shifted by one, the result at `inputs_off` — both offsets into the state
+/// mirror's scratch, in floats.
+pub fn shader_source_gated_product_conv(
+    channels: u32,
+    d_conv: u32,
+    conv_off: u32,
+    inputs_off: u32,
+) -> String {
+    format!(
+        r#"{ELEM_META}
+@group(0) @binding(0) var<storage, read> proj: array<f32>;
+@group(0) @binding(1) var<storage, read> consts: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> em: ElemMeta;
+
+const CC: u32 = {channels}u;
+const DC: u32 = {d_conv}u;
+const HW: u32 = DC - 1u;
+const HIST: u32 = {conv_off}u;
+const INP: u32 = {inputs_off}u;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let i = gid.x;
+    if (i >= CC) {{
+        return;
+    }}
+    let x = proj[i];
+    var sum: f32 = x * consts[i * DC + HW];
+    for (var t: u32 = 0u; t < HW; t = t + 1u) {{
+        let h = y[HIST + i * HW + t];
+        sum = sum + h * consts[i * DC + t];
+        if (t > 0u) {{
+            y[HIST + i * HW + t - 1u] = h;
+        }}
+    }}
+    if (HW > 0u) {{
+        y[HIST + i * HW + HW - 1u] = x;
+    }}
+    y[INP + i] = sum / (1.0 + exp(-sum));
+}}
+"#
+    )
+}
+
+/// One token of a gated product of `steps` Householder sub-steps: a
+/// workgroup a head, a lane a value channel `j`, whose state row `S[j]` is
+/// the `key` wide.
+///
+/// Each sub-step is `S ← S + β(v − S·k̂) ⊗ k̂` over the state the one before
+/// left, the first after a decay. A lane's own row only ever gains multiples
+/// of the keys, so every product it needs of an *updated* row follows from
+/// the stored row's products with the keys and the query and from the
+/// vectors' products with each other (`gram`). The state is therefore read
+/// once and written once a token, however many sub-steps there are.
+///
+/// `proj` is `[q | k | v | gate | beta | alpha]`, of which the first three
+/// are read convolved from the scratch at `em.len`; `consts` is
+/// `[conv kernel | dt_bias | a | norm]`. The output, gated and normed per
+/// head, goes behind the states.
+pub fn shader_source_gated_product_step(
+    n_head: u32,
+    key: u32,
+    value: u32,
+    steps: u32,
+    d_conv: u32,
+) -> String {
+    use std::fmt::Write as _;
+    let vectors = steps + 1;
+    let channels = n_head * (key + steps * (key + value));
+    let each = |f: &dyn Fn(u32) -> String| -> String { (0..vectors).map(f).collect() };
+    // Vector `s` is sub-step `s`'s key; the last is the query.
+    let load = each(&|s| {
+        let at = if s == steps {
+            "h * DK".to_string()
+        } else {
+            format!("(NH + {s}u * NH + h) * DK")
+        };
+        format!("        kq[{s}u * DK + t] = y[em.len + {at} + t];\n")
+    });
+    let declare = each(&|s| format!("    var d{s}: f32 = 0.0;\n"));
+    let accumulate = each(&|s| format!("        d{s} = d{s} + row * kq[{s}u * DK + t];\n"));
+    let mut solve = String::new();
+    for s in 0..vectors {
+        // Row `S[j]` after sub-steps `0..s`, against vector `s`, unscaled.
+        let mut product = format!("decay * d{s}");
+        for u in 0..s {
+            let _ = write!(product, " + c{u} * gram[{}u]", s * vectors + u);
+        }
+        let _ = writeln!(
+            solve,
+            "    let n{s} = inverseSqrt(gram[{}u] + em.out_scale);\n    let p{s} = ({product}) * n{s};",
+            s * vectors + s
+        );
+        if s < steps {
+            let _ = writeln!(
+                solve,
+                "    let v{s} = y[em.len + VALUES + ({s}u * NH + h) * DV + j];\n    \
+                 let b{s} = 1.0 / (1.0 + exp(-proj[BETA + {s}u * NH + h]));\n    \
+                 let c{s} = b{s} * (v{s} - p{s}) * n{s};"
+            );
+        }
+    }
+    let update: String = (0..steps)
+        .map(|s| format!(" + c{s} * kq[{s}u * DK + t]"))
+        .collect();
+    format!(
+        r#"{ELEM_META}
+@group(0) @binding(0) var<storage, read> proj: array<f32>;
+@group(0) @binding(1) var<storage, read> consts: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> em: ElemMeta;
+
+const NH: u32 = {n_head}u;
+const DK: u32 = {key}u;
+const DV: u32 = {value}u;
+const VECTORS: u32 = {vectors}u;
+const CC: u32 = {channels}u;
+const VALUES: u32 = {vectors}u * NH * DK;
+const GATE: u32 = CC;
+const BETA: u32 = CC + NH * DV;
+const ALPHA: u32 = CC + NH * DV + {steps}u * NH;
+const C_DT: u32 = CC * {d_conv}u;
+const C_A: u32 = C_DT + NH;
+const C_NORM: u32 = C_A + NH;
+const TAIL: u32 = NH * DV * DK;
+
+var<workgroup> kq: array<f32, {kq}>;
+var<workgroup> gram: array<f32, {pairs}>;
+var<workgroup> out: array<f32, {value}>;
+
+fn softplus(x: f32) -> f32 {{
+    return select(log(1.0 + exp(min(x, 20.0))), x, x > 20.0);
+}}
+
+@compute @workgroup_size({value})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_index) j: u32,
+) {{
+    let h = wid.x;
+    for (var t: u32 = j; t < DK; t = t + DV) {{
+{load}    }}
+    workgroupBarrier();
+    for (var p: u32 = j; p < VECTORS * VECTORS; p = p + DV) {{
+        let a = p / VECTORS;
+        let b = p % VECTORS;
+        if (b <= a) {{
+            var sum: f32 = 0.0;
+            for (var t: u32 = 0u; t < DK; t = t + 1u) {{
+                sum = sum + kq[a * DK + t] * kq[b * DK + t];
+            }}
+            gram[p] = sum;
+        }}
+    }}
+    workgroupBarrier();
+
+    let base = (h * DV + j) * DK;
+{declare}    for (var t: u32 = 0u; t < DK; t = t + 1u) {{
+        let row = y[base + t];
+{accumulate}    }}
+    let decay = exp(softplus(proj[ALPHA + h] + consts[C_DT + h]) * consts[C_A + h]);
+{solve}    for (var t: u32 = 0u; t < DK; t = t + 1u) {{
+        y[base + t] = decay * y[base + t]{update};
+    }}
+
+    let g = proj[GATE + h * DV + j];
+    out[j] = p{steps} * {scale:?} * (g / (1.0 + exp(-g)));
+    workgroupBarrier();
+    var sum: f32 = 0.0;
+    for (var i: u32 = 0u; i < DV; i = i + 1u) {{
+        sum = sum + out[i] * out[i];
+    }}
+    y[TAIL + h * DV + j] = out[j] / sqrt(sum / f32(DV) + em.extra) * consts[C_NORM + h * DV + j];
+}}
+"#,
+        kq = vectors * key,
+        pairs = vectors * vectors,
+        scale = 1.0 / (key as f32).sqrt(),
+    )
+}
+
 /// The declarations [`shader_source_recurrent_prep_rows`] and
 /// [`shader_source_recurrent_conv_history_rows`] share, and `x_at(i, m)`:
 /// channel `i`'s conv input at token `m` of the pass, a negative `m` read
@@ -12139,13 +12479,20 @@ fn main(
         if (i >= em.len) {
             break;
         }
-        let v = max(x[i], 0.0);
+        var v = max(x[i], 0.0);
+        if (em.extra > 0.0) {
+            // `tanh` is 1 to the last bit well inside 10, and some drivers
+            // expand it through `exp`, which overflows further out.
+            v = em.extra * tanh(min(v / em.extra, 10.0));
+        }
         y[i] = v * v;
         i = i + stride;
     }
 }
 "#;
 
+/// `y = relu(x)²` over `em.len` values; with `c` in `em.extra` above zero,
+/// `y = relu(c · tanh(x / c))²`.
 pub fn shader_source_relu_squared() -> String {
     format!("{ELEM_META}\n{RELU_SQUARED_SHADER_BODY}")
 }

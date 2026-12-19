@@ -399,6 +399,11 @@ it arrives as `delta.reasoning_content` chunks, which come before the
 nothing" stay distinguishable, and a client that does not know the field
 ignores it and sees the answer alone.
 
+An assistant message sent back with its `reasoning_content` hands it to the
+chat template, which replays it where the model's format keeps earlier
+reasoning in the conversation. Without the field the turn renders as its
+answer and tool calls alone.
+
 This covers every format that *names* a reasoning body: a
 `<think>`…`</think>` span, gemma-4's `thought` channel, a message addressed
 `to=self`, a body opened with `<|content_thinking|>`. Thinking never passes through the tool-call splitter
@@ -606,7 +611,7 @@ recognised:
 | Qwen / Hermes | `<tool_call>{"name": …, "arguments": {…}}</tool_call>` |
 | GLM, Ling 3.0 | `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>…</tool_call>` (Ling spells all six delimiters as special tokens) |
 | Nemotron | `<tool_call><function=NAME><parameter=k>v</parameter>…</function></tool_call>` |
-| Mistral | `[TOOL_CALLS][{"name": …, "arguments": {…}}]` |
+| Mistral | `[TOOL_CALLS][{"name": …, "arguments": {…}}]`, or `[TOOL_CALLS]NAME[ARGS]{…}` once per call |
 | Muse-Glimmer, Muse-Spark, DeepSeek-V4 | an `<…invoke name="NAME">` block of `<…parameter name="k">v</…>` elements, in each model's own tag namespace |
 
 gemma-4's string values are delimited by its own `<|"|>` token, not by a
@@ -2622,10 +2627,13 @@ storage the server is serving with.
 
 #### `POST /apply-template`
 
-`{"messages": [...], "tools": [...]}` in, `{"prompt": "…"}` out: exactly the
-string `/v1/chat/completions` would build from those messages and tool
-definitions (`tools` is optional, and an empty list is none) and hand to the
-model, including a `review`-role server's reasoning-suppression prefill.
+`{"messages": [...], "tools": [...], "reasoning_effort": "low"}` in,
+`{"prompt": "…"}` out: exactly the string `/v1/chat/completions` would
+build from those messages, tool definitions and effort (`tools` and
+`reasoning_effort` are optional, and an empty tool list is none) and hand
+to the model, including the reasoning-suppression prefill of a
+`review`-role server or of `reasoning_effort: "none"`. An effort outside
+the chat endpoint's list is a `400`.
 `/tokenize` on the result counts what a request's tools cost in tokens. Nothing is
 generated. `501` when the model carries no `tokenizer.chat_template`.
 

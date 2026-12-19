@@ -313,6 +313,15 @@ impl Backend for MultiDeviceBackend {
         self.devices[0].take_scratch(len)
     }
 
+    fn runs_on_host(&self, w: &QuantMatrix, n_tokens: usize) -> bool {
+        self.backend_for(w).is_host()
+            && !self.streams(&MatmulOp {
+                x: &[],
+                n_tokens,
+                w,
+            })
+    }
+
     fn split_device(&self, index: usize) -> Option<&dyn Backend> {
         self.devices.get(index).map(|device| device.as_ref())
     }
@@ -324,6 +333,14 @@ impl Backend for MultiDeviceBackend {
     /// its fused kernels.
     fn as_wgpu(&self) -> Option<&VulkanBackend> {
         None
+    }
+
+    /// The streaming card, once the model has reserved a region on it
+    /// (`arch::reserve_expert_region`): without one, a split model's routed
+    /// experts run on the host.
+    fn expert_card(&self) -> Option<&VulkanBackend> {
+        self.streamer()
+            .filter(|card| card.stream_region_bytes() > 0)
     }
 
     /// The device holding this layer, so a per-layer fused chain runs on
@@ -428,6 +445,17 @@ mod tests {
         assert_eq!(multi.matmul(&[0.0; 3], 1, &matrix(1))[0], 1.0);
         assert_eq!(zero.calls.lock().unwrap().len(), 1);
         assert_eq!(one.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_host_layer_of_a_split_model_is_on_the_host() {
+        let backend = MultiDeviceBackend::new(vec![
+            Recording::new(0.0),
+            Arc::new(crate::engine::backend::CpuBackend),
+        ]);
+        assert!(!backend.is_host());
+        assert!(!backend.runs_on_host(&matrix(0), 1));
+        assert!(backend.runs_on_host(&matrix(1), 1));
     }
 
     /// The decode entry point must not collapse into `matmul` on the way

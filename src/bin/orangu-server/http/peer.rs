@@ -86,7 +86,8 @@ impl PeerEvent {
             StreamEvent::Error(text) => Self::Error(text),
             StreamEvent::PromptProgress { .. }
             | StreamEvent::Timings(_)
-            | StreamEvent::Logprob(_) => return None,
+            | StreamEvent::Logprob(_)
+            | StreamEvent::ReasoningLogprob(_) => return None,
         })
     }
 

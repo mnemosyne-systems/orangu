@@ -321,8 +321,16 @@ impl Backend for DecodeKernels<'_> {
         self.inner.is_host()
     }
 
+    fn runs_on_host(&self, w: &QuantMatrix, n_tokens: usize) -> bool {
+        self.inner.runs_on_host(w, n_tokens)
+    }
+
     fn as_wgpu(&self) -> Option<&VulkanBackend> {
         self.inner.as_wgpu()
+    }
+
+    fn expert_card(&self) -> Option<&VulkanBackend> {
+        self.inner.expert_card()
     }
 
     fn is_cpu(&self) -> bool {
@@ -1059,8 +1067,23 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// Whether a projection of `w` over `n_tokens` rows is computed by the
+    /// host. [`Self::is_host`] for one backend; a split model answers for the
+    /// device `w` was placed on.
+    fn runs_on_host(&self, _w: &QuantMatrix, _n_tokens: usize) -> bool {
+        self.is_host()
+    }
+
     fn as_wgpu(&self) -> Option<&VulkanBackend> {
         None
+    }
+
+    /// The card a wide pass's routed experts run on, their rows streamed to
+    /// it: this device, or the first card of a split model that reserved a
+    /// streaming region there, whichever device the layer is on. `None`
+    /// where there is no such card.
+    fn expert_card(&self) -> Option<&VulkanBackend> {
+        self.as_wgpu()
     }
 
     /// Whether this is the CPU backend — for a caller with a CPU-only fast

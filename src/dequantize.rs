@@ -542,7 +542,9 @@ pub fn dequantize(ggml_type: u32, bytes: &[u8], element_count: usize) -> Result<
     Ok(out)
 }
 
-fn e8m0_to_fp32_half(x: u8) -> f32 {
+/// An E8M0 exponent as `2^(x - 128)`: half its value, the factor the
+/// doubled [`KVALUES_MXFP4`] codebook needs.
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
     let bits = if x < 2 {
         0x0020_0000u32 << x
     } else {

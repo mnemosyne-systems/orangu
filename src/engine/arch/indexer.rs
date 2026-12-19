@@ -398,6 +398,23 @@ impl Indexer {
         t: usize,
         pos: usize,
     ) -> Vec<usize> {
+        self.select_from(shape, cache, inputs, t, pos, 0)
+    }
+
+    /// [`Self::select`] over the positions from `first_pos` on: what lies
+    /// below is neither chosen nor counted against the budget. Single
+    /// positions only — a pool may straddle `first_pos`, so an indexer with
+    /// one takes `first_pos` 0.
+    pub fn select_from(
+        &self,
+        shape: &IndexerShape,
+        cache: &mut KvCache,
+        inputs: &IndexerInputs,
+        t: usize,
+        pos: usize,
+        first_pos: usize,
+    ) -> Vec<usize> {
+        debug_assert!(first_pos == 0 || self.pool.is_none());
         let dim = shape.head_size;
         let key = &inputs.keys[t * dim..(t + 1) * dim];
         let value = match &self.pool {
@@ -414,11 +431,13 @@ impl Indexer {
             // positions than the indexer is allowed to keep: below that its
             // top-k is every visible position, and the mask it produces is
             // the causal mask upstream adds back anyway.
-            if pos < shape.top_k {
-                return (0..=pos).collect();
+            if pos - first_pos < shape.top_k {
+                return (first_pos..=pos).collect();
             }
-            let scores = self.scores(&cache.layers[self.cache_slot], shape, q, weights, pos + 1);
-            let mut chosen = top_k_indices(&scores, shape.top_k);
+            let mut scores =
+                self.scores(&cache.layers[self.cache_slot], shape, q, weights, pos + 1);
+            let mut chosen = top_k_indices(&scores.split_off(first_pos), shape.top_k);
+            chosen.iter_mut().for_each(|p| *p += first_pos);
             chosen.sort_unstable();
             return chosen;
         };

@@ -311,6 +311,15 @@ impl GgufFile {
             for _ in 0..n_dims {
                 dims.push(reader.read_u64()?);
             }
+            // Some writers pad every tensor to four dimensions
+            // (`[3072, 262144, 1, 1]`). Past two, trailing ones are dropped
+            // the way `ggml_n_dims` counts them, so such a file reads like
+            // every other; a one- or two-entry list is kept as written.
+            if dims.len() > 2 {
+                while dims.len() > 1 && dims.last() == Some(&1) {
+                    dims.pop();
+                }
+            }
             let ggml_type = reader.read_u32()?;
             let offset = reader.read_u64()?;
             tensors.push(TensorInfo {
@@ -1177,6 +1186,25 @@ mod tests {
         assert_eq!(values.len(), 32);
         for (value, q) in values.iter().zip(&quantized) {
             assert_eq!(*value, *q as f32 * 0.25);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tensor padded to four dimensions reads with its trailing ones
+    /// dropped; a two-entry `[k, 1]` is kept as written.
+    #[test]
+    fn padded_dims_read_as_their_ggml_rank() {
+        let dir = std::env::temp_dir().join(format!("orangu-gguf-dims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let data = vec![0u8; 4 * 6];
+        for (dims, want) in [
+            (vec![2u64, 3, 1, 1], vec![2u64, 3]),
+            (vec![6, 1, 1, 1], vec![6]),
+            (vec![6, 1], vec![6, 1]),
+        ] {
+            let path = write_gguf_with_tensor(&dir, "t", &dims, 0, &data);
+            let gguf = GgufFile::open(&path).expect("open");
+            assert_eq!(gguf.tensors[0].dims, want, "{dims:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

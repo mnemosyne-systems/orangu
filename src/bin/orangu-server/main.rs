@@ -1896,6 +1896,40 @@ fn prepare(args: Args) -> Result<Prepared> {
             worth
         }
     });
+    // A language model's layers face the same question under the same
+    // mode: a device sharing the host's memory, or a slow one, can lose to
+    // the cores at the width a decode runs at, and then its layers only add
+    // a boundary to every token. Timed on the model's own largest layer
+    // linear, from a separate mapping as above.
+    let layer_probe = (encoder_probe.is_none() && matches!(split_mode, SplitMode::Cpu))
+        .then(|| weights_source.load().ok())
+        .flatten()
+        .and_then(|weights| {
+            let name = largest_layer_linear(&weights)?;
+            let w = weights.matrix(&name).ok()?;
+            Some((weights, name, w))
+        });
+    let layer_worth_layers = layer_probe.as_ref().map(|(_, tensor, w)| {
+        move |name: &str, device: &dyn Backend| -> bool {
+            let (on_device, on_cpu) = time_linear_best(w, device, 1);
+            let worth = on_device < on_cpu;
+            log::info!(
+                "orangu-server: [split] {tensor} x 1 token: {name} {:.2} ms, cpu {:.2} ms — {}",
+                on_device.as_secs_f64() * 1e3,
+                on_cpu.as_secs_f64() * 1e3,
+                if worth {
+                    "layers may go there"
+                } else {
+                    "no layers there, the CPU takes them"
+                }
+            );
+            worth
+        }
+    });
+    let worth_layers: Option<&WorthLayers<'_>> = encoder_worth_layers
+        .as_ref()
+        .map(|f| f as &WorthLayers<'_>)
+        .or(layer_worth_layers.as_ref().map(|f| f as &WorthLayers<'_>));
     let (backend, backend_label, split) = apply_device_split(
         backend,
         backend_label,
@@ -1908,7 +1942,7 @@ fn prepare(args: Args) -> Result<Prepared> {
                 .map(|(_, kv)| kv + kv_pool_scratch_reserve_bytes()),
             transformer_reserve_bytes,
         ),
-        encoder_worth_layers.as_ref().map(|f| f as &WorthLayers<'_>),
+        worth_layers,
     )?;
     // A model with layers on the host is never prefilled narrower than the
     // width at which those layers stream to the card — see `CHUNK_FLOOR`.
@@ -3329,8 +3363,11 @@ fn prepare(args: Args) -> Result<Prepared> {
                 supports_multi_position_with_states(model.as_ref(), &architecture)?;
                 // A head in the model's own file came with the model rather
                 // than being put beside it, so it has to earn its place,
-                // unless a draft length was asked for.
-                if matches!(source, HeadSource::Within) && !draft_tokens_set(&conf) {
+                // unless a draft length was asked for. So does one whose
+                // model's verify costs far more than a step.
+                if (matches!(source, HeadSource::Within) || head.head.drafts_by_confidence())
+                    && !draft_tokens_set(&conf)
+                {
                     let longest = head.tokens;
                     // Kept per model, device and build like the kernel
                     // choices: the probe runs a dozen passes over the whole
@@ -4467,6 +4504,19 @@ fn mtp_head_path(source: &ModelSource) -> Option<PathBuf> {
         sibling_snapshot_dirs(path)
             .into_iter()
             .map(|d| d.join("MTP")),
+    );
+    // Or in the snapshot root itself — only where that is what the directory
+    // is: in a folder of unrelated models a head may be another one's.
+    candidates.extend(
+        [Some(dir), dir.parent()]
+            .into_iter()
+            .flatten()
+            .filter(|d| {
+                d.parent()
+                    .and_then(|up| up.file_name())
+                    .is_some_and(|name| name == "snapshots")
+            })
+            .map(Path::to_path_buf),
     );
     let mut heads: Vec<PathBuf> = candidates
         .iter()
@@ -8352,6 +8402,43 @@ fn choose_image_device(
 
 /// Whether a device, by name, should be given layers at all.
 type WorthLayers<'a> = dyn Fn(&str, &dyn Backend) -> bool + 'a;
+
+/// The largest two-dimensional weight inside a numbered layer, by bytes —
+/// what a split probe times as one layer's representative linear. Stacked
+/// expert tensors are not matrices and are skipped.
+fn largest_layer_linear(weights: &LoadedModel) -> Option<String> {
+    weights
+        .resident_tensor_sizes()
+        .filter(|(name, _)| name.starts_with("blk."))
+        .filter(|(name, _)| weights.matrix(name).is_ok())
+        .max_by_key(|&(_, bytes)| bytes)
+        .map(|(name, _)| name.to_string())
+}
+
+/// `w` over `n_tokens` rows on `device` and on the CPU: `(device, cpu)`,
+/// each the fastest of five runs after one untimed one.
+fn time_linear_best(
+    w: &engine::loader::QuantMatrix,
+    device: &dyn Backend,
+    n_tokens: usize,
+) -> (std::time::Duration, std::time::Duration) {
+    let x: Vec<f32> = (0..n_tokens * w.in_dim)
+        .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.031)
+        .collect();
+    let time = |backend: &dyn Backend| {
+        let op = engine::backend::MatmulOp { x: &x, n_tokens, w };
+        let _ = backend.matmul_batch(std::slice::from_ref(&op));
+        (0..5)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let _ = backend.matmul_batch(std::slice::from_ref(&op));
+                started.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    (time(device), time(&CpuBackend))
+}
 
 fn apply_device_split(
     backend: Arc<dyn Backend>,

@@ -75,6 +75,11 @@ pub struct ChatMessage {
     /// message, so both are carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Assistant messages: the turn's chain of thought, as a client sends
+    /// back what a reply reported apart from its answer. A template that
+    /// replays earlier reasoning reads it; absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
@@ -109,6 +114,8 @@ struct ChatMessageWire {
     tool_call_id: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
 impl From<ChatMessageWire> for ChatMessage {
@@ -159,6 +166,7 @@ impl From<ChatMessageWire> for ChatMessage {
             tool_calls: wire.tool_calls,
             tool_call_id: wire.tool_call_id,
             name: wire.name,
+            reasoning_content: wire.reasoning_content.filter(|r| !r.is_empty()),
         }
     }
 }
@@ -544,6 +552,12 @@ impl ChatTemplate {
         // an error this server surfaces as a 400.
         if let Some(reasoning_effort) = reasoning.effort {
             ctx.insert("reasoning_effort", minijinja::Value::from(reasoning_effort));
+            // `Muse-Glimmer-30B`'s template reads the same level under this
+            // name.
+            ctx.insert(
+                "reasoning_strength",
+                minijinja::Value::from(reasoning_effort),
+            );
         }
         if let Some(tools) = tools {
             ctx.insert(
@@ -588,9 +602,10 @@ fn nine_char_id(id: &str) -> String {
 /// anything visible at load. Registering it here is purely additive —
 /// there is no existing behavior to change.
 ///
-/// The defaults are `transformers`', not Python's: `ensure_ascii` defaults
-/// to **false** and the separators to the compact `(',', ':')`, which is
-/// what every chat template written against `transformers` assumes.
+/// `ensure_ascii` defaults to **false**, as `transformers` sets it; the
+/// separators default to Python's `(', ', ': ')`, which is what a template
+/// that passes none was trained against (a `[MODEL_SETTINGS]` block or a
+/// tool declaration renders with a space after each colon and comma).
 /// Object keys keep the order the template produced them in (Python's
 /// behavior); `sort_keys` is accepted and rejected rather than ignored,
 /// since silently leaving keys unsorted would be a difference nothing
@@ -641,7 +656,7 @@ fn tojson(
             value.serialize(&mut ser)
         }
         None => {
-            let (item, key) = separators.unwrap_or_else(|| (",".to_string(), ":".to_string()));
+            let (item, key) = separators.unwrap_or_else(|| (", ".to_string(), ": ".to_string()));
             let mut ser =
                 serde_json::Serializer::with_formatter(&mut buf, PythonSeparators { item, key });
             value.serialize(&mut ser)
@@ -1173,6 +1188,29 @@ mod tests {
     }
 
     #[test]
+    fn a_template_replays_the_reasoning_a_client_sends_back() {
+        let template = ChatTemplate::new(
+            "{% for m in messages %}{% if m.reasoning_content %}[THINK]{{ m.reasoning_content }}\
+             [/THINK]{% endif %}{{ m.content }}{% endfor %}"
+                .to_string(),
+        );
+        for (sent, want) in [
+            (serde_json::json!("why"), "[THINK]why[/THINK]yes"),
+            (serde_json::json!(""), "yes"),
+            (serde_json::Value::Null, "yes"),
+        ] {
+            let message: ChatMessage = serde_json::from_value(serde_json::json!({
+                "role": "assistant", "content": "yes", "reasoning_content": sent,
+            }))
+            .unwrap();
+            let out = template
+                .render(&[message], false, "", "", Reasoning::default())
+                .unwrap();
+            assert_eq!(out, want);
+        }
+    }
+
+    #[test]
     fn a_template_reads_text_arguments_as_a_mapping() {
         let template = ChatTemplate::new(
             "{% for m in messages %}{% if m.tool_calls %}{% for c in m.tool_calls %}\
@@ -1189,7 +1227,7 @@ mod tests {
                 Reasoning::default(),
             )
             .unwrap();
-        assert_eq!(out, r#"path=a.rs;{"path":"a.rs"}"#);
+        assert_eq!(out, r#"path=a.rs;{"path": "a.rs"}"#);
         // Text that is not a JSON object stays text.
         let mut odd = a_called_tool("call-1-0");
         odd[1].tool_calls = Some(serde_json::json!([{
@@ -1501,6 +1539,37 @@ mod tests {
         assert_eq!(without, "NONE");
     }
 
+    /// A tool declaration and a call's arguments reach the prompt with their
+    /// keys in the order the client wrote them, as a Python `dict` keeps
+    /// them, whether a template prints the object or walks it.
+    #[test]
+    fn a_template_keeps_the_order_of_json_keys() {
+        let template = ChatTemplate::new(
+            "{% for t in tools %}{{ t | tojson }}{% for k in t.function %}|{{ k }}{% endfor %}\
+             {% endfor %}{% for m in messages %}{% for c in m.tool_calls %}\
+             {% for k, v in c.function.arguments.items() %}/{{ k }}={{ v }}{% endfor %}\
+             {% endfor %}{% endfor %}"
+                .to_string(),
+        );
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "f", "description": "d", "arguments": {}}}
+        ]);
+        let mut call = ChatMessage::text("assistant", "");
+        call.tool_calls = Some(serde_json::json!([{
+            "id": "1", "type": "function",
+            "function": {"name": "f", "arguments": "{\"unit\": \"c\", \"city\": \"x\"}"},
+        }]));
+        let out = template
+            .render_with_tools(&[call], false, "", "", Reasoning::default(), Some(&tools))
+            .unwrap();
+        assert_eq!(
+            out,
+            "{\"type\": \"function\", \"function\": {\"name\": \"f\", \
+             \"description\": \"d\", \"arguments\": {}}}\
+             |name|description|arguments/unit=c/city=x"
+        );
+    }
+
     /// A template must be able to tell "no tools were offered" from "tools
     /// were offered", `is defined` included — the same distinction
     /// `enable_thinking` needs and for the same reason.
@@ -1625,6 +1694,28 @@ mod tests {
             .unwrap(),
             "low"
         );
+    }
+
+    /// `Muse-Glimmer-30B`'s template names the level `reasoning_strength`,
+    /// and writes its own `high` when that is undefined.
+    #[test]
+    fn the_effort_reaches_a_template_that_calls_it_strength() {
+        let tmpl = ChatTemplate::new(
+            "{%- set rs = reasoning_strength if reasoning_strength is defined \
+             and reasoning_strength else 'high' -%}\
+             {{- 'Reasoning strength: ' + rs + '.' -}}"
+                .to_string(),
+        );
+        let with = |effort| {
+            let reasoning = Reasoning {
+                enabled: None,
+                effort,
+                effort_is_default: false,
+            };
+            tmpl.render(&[], false, "", "", reasoning).unwrap()
+        };
+        assert_eq!(with(None), "Reasoning strength: high.");
+        assert_eq!(with(Some("low")), "Reasoning strength: low.");
     }
 
     /// A template that refuses this server's *default* level gets the
@@ -1782,13 +1873,13 @@ mod tests {
     }
 
     /// The default has to be `transformers`' default, not Python's or
-    /// Jinja2's: compact separators, no HTML escaping, and non-ASCII left
-    /// as itself. A template that passes no keyword arguments at all still
-    /// expects that.
+    /// Python's: `", "` and `": "` separators, no HTML escaping, and
+    /// non-ASCII left as itself. A template that passes no keyword
+    /// arguments at all expects that.
     #[test]
-    fn tojson_defaults_to_compact_unescaped_json() {
+    fn tojson_defaults_to_pythons_separators_unescaped() {
         let out = render_tojson("", serde_json::json!({"a": 1, "b": ["x", "<y>"]})).unwrap();
-        assert_eq!(out, r#"{"a":1,"b":["x","<y>"]}"#);
+        assert_eq!(out, r#"{"a": 1, "b": ["x", "<y>"]}"#);
         assert_eq!(
             render_tojson("", serde_json::json!("héllo")).unwrap(),
             r#""héllo""#

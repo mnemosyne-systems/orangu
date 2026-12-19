@@ -28,11 +28,6 @@ use anyhow::Result;
 
 use super::arch::{ModelForward, MtpHead};
 
-/// The share of drafted tokens assumed accepted, at each depth given the
-/// ones before it: what a head trained with its model gets on ordinary
-/// text. The probe's own tokens say nothing about it.
-const ACCEPTED: f64 = 0.8;
-
 /// How much faster than plain decoding drafting must come out to be used.
 const MARGIN: f64 = 1.05;
 
@@ -43,19 +38,20 @@ const ROUNDS: usize = 4;
 const CONTEXT: usize = 8;
 
 /// Tokens a verify of `len` drafted ones is expected to yield, the model's
-/// own included.
-fn expected(len: usize) -> f64 {
-    (0..=len).map(|d| ACCEPTED.powi(d as i32)).sum()
+/// own included, where each is accepted `accepted` of the time given the ones
+/// before it ([`MtpHead::expected_acceptance`]).
+fn expected(len: usize, accepted: f64) -> f64 {
+    (0..=len).map(|d| accepted.powi(d as i32)).sum()
 }
 
 /// The draft length with the most tokens a second, or `None` where a plain
 /// step of `step` beats them all. `passes` holds `(length, time of a draft
 /// and its verify)`.
-fn choose(step: Duration, passes: &[(usize, Duration)]) -> Option<usize> {
+fn choose(step: Duration, passes: &[(usize, Duration)], accepted: f64) -> Option<usize> {
     let rate = |tokens: f64, took: Duration| tokens / took.as_secs_f64().max(1e-9);
     let (len, best) = passes
         .iter()
-        .map(|&(len, took)| (len, rate(expected(len), took)))
+        .map(|&(len, took)| (len, rate(expected(len, accepted), took)))
         .max_by(|a, b| a.1.total_cmp(&b.1))?;
     (best > MARGIN * rate(1.0, step)).then_some(len)
 }
@@ -147,7 +143,7 @@ pub fn draft_length(
         && head_reads
             .as_ref()
             .is_none_or(super::probe_cache::ReadWatch::warm);
-    Ok((choose(step, &passes), warm))
+    Ok((choose(step, &passes, head.expected_acceptance()), warm))
 }
 
 #[cfg(test)]
@@ -158,13 +154,16 @@ mod tests {
     fn the_head_is_used_where_drafting_is_faster() {
         let ms = Duration::from_millis;
         // A verify that costs a step a row, and a head, never pays.
-        assert_eq!(choose(ms(20), &[(1, ms(45)), (2, ms(68))]), None);
+        assert_eq!(choose(ms(20), &[(1, ms(45)), (2, ms(68))], 0.8), None);
         // One that costs little more than a step does, the longer the better
         // while the rows stay cheap.
-        assert_eq!(choose(ms(20), &[(1, ms(24)), (2, ms(28))]), Some(2));
-        assert_eq!(choose(ms(20), &[(1, ms(24)), (2, ms(50))]), Some(1));
+        assert_eq!(choose(ms(20), &[(1, ms(24)), (2, ms(28))], 0.8), Some(2));
+        assert_eq!(choose(ms(20), &[(1, ms(24)), (2, ms(50))], 0.8), Some(1));
         // A tie is not worth a second way to decode.
-        assert_eq!(choose(ms(20), &[(1, ms(36))]), None);
-        assert_eq!(choose(ms(20), &[]), None);
+        assert_eq!(choose(ms(20), &[(1, ms(36))], 0.8), None);
+        assert_eq!(choose(ms(20), &[], 0.8), None);
+        // The same passes, under a head that guesses right less often.
+        assert_eq!(choose(ms(20), &[(1, ms(32))], 0.8), Some(1));
+        assert_eq!(choose(ms(20), &[(1, ms(32))], 0.6), None);
     }
 }
