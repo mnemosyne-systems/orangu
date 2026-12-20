@@ -43,6 +43,15 @@ _orangu_gguf_quantizations() {
     orangu-gguf --list-quantizations 2>/dev/null | awk '{print $1}'
 }
 
+# Keep each path as one candidate, without word splitting or glob expansion.
+_orangu_gguf_paths() {
+    local candidate
+    while IFS= read -r candidate; do
+        COMPREPLY+=("$candidate")
+    done
+    compopt -o filenames 2>/dev/null || true
+}
+
 _orangu_gguf() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -55,13 +64,14 @@ _orangu_gguf() {
             return 0
             ;;
         -m|--model)
-            COMPREPLY=( $(compgen -f -X '!*.gguf' -- "$cur") $(compgen -d -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_gguf_paths < <(
+                compgen -f -X '!*.gguf' -- "$cur"
+                compgen -d -- "$cur"
+            )
             return 0
             ;;
         -o|--output|--imatrix|--calibration|--imatrix-out|--flamegraph|--dump|--hash|--compare|--merge|--config|--perplexity|--kl|--text)
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_gguf_paths < <(compgen -f -- "$cur")
             return 0
             ;;
         -q|--quantization)
@@ -88,8 +98,12 @@ _orangu_gguf() {
         return 0
     fi
 
-    COMPREPLY=( $(compgen -f -X '!*.json' -- "$cur") $(compgen -f -X '!*.yaml' -- "$cur") $(compgen -f -X '!*.yml' -- "$cur") $(compgen -d -- "$cur") )
-    compopt -o filenames 2>/dev/null
+    _orangu_gguf_paths < <(
+        compgen -f -X '!*.json' -- "$cur"
+        compgen -f -X '!*.yaml' -- "$cur"
+        compgen -f -X '!*.yml' -- "$cur"
+        compgen -d -- "$cur"
+    )
 }
 
 complete -F _orangu_gguf orangu-gguf
@@ -329,3 +343,145 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
     }
 }
 "#;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::BASH;
+    use std::{fs, process::Command};
+
+    /// Exercise the shipped script in Bash, not a reimplementation of its matching.
+    fn complete(previous: &str, prefix: &str, files: &[&str], dirs: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for name in files {
+            fs::write(dir.path().join(name), []).unwrap();
+        }
+        for name in dirs {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let script = format!(
+            "{BASH}\n{}",
+            r#"
+COMP_WORDS=(orangu-gguf)
+if [[ -n "$1" ]]; then COMP_WORDS+=("$1"); fi
+COMP_WORDS+=("$2")
+COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+_orangu_gguf
+for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
+"#
+        );
+        let output = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &script,
+                "completion-test",
+                previous,
+                prefix,
+            ])
+            .env("LC_ALL", "C")
+            .env_remove("BASH_ENV")
+            .current_dir(dir.path())
+            .output()
+            .expect("Bash is required to test its completion script");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut matches: Vec<_> = output
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8(s.to_vec()).unwrap())
+            .collect();
+        matches.sort();
+        matches
+    }
+
+    #[test]
+    fn bash_keeps_spaces_tabs_and_backslashes_in_model_paths() {
+        for flag in ["-m", "--model"] {
+            for name in ["my model.gguf", "my\tmodel.gguf", "my\\model.gguf"] {
+                assert_eq!(complete(flag, "my", &[name, "my notes.txt"], &[]), [name]);
+            }
+            assert_eq!(complete(flag, "my", &[], &["my models"]), ["my models"]);
+        }
+    }
+
+    #[test]
+    fn bash_keeps_file_arguments_in_one_candidate() {
+        for flag in [
+            "-o",
+            "--output",
+            "--imatrix",
+            "--calibration",
+            "--imatrix-out",
+            "--flamegraph",
+            "--dump",
+            "--hash",
+            "--compare",
+            "--merge",
+            "--config",
+            "--perplexity",
+            "--kl",
+            "--text",
+        ] {
+            assert_eq!(
+                complete(flag, "my", &["my file.txt"], &[]),
+                ["my file.txt"],
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_keeps_manifest_paths_and_extension_filters() {
+        assert_eq!(
+            complete(
+                "",
+                "my",
+                &[
+                    "my a.json",
+                    "my b.yaml",
+                    "my c.yml",
+                    "my notes.txt",
+                    "my model.gguf"
+                ],
+                &["my manifests"]
+            ),
+            ["my a.json", "my b.yaml", "my c.yml", "my manifests"]
+        );
+    }
+
+    #[test]
+    fn bash_does_not_expand_wildcard_characters_in_candidates() {
+        for (flag, suffix) in [("-m", "gguf"), ("--output", "gguf"), ("", "yaml")] {
+            let literal = format!("weights[1].{suffix}");
+            let other = format!("weights1.{suffix}");
+            assert_eq!(
+                complete(flag, "weights[", &[&literal, &other], &[]),
+                [literal]
+            );
+        }
+    }
+
+    #[test]
+    fn bash_returns_no_candidates_when_nothing_matches() {
+        for flag in ["", "-m", "--output"] {
+            assert!(complete(flag, "missing", &["model.gguf"], &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn bash_still_completes_flags_and_fixed_values() {
+        assert_eq!(complete("", "--qua", &[], &[]), ["--quantization"]);
+        assert_eq!(complete("-a", "qwen", &[], &[]), ["qwen35moe", "qwen4exp"]);
+        assert_eq!(complete("--device", "c", &[], &[]), ["cpu"]);
+    }
+}
