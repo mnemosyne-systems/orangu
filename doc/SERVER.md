@@ -61,7 +61,7 @@ More in the manual's
 | Changing the loaded model | [Model management](manual/en/46-server.md#model-management) |
 | Deleting old chat sessions | [Session management](manual/en/46-server.md#session-management) |
 | Stopping the server | [Shutting it down](manual/en/46-server.md#shutting-it-down) |
-| Which architectures run, and how | [Scope](manual/en/46-server.md#scope) |
+| Which architectures run, and how | [Supported GGUF architectures](manual/en/46-server.md#supported-gguf-architectures) |
 
 The engine's internals are in [ENGINE.md](ENGINE.md) and the
 [Inference server internals](manual/en/78-server.md) chapter.
