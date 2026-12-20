@@ -414,6 +414,8 @@ Backends, and they are not six of a kind:
 
 ## Where to start
 
+The [server manual lists supported GGUF architectures](manual/en/46-server.md#supported-gguf-architectures).
+
 - A new model that is an existing graph: add its name to a family list.
 - A new graph: copy the closest module, strip it to the four required methods,
   and get greedy output matching an independent implementation before adding a
