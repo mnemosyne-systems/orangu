@@ -1936,6 +1936,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         &split_mode,
         &per_layer_bytes,
         weights_device_bytes,
+        loaded.host_read_table_bytes(),
         head_reserve(
             context_kv_bytes
                 .or(usable_context_kv.filter(|_| escalated_for_context))
@@ -2062,6 +2063,14 @@ fn prepare(args: Args) -> Result<Prepared> {
             .max()
             .unwrap_or(0);
         wgpu.plan_weight_bytes(weights_device_bytes, largest);
+    } else if let Some(split) = split.as_ref().filter(|_| loaded.packs_split_card()) {
+        // On a split, each device's arena to what the plan put there.
+        let plans = DeviceFootprint::weight_plan_per_device(&loaded, split.device_names.len());
+        for (device, (total, largest)) in plans.into_iter().enumerate() {
+            if let Some(wgpu) = backend.as_wgpu_on(device) {
+                wgpu.plan_weight_bytes(total, largest);
+            }
+        }
     }
     // Whether the routed experts can live in memory at all decides how they
     // are read — see `engine::expert_store::set_streaming_regime`. Decided
@@ -8440,12 +8449,14 @@ fn time_linear_best(
     (time(device), time(&CpuBackend))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_device_split(
     backend: Arc<dyn Backend>,
     label: String,
     mode: &SplitMode,
     per_layer_bytes: &[u64],
     weights_bytes: u64,
+    host_table_bytes: u64,
     head_reserve_bytes: Option<(u64, &'static str)>,
     worth_layers: Option<&WorthLayers<'_>>,
 ) -> Result<(Arc<dyn Backend>, String, Option<SplitReport>)> {
@@ -8529,7 +8540,20 @@ fn apply_device_split(
     // layers it was given would overfill it by their size, which on a
     // large-vocabulary model is gigabytes: a live Kimi-K3 fill put 4.96 GiB
     // of weights on a card budgeted for 3.20 GiB before this line existed.
-    let non_layer_bytes = weights_bytes.saturating_sub(per_layer_bytes.iter().sum::<u64>());
+    // The embedding table is not charged where only the host reads it
+    // (`LoadedModel::host_read_table_bytes`): it never reaches the card. The
+    // region host layers stream through does, and takes its size out of that
+    // room first.
+    let streams =
+        matches!(mode, SplitMode::Cpu) && engine::backend::multi::host_stream_min_tokens() > 0;
+    let region = if streams {
+        engine::backend::vulkan::expert_stream_bytes()
+    } else {
+        0
+    };
+    let non_layer_bytes = weights_bytes
+        .saturating_sub(per_layer_bytes.iter().sum::<u64>())
+        .saturating_sub(host_table_bytes.saturating_sub(region));
     if let Some(head) = capacities.first_mut().and_then(Option::as_mut) {
         *head = head.saturating_sub(non_layer_bytes);
     }

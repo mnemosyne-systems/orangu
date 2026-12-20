@@ -1810,6 +1810,25 @@ enum Opened {
     Companion,
 }
 
+/// What a split's placement must not charge to a card for the token
+/// embedding table: its bytes where the file has an `output.weight` of its
+/// own, 0 where the table is the output projection too.
+///
+/// Every architecture takes a token's row from the mapped file
+/// (`QuantMatrix::row`). The one kernel that gathers rows on a device needs
+/// the whole step on that device, which a split never has.
+fn host_read_table_bytes<'a>(tensors: impl Iterator<Item = (&'a str, u64)>) -> u64 {
+    let (mut table, mut own_output) = (0, false);
+    for (name, bytes) in tensors {
+        match name {
+            "token_embd.weight" => table = bytes,
+            "output.weight" => own_output = true,
+            _ => {}
+        }
+    }
+    if own_output { table } else { 0 }
+}
+
 impl LoadedModel {
     /// Every tensor's name, `ggml_type` and shape, sorted by name — the
     /// file's layout, independent of the order its directory lists them in
@@ -2601,6 +2620,26 @@ impl LoadedModel {
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
         Ok((values, &loc.dims))
+    }
+
+    /// Whether a split gives this model's head card the room the embedding
+    /// table does not use, and cuts the card's weight chunks to the plan.
+    /// Only an architecture whose prompt and decode scratch is known to fit
+    /// beside the layers that room holds: a layer too many is read across the
+    /// bus on every token.
+    pub fn packs_split_card(&self) -> bool {
+        self.config.architecture == "muse-glimmer"
+    }
+
+    /// Bytes of the token embedding table when a split model reads it on the
+    /// host alone, else 0 — see [`host_read_table_bytes`]. 0 as well for a
+    /// model that does not pack its card ([`Self::packs_split_card`]).
+    pub fn host_read_table_bytes(&self) -> u64 {
+        if self.packs_split_card() {
+            host_read_table_bytes(self.resident_tensor_sizes())
+        } else {
+            0
+        }
     }
 
     pub fn has_tensor(&self, name: &str) -> bool {
@@ -3524,6 +3563,23 @@ mod tests {
             buf.extend_from_slice(&(value as f32).to_le_bytes());
         }
         buf
+    }
+
+    /// A split leaves the embedding table off the card's account only where
+    /// nothing but the host reads it: a file without an `output.weight`
+    /// multiplies by the table, on the card.
+    #[test]
+    fn a_table_that_is_also_the_output_stays_on_the_cards_account() {
+        let own = [
+            ("token_embd.weight", 700),
+            ("output.weight", 800),
+            ("blk.0.ffn_up.weight", 9),
+        ];
+        assert_eq!(host_read_table_bytes(own.into_iter()), 700);
+        // The tensors come in hash order, so the answer cannot depend on it.
+        assert_eq!(host_read_table_bytes(own.into_iter().rev()), 700);
+        let tied = [("token_embd.weight", 700), ("blk.0.ffn_up.weight", 9)];
+        assert_eq!(host_read_table_bytes(tied.into_iter()), 0);
     }
 
     /// A model with no layer plan tags every tensor with its default device

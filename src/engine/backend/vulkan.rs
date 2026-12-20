@@ -198,7 +198,7 @@ const OP_ARENA_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 /// each, so ~200 MiB covers a layer with room to spare. Bounded and recycled
 /// rather than grown, which is the whole point — `weight_cache` never evicts,
 /// and that is why expert residency has to be decided up front today.
-fn expert_stream_bytes() -> u64 {
+pub fn expert_stream_bytes() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         crate::engine::backend::tuning_profile::env_var("ORANGU_EXPERT_STREAM_BYTES")
@@ -14181,6 +14181,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         self.reserve_stream_region(region_bytes);
     }
 
+    /// Whether a chain over `weights` finds every one of them in the
+    /// streaming region: all marked by [`Self::stream_weights`], and
+    /// together no larger than the region. A chain over a weight that is not
+    /// would place it in the arena for good.
+    pub fn streams_together(&self, weights: &[&QuantMatrix]) -> bool {
+        let align = (self.device.limits().min_storage_buffer_offset_alignment as u64).max(16);
+        let need: u64 = weights
+            .iter()
+            .map(|w| {
+                (w.raw_bytes().len() as u64)
+                    .next_multiple_of(16)
+                    .next_multiple_of(align)
+            })
+            .sum();
+        need <= self.stream_region_bytes() && weights.iter().all(|w| self.is_streamed(w))
+    }
+
     /// Whether `w` was marked by [`Self::stream_weights`].
     fn is_streamed(&self, w: &QuantMatrix) -> bool {
         let set = self
@@ -23296,6 +23313,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let trace = ple_trace();
         let t_entry = TraceClock::start();
         let _region_guard = self.prefill_region_guard();
+        self.make_room_for_streamed(&[wo, gate, up, down].map(|w| MatmulOp {
+            x: &[],
+            n_tokens,
+            w,
+        }));
         let wo_entry = self.op_entry_at(&wo_op, 0, ROLE_POST_ATTN);
         let gate_entry = self.op_entry_at(&gate_op, 0, ROLE_POST_ATTN + 1);
         let up_entry = self.op_entry_at(&up_op, 0, ROLE_POST_ATTN + 2);

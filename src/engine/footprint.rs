@@ -187,14 +187,31 @@ impl DeviceFootprint {
     /// weights actually went — which is the failure mode a second copy of
     /// the rule would eventually produce.
     pub fn weights_per_device(model: &LoadedModel, n_devices: usize) -> Vec<u64> {
-        let mut per_device = vec![0u64; n_devices.max(1)];
+        Self::weight_plan_per_device(model, n_devices)
+            .into_iter()
+            .map(|(total, _)| total)
+            .collect()
+    }
+
+    /// [`Self::weights_per_device`] with the size of each device's largest
+    /// tensor beside its total — what a device's weight arena cuts its
+    /// chunks to (`VulkanBackend::plan_weight_bytes`).
+    pub fn weight_plan_per_device(model: &LoadedModel, n_devices: usize) -> Vec<(u64, u64)> {
+        let mut per_device = vec![(0u64, 0u64); n_devices.max(1)];
+        // On more than one device the host alone may read the embedding table.
+        let host_table = n_devices > 1 && model.host_read_table_bytes() > 0;
         for (name, bytes) in model.resident_tensor_sizes() {
+            if host_table && name == "token_embd.weight" {
+                continue;
+            }
             let (device_bytes, _) = device_resident_split(std::iter::once((name, bytes)));
             if device_bytes == 0 {
                 continue;
             }
             let device = model.device_for_tensor(name).min(per_device.len() - 1);
-            per_device[device] += device_bytes;
+            let (total, largest) = &mut per_device[device];
+            *total += device_bytes;
+            *largest = device_bytes.max(*largest);
         }
         per_device
     }

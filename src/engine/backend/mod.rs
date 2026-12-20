@@ -333,6 +333,10 @@ impl Backend for DecodeKernels<'_> {
         self.inner.expert_card()
     }
 
+    fn stream_card(&self) -> Option<&VulkanBackend> {
+        self.inner.stream_card()
+    }
+
     fn is_cpu(&self) -> bool {
         self.inner.is_cpu()
     }
@@ -1084,6 +1088,12 @@ pub trait Backend: Send + Sync {
     /// where there is no such card.
     fn expert_card(&self) -> Option<&VulkanBackend> {
         self.as_wgpu()
+    }
+
+    /// The card a split model's host layers may stream their weights through
+    /// for a wide pass. `None` where no layer is on the host beside a card.
+    fn stream_card(&self) -> Option<&VulkanBackend> {
+        None
     }
 
     /// Whether this is the CPU backend — for a caller with a CPU-only fast

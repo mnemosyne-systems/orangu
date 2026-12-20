@@ -343,6 +343,14 @@ impl Backend for MultiDeviceBackend {
             .filter(|card| card.stream_region_bytes() > 0)
     }
 
+    /// The card host layers stream to ([`Self::streamer`]), unless
+    /// streaming or per-layer fusion is switched off.
+    fn stream_card(&self) -> Option<&VulkanBackend> {
+        (host_stream_min_tokens() > 0 && !no_split_fusion())
+            .then(|| self.streamer())
+            .flatten()
+    }
+
     /// The device holding this layer, so a per-layer fused chain runs on
     /// the same card its weights are on.
     ///

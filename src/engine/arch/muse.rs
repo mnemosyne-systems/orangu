@@ -63,28 +63,27 @@
 //! `ggml_rms_norm` with no learned weight, where gemma instead scales by
 //! `sqrt(n_embd)` and the llama family does nothing at all.
 //!
-//! Deliberately **not** taken: the whole-half fused Vulkan prefill chains
-//! (`fused_attention_prefill`/`fused_post_attention_prefill`) that
-//! `engine::arch::llama` and `engine::arch::gemma` run on. Neither can
-//! express this layer — the pre-attention chain rotates unconditionally
-//! and this architecture skips RoPE on a quarter of its layers, and the
-//! post-attention chain takes a single epsilon for all three of its norms
-//! where this needs [`POST_NORM_EPS`] for two of them and the file's own
-//! epsilon for the third. So this is CPU-orchestrated like
-//! `engine::arch::qwen35`, `glm`, `kimi3`, `deepseek4` and `qwen35moe`:
-//! every matmul still dispatches to the `Backend` (GPU included), and
-//! attention still goes wherever `engine::attention` decides, but the
-//! layer is driven from the host.
+//! Layers on a Vulkan device run on the shared chains: a decode step records
+//! each run of consecutive layers on one device as one chain
+//! ([`MuseModel::record_decode_forward`]), and a prompt chunk keeps its
+//! residual on the device across such a run
+//! ([`MuseModel::run_all_layers`]). The chains take what this layer adds to
+//! the llama block as parameters: `rope_dim: 0` for a layer that does not
+//! rotate, `attn_gate`, and `post_norm_eps`. Layers a placement left on the
+//! host are stepped one at a time ([`MuseModel::run_layers`]); their wide
+//! prompt projections may still stream through a card.
 //!
 //! Multimodal input is out of scope, as it is for every architecture here:
 //! the `mmproj-*.gguf` shipped beside these weights is a separate
 //! `clip`-architecture model this engine does not load.
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use std::sync::Arc;
 
 use super::ModelForward;
 use crate::engine::backend::{Backend, MatmulOp};
+use crate::engine::decode_stages::{self, Stage};
 use crate::engine::kv_cache::KvCache;
 use crate::engine::loader::{LoadedModel, ModelConfig, QuantMatrix};
 use crate::engine::tensor;
@@ -106,6 +105,9 @@ const POST_NORM_EPS: f32 = 1e-8;
 /// file without the key with no RoPE anywhere.
 const DEFAULT_SWA_PATTERN: usize = 4;
 
+/// The narrowest pass whose output gate is applied in parallel.
+const GATE_PAR_ROWS: usize = 8;
+
 struct MuseLayer {
     attn_norm: Vec<f32>,
     /// Q/K/V, the output gate, QK-norm, and whether this layer is
@@ -122,6 +124,14 @@ struct MuseLayer {
     ffn_down: QuantMatrix,
     /// `post_ffw_norm` — the FFN's half of the same sandwich, same epsilon.
     ffn_post_norm: Vec<f32>,
+}
+
+impl MuseLayer {
+    /// The weights of the chain behind attention: the output projection and
+    /// the feed-forward.
+    fn chain_weights(&self) -> [&QuantMatrix; 4] {
+        [&self.attn.wo, &self.ffn_gate, &self.ffn_up, &self.ffn_down]
+    }
 }
 
 pub struct MuseModel {
@@ -230,6 +240,34 @@ impl GatedAttention {
         start_pos: usize,
         out_norm_eps: Option<f32>,
     ) -> Vec<f32> {
+        self.attend_into(
+            backend,
+            shape,
+            layer_cache,
+            attn_out,
+            normed,
+            n_tokens,
+            start_pos,
+            out_norm_eps,
+        );
+        let _stage = decode_stages::enter(Stage::AttnOut);
+        backend.matmul(attn_out, n_tokens, &self.wo)
+    }
+
+    /// [`Self::forward_into`] up to the output projection: the gated
+    /// attention output, `[n_tokens, n_head * head_dim]`, in `attn_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_into(
+        &self,
+        backend: &dyn Backend,
+        shape: &GatedAttentionShape<'_>,
+        layer_cache: &mut crate::engine::kv_cache::LayerCache,
+        attn_out: &mut Vec<f32>,
+        normed: &[f32],
+        n_tokens: usize,
+        start_pos: usize,
+        out_norm_eps: Option<f32>,
+    ) {
         let GatedAttentionShape {
             n_head,
             n_head_kv,
@@ -239,6 +277,7 @@ impl GatedAttention {
             rope,
         } = *shape;
         let kv_dim = n_head_kv * head_dim;
+        let project = decode_stages::enter(Stage::AttnProject);
 
         // Q, K, V and the gate are four independent projections of the
         // same normed input — one batched dispatch instead of four
@@ -309,6 +348,8 @@ impl GatedAttention {
             );
         }
 
+        drop(project);
+
         // `engine::attention` owns the GPU/CPU choice for every
         // architecture; the closure is the CPU window, and
         // `causal`/`n_swa` describe the same range to the GPU kernel.
@@ -333,6 +374,7 @@ impl GatedAttention {
             |t| attention_window(n_swa, is_swa, start_pos + t),
         );
 
+        let _stage = decode_stages::enter(Stage::AttnOut);
         if let Some(out_eps) = out_norm_eps {
             super::rms_norm_rows(attn_out, head_dim, out_eps);
         }
@@ -341,11 +383,25 @@ impl GatedAttention {
         // projection are both `[n_tokens, n_head * head_dim]`, so the
         // two line up position by position.
         debug_assert_eq!(attn_out.len(), gate.len());
-        for (o, &g) in attn_out.iter_mut().zip(gate.iter()) {
-            *o *= tensor::sigmoid(g);
+        let row = n_head * head_dim;
+        let apply = |(out, gate): (&mut [f32], &[f32])| {
+            for (o, &g) in out.iter_mut().zip(gate) {
+                *o *= tensor::sigmoid(g);
+            }
+        };
+        // A prompt's rows are shared out; a decode step's one row is not
+        // worth waking the pool for.
+        if n_tokens >= GATE_PAR_ROWS {
+            attn_out
+                .par_chunks_mut(row)
+                .zip(gate.par_chunks(row))
+                .for_each(apply);
+        } else {
+            attn_out
+                .chunks_mut(row)
+                .zip(gate.chunks(row))
+                .for_each(apply);
         }
-
-        backend.matmul(attn_out, n_tokens, &self.wo)
     }
 }
 
@@ -474,6 +530,8 @@ impl MuseModel {
             });
         }
 
+        stream_host_layers(backend.as_ref(), &layers);
+
         let rope = tensor::RopeParams {
             rope_dim: config.rope_dim,
             freq_base: config.rope_freq_base,
@@ -516,46 +574,66 @@ impl MuseModel {
     /// attention's output (`attn_gate`), the post-norms' own epsilon
     /// (`post_norm_eps`) — so the whole layer stays on the device; before,
     /// each layer was five `Backend` calls with the activations home
-    /// between them, two hundred submissions a token. `None` where the
-    /// chain does not apply (a multi-token step, `ORANGU_MUSE_FUSED=0`).
-    /// The logit scale and softcap are applied on the host, as `forward`
-    /// applies them.
+    /// between them, two hundred submissions a token. A run of layers the
+    /// placement left on the host is stepped there ([`Self::run_layers`])
+    /// between the devices' submissions. `None` where the chain does not
+    /// apply (a multi-token step, `ORANGU_MUSE_FUSED=0`, no layer on a
+    /// device). The logit scale and softcap are applied on the host, as
+    /// `forward` applies them.
     fn record_decode_forward(
         &self,
         cache: &mut KvCache,
         tokens: &[u32],
         start_pos: usize,
         slot_id: usize,
-    ) -> Option<Vec<f32>> {
+    ) -> Result<Option<Vec<f32>>> {
         if tokens.len() != 1 || !muse_fused() {
-            return None;
+            return Ok(None);
         }
-        let tok = tokens[0] as usize;
-        if tok >= self.config.n_vocab {
-            return None;
-        }
-        let n_embd = self.config.n_embd;
-        let mut x = self.tok_embeddings.row(tok).to_vec();
-        super::rms_norm_rows(&mut x, n_embd, self.config.rms_eps);
-
-        let runs = super::decode_device_runs(
+        // Everything that can decline is asked before anything is recorded:
+        // a run that has been submitted has written its layers' K/V rows.
+        let tail_device = self.output_weight.device();
+        let Some(tail) = self.backend.as_wgpu_on(tail_device) else {
+            return Ok(None);
+        };
+        let Some(runs) = super::decode_runs_with_host(
             self.backend.as_ref(),
             self.layers.iter().map(|layer| layer.attn.wo.device()),
-        )?;
-        let tail_device = self.output_weight.device();
+        ) else {
+            return Ok(None);
+        };
+        let mut devices = runs.iter().filter_map(|(device, _)| *device).peekable();
+        if devices.peek().is_none()
+            || !devices.all(|device| {
+                self.backend
+                    .as_wgpu_on(device)
+                    .is_some_and(|vulkan| vulkan.prefill_attention_enabled())
+            })
+        {
+            return Ok(None);
+        }
+        let n_embd = self.config.n_embd;
+        let mut x = self.embed(tokens)?;
+
         for (index, (device, layers)) in runs.iter().enumerate() {
-            let vulkan = self.backend.as_wgpu_on(*device)?;
+            let Some(vulkan) = device.and_then(|device| self.backend.as_wgpu_on(device)) else {
+                x = self.run_layers(cache, x, 1, start_pos, layers.clone());
+                continue;
+            };
             let last = index + 1 == runs.len();
-            let with_tail = last && *device == tail_device;
-            let (encoder, buf, offset) = self.record_decode_run(
-                vulkan,
-                cache,
-                layers.clone(),
-                &x,
-                start_pos,
-                slot_id,
-                with_tail,
-            )?;
+            let with_tail = last && *device == Some(tail_device);
+            let _stage = decode_stages::enter(Stage::DeviceSubmit);
+            let (encoder, buf, offset) = self
+                .record_decode_run(
+                    vulkan,
+                    cache,
+                    layers.clone(),
+                    &x,
+                    start_pos,
+                    slot_id,
+                    with_tail,
+                )
+                .context("recording a decode step's device layers")?;
             if with_tail {
                 let mut logits =
                     vulkan.submit_and_readback_for(encoder, &self.output_weight, slot_id + 1);
@@ -563,13 +641,14 @@ impl MuseModel {
                 if vulkan.gpu_timestamps() {
                     vulkan.report_timestamps(start_pos, self.layers.len());
                 }
-                return Some(logits);
+                return Ok(Some(logits));
             }
             x = vulkan.submit_and_read_at(encoder, &buf, offset, n_embd);
         }
-        // The output projection lives on a device that ran no layers: norm
-        // and project there from the host copy of the residual.
-        let vulkan = self.backend.as_wgpu_on(tail_device)?;
+        // The output projection lives on a device that did not run the last
+        // layer: norm and project there from the host copy of the residual.
+        let _stage = decode_stages::enter(Stage::Head);
+        let vulkan = tail;
         let mut encoder = vulkan.new_encoder("orangu-server muse decode tail");
         let normed = vulkan.record_output_norm(
             &mut encoder,
@@ -586,7 +665,7 @@ impl MuseModel {
         );
         let mut logits = vulkan.submit_and_readback_for(encoder, &self.output_weight, slot_id + 1);
         self.logits.apply(&mut logits);
-        Some(logits)
+        Ok(Some(logits))
     }
 
     /// The layers `layers` of one decode step on one device, from the
@@ -726,24 +805,12 @@ impl MuseModel {
         Some((encoder, logits_buf, logits_offset))
     }
 
-    /// Every layer, from the token embeddings to the last residual —
-    /// `[n_tokens, n_embd]`. Shared by `forward`, `forward_all_logits` and
-    /// `forward_hidden_states`, which differ only in what they do with it.
-    fn run_layers(
-        &self,
-        cache: &mut KvCache,
-        tokens: &[u32],
-        start_pos: usize,
-    ) -> Result<Vec<f32>> {
+    /// The rows the first layer reads, `[n_tokens, n_embd]`.
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let _stage = decode_stages::enter(Stage::Embed);
         let cfg = &self.config;
-        let n_tokens = tokens.len();
         let n_embd = cfg.n_embd;
-        let head_dim = self.head_dim();
-        let n_head = cfg.n_head;
-        let n_head_kv = cfg.n_head_kv;
-        let eps = cfg.rms_eps;
-
-        let mut x = vec![0f32; n_tokens * n_embd];
+        let mut x = vec![0f32; tokens.len() * n_embd];
         for (t, &tok) in tokens.iter().enumerate() {
             let tok = tok as usize;
             anyhow::ensure!(tok < cfg.n_vocab, "token id {tok} is out of vocab range");
@@ -752,7 +819,82 @@ impl MuseModel {
         // A *weightless* RMSNorm on the embeddings, before any layer runs —
         // gemma scales by `sqrt(n_embd)` here and the llama family does
         // nothing, so neither of those shapes would produce this.
-        super::rms_norm_rows(&mut x, n_embd, eps);
+        super::rms_norm_rows(&mut x, n_embd, cfg.rms_eps);
+        Ok(x)
+    }
+
+    /// Every layer, from the token embeddings to the last residual —
+    /// `[n_tokens, n_embd]`. Shared by `forward`, `forward_all_logits` and
+    /// `forward_hidden_states`, which differ only in what they do with it.
+    ///
+    /// A run of consecutive layers on one device keeps its residual there
+    /// ([`super::run_layers_resident`]); a run on the host, and one the
+    /// resident stream declines, goes through [`Self::run_layers`].
+    fn run_all_layers(
+        &self,
+        cache: &mut KvCache,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        let n_tokens = tokens.len();
+        let mut x = self.embed(tokens)?;
+        // A prompt's width only: over the few rows of a draft's verify the
+        // chain costs more than the layer-by-layer pass, which reads the same
+        // device rows.
+        let runs = (n_tokens > super::MAX_VERIFY_ROWS && muse_fused() && muse_resident_prefill())
+            .then(|| {
+                super::decode_runs_with_host(
+                    self.backend.as_ref(),
+                    self.layers.iter().map(|layer| layer.attn.wo.device()),
+                )
+            })
+            .flatten()
+            .unwrap_or_else(|| vec![(None, 0..self.layers.len())]);
+        for (device, layers) in runs {
+            if let Some(vulkan) = device
+                .and_then(|device| self.backend.as_wgpu_on(device))
+                .filter(|vulkan| vulkan.prefill_fused_attention_enabled())
+            {
+                let _stage = decode_stages::enter(Stage::DeviceSubmit);
+                if let Some(out) = super::run_layers_resident(
+                    vulkan,
+                    cache,
+                    tokens,
+                    &x,
+                    start_pos,
+                    true,
+                    self.config.n_head,
+                    self.config.n_head_kv,
+                    self.head_dim(),
+                    self.config.rms_eps,
+                    layers.clone(),
+                    |il| self.resident_layer(il),
+                )? {
+                    x = out;
+                    continue;
+                }
+            }
+            x = self.run_layers(cache, x, n_tokens, start_pos, layers);
+        }
+        Ok(x)
+    }
+
+    /// The layers `layers` one at a time, from the residual `x` entering the
+    /// first to the one leaving the last, home between layers.
+    fn run_layers(
+        &self,
+        cache: &mut KvCache,
+        mut x: Vec<f32>,
+        n_tokens: usize,
+        start_pos: usize,
+        layers: std::ops::Range<usize>,
+    ) -> Vec<f32> {
+        let cfg = &self.config;
+        let n_embd = cfg.n_embd;
+        let head_dim = self.head_dim();
+        let n_head = cfg.n_head;
+        let n_head_kv = cfg.n_head_kv;
+        let eps = cfg.rms_eps;
 
         // Grown once and reused across layers rather than allocated per
         // layer: at prefill widths this is megabytes a layer.
@@ -766,7 +908,8 @@ impl MuseModel {
         let mut ffn_out: Vec<f32> = Vec::new();
         let mut ffn_scratch = super::FfnScratch::default();
 
-        for (il, layer) in self.layers.iter().enumerate() {
+        for il in layers {
+            let layer = &self.layers[il];
             tensor::rmsnorm_into(&mut normed, &x, &layer.attn_norm, n_tokens, n_embd, eps);
 
             // The two fused prefill chains, as `arch::llama` runs them:
@@ -842,16 +985,64 @@ impl MuseModel {
                 continue;
             }
 
-            let mut attn_proj = layer.attn.forward_into(
-                self.backend.as_ref(),
-                &self.attention_shape(),
-                &mut cache.layers[il],
-                &mut attn_out,
-                &normed,
-                n_tokens,
-                start_pos,
-                None,
-            );
+            // A host layer in a wide pass: attention on the host, then `wo`,
+            // the post-norms and the feed-forward as one submission on the
+            // card, the weights streamed to it. Step by step, each of the
+            // three projections is a submission of its own and the
+            // `n_ff`-wide rows between them cross the bus both ways.
+            let attn_proj = if let Some(card) = self.host_layer_card(layer, n_tokens) {
+                layer.attn.attend_into(
+                    self.backend.as_ref(),
+                    &self.attention_shape(),
+                    &mut cache.layers[il],
+                    &mut attn_out,
+                    &normed,
+                    n_tokens,
+                    start_pos,
+                    None,
+                );
+                let stage = decode_stages::enter(Stage::FfnDense);
+                if let Some(out) = card.fused_post_attention_prefill_rows(
+                    crate::engine::backend::vulkan::AttnOutSrc::Host(&attn_out),
+                    crate::engine::backend::vulkan::AttnOutSrc::Host(&x),
+                    n_tokens,
+                    &layer.attn.wo,
+                    Some(&layer.attn_post_norm),
+                    &layer.ffn_norm,
+                    &layer.ffn_gate,
+                    &layer.ffn_up,
+                    &layer.ffn_down,
+                    Some(&layer.ffn_post_norm),
+                    eps,
+                    crate::engine::backend::vulkan::FfnActivation::Swiglu,
+                    None,
+                    None,
+                    Some(POST_NORM_EPS),
+                ) {
+                    x = out;
+                    continue;
+                }
+                drop(stage);
+                // Declined with nothing run: the rows are in the cache, so
+                // only the projection is left of the attention half.
+                let _stage = decode_stages::enter(Stage::AttnOut);
+                Some(self.backend.matmul(&attn_out, n_tokens, &layer.attn.wo))
+            } else {
+                None
+            };
+
+            let mut attn_proj = attn_proj.unwrap_or_else(|| {
+                layer.attn.forward_into(
+                    self.backend.as_ref(),
+                    &self.attention_shape(),
+                    &mut cache.layers[il],
+                    &mut attn_out,
+                    &normed,
+                    n_tokens,
+                    start_pos,
+                    None,
+                )
+            });
             tensor::rmsnorm_inplace(
                 &mut attn_proj,
                 &layer.attn_post_norm,
@@ -861,9 +1052,8 @@ impl MuseModel {
             );
             tensor::add_inplace(&mut x, &attn_proj);
 
+            let _stage = decode_stages::enter(Stage::FfnDense);
             tensor::rmsnorm_into(&mut ffn_normed, &x, &layer.ffn_norm, n_tokens, n_embd, eps);
-            // Was an open-coded copy of `super::swiglu_ffn` — same batched
-            // gate/up, same in-place SiLU, same multiply, same down.
             super::swiglu_ffn_into(
                 self.backend.as_ref(),
                 &mut ffn_out,
@@ -884,7 +1074,24 @@ impl MuseModel {
             tensor::add_inplace(&mut x, &ffn_out);
         }
 
-        Ok(x)
+        x
+    }
+
+    /// The card a pass of `n_tokens` streams host layer `layer`'s output
+    /// projection and feed-forward through as one chain, when it does.
+    fn host_layer_card(
+        &self,
+        layer: &MuseLayer,
+        n_tokens: usize,
+    ) -> Option<&crate::engine::backend::VulkanBackend> {
+        if n_tokens < crate::engine::backend::multi::host_stream_min_tokens()
+            || self.backend.as_wgpu_on(layer.attn.wo.device()).is_some()
+        {
+            return None;
+        }
+        self.backend
+            .stream_card()
+            .filter(|card| card.streams_together(&layer.chain_weights()))
     }
 
     /// Layer `il` as the device-resident stream runs it in a batched decode
@@ -1089,6 +1296,42 @@ fn muse_fused() -> bool {
     *ON.get_or_init(|| crate::engine::env::flag_on_unless_disabled("ORANGU_MUSE_FUSED"))
 }
 
+/// Marks the host layers' output projections and feed-forwards to stream
+/// through the split's card in a wide pass ([`MuseModel::host_layer_card`]),
+/// and creates the region they stream through while the card still has the
+/// room. `ORANGU_MUSE_HOST_CHAIN=0` leaves them to one streamed product at a
+/// time — the control arm. On unless `0`.
+fn stream_host_layers(backend: &dyn Backend, layers: &[MuseLayer]) {
+    if !muse_fused() || !crate::engine::env::flag_on_unless_disabled("ORANGU_MUSE_HOST_CHAIN") {
+        return;
+    }
+    let Some(card) = backend.stream_card() else {
+        return;
+    };
+    // What a split's card sets aside for streamed products.
+    let region = crate::engine::backend::vulkan::expert_stream_bytes();
+    let weights: Vec<&QuantMatrix> = layers
+        .iter()
+        .filter(|layer| backend.as_wgpu_on(layer.attn.wo.device()).is_none())
+        .map(MuseLayer::chain_weights)
+        // A layer that does not fit the region keeps the step-by-step path.
+        .filter(|chain| chain.iter().map(|w| w.raw_bytes().len()).sum::<usize>() as u64 <= region)
+        .filter(|chain| chain.iter().all(|w| card.supports_type(w.ggml_type())))
+        .flatten()
+        .collect();
+    if !weights.is_empty() {
+        card.stream_weights(&weights, region);
+    }
+}
+
+/// `ORANGU_MUSE_RESIDENT_PREFILL=0` brings a prompt chunk's residual home
+/// after every layer — the control arm for the device-resident stream. On
+/// unless `0`.
+fn muse_resident_prefill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::env::flag_on_unless_disabled("ORANGU_MUSE_RESIDENT_PREFILL"))
+}
+
 impl ModelForward for MuseModel {
     fn vulkan_backend(&self) -> Option<&crate::engine::backend::vulkan::VulkanBackend> {
         self.backend.as_wgpu()
@@ -1122,10 +1365,11 @@ impl ModelForward for MuseModel {
 
         // A one-token step goes through the fused chain when it can;
         // `None` falls through to the step-by-step path below.
-        if let Some(logits) = self.record_decode_forward(cache, tokens, start_pos, slot_id) {
+        if let Some(logits) = self.record_decode_forward(cache, tokens, start_pos, slot_id)? {
             return Ok(logits);
         }
-        let x = self.run_layers(cache, tokens, start_pos)?;
+        let x = self.run_all_layers(cache, tokens, start_pos)?;
+        let _stage = decode_stages::enter(Stage::Head);
         // Only the last token's hidden state is needed for next-token
         // logits — a batched prefill doesn't need every position's output.
         let last = &mut x[(n_tokens - 1) * n_embd..].to_vec();
@@ -1192,6 +1436,19 @@ impl ModelForward for MuseModel {
         ))
     }
 
+    /// A verify on a split model runs each device's layers on that device
+    /// ([`Self::run_all_layers`]), over the rows a decode step left there.
+    /// Only where every device's fused attention is on: a layer that falls
+    /// back to the host reads the host's rows.
+    fn verifies_rows_on_split_devices(&self) -> bool {
+        muse_fused()
+            && self
+                .layers
+                .iter()
+                .filter_map(|layer| self.backend.as_wgpu_on(layer.attn.wo.device()))
+                .all(|vulkan| vulkan.prefill_fused_attention_enabled())
+    }
+
     fn has_multi_position(&self) -> bool {
         true
     }
@@ -1211,7 +1468,8 @@ impl ModelForward for MuseModel {
         // One projection of every position through the output norm + vocab
         // matrix, batched — the weight-heavy `lm_head` read is amortized
         // across the whole draft in a single `matmul`, not one per position.
-        let mut h = self.run_layers(cache, tokens, start_pos)?;
+        let mut h = self.run_all_layers(cache, tokens, start_pos)?;
+        let _stage = decode_stages::enter(Stage::Head);
         tensor::rmsnorm_inplace(&mut h, &self.output_norm, n_tokens, n_embd, cfg.rms_eps);
         let flat = self.backend.matmul(&h, n_tokens, &self.output_weight);
         anyhow::ensure!(
@@ -1233,7 +1491,7 @@ impl ModelForward for MuseModel {
         // A one-shot, whole-prompt pass — no KV cache reuse across calls,
         // the same convention `LlamaModel::forward_hidden_states` uses.
         let mut cache = self.new_kv_cache(tokens.len().max(1));
-        let mut x = self.run_layers(&mut cache, tokens, 0)?;
+        let mut x = self.run_all_layers(&mut cache, tokens, 0)?;
         tensor::rmsnorm_inplace(
             &mut x,
             &self.output_norm,
