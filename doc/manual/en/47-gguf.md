@@ -656,6 +656,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--kl-chunks N` | With `-q auto` or `--kl`, the chunks of 512 tokens of the text that KL is measured over |
 | `--tensor-type PATTERN=TYPE` | Write tensors whose name matches `PATTERN` as `TYPE` (repeatable) |
 | `--list-quantizations` | Print the weight formats and exit |
+| `--info MODEL` | Print a compact summary: file size, architecture, parameters, tensor types and available model dimensions |
 | `--dump MODEL` | Print a model file's metadata and tensor table |
 | `--hash MODEL` | Print a SHA-256 of every tensor's stored bytes |
 | `--compare A B` | Compare two model files; exits non-zero when they differ |
@@ -846,6 +847,18 @@ sampling defaults in `generation_config.json` are written as
 
 The licence in the model card's front matter (`README.md`) is written as
 `general.license` when the card is there.
+
+`--info` summarizes a file without printing its vocabulary arrays or tensor
+rows. It uses the same parameter counts as `--dump`, excluding the
+multi-token-prediction head. MoE files also show the active parameter count.
+Available context, layer, embedding, attention and expert metadata is shown;
+missing fields are omitted. Counts for a split file are labelled as shard
+counts. The summary reader skips large metadata arrays and does not map or
+read tensor payloads.
+
+```sh
+orangu-gguf --info model.gguf
+```
 
 `--compare` is how a conversion is checked. Two files of the same model at
 the same weight format hold the same bytes in every tensor; where the

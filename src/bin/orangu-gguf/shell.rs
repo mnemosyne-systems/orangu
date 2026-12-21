@@ -70,7 +70,7 @@ _orangu_gguf() {
             )
             return 0
             ;;
-        -o|--output|--imatrix|--calibration|--imatrix-out|--flamegraph|--dump|--hash|--compare|--merge|--virtual|--config|--perplexity|--kl|--text)
+        -o|--output|--imatrix|--calibration|--imatrix-out|--flamegraph|--info|--dump|--hash|--compare|--merge|--virtual|--config|--perplexity|--kl|--text)
             _orangu_gguf_paths < <(compgen -f -- "$cur")
             return 0
             ;;
@@ -94,7 +94,7 @@ _orangu_gguf() {
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
             "-m --model -a --architecture -ts --training-size --moe --mtp --no-mtp -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --kl-chunks --tensor-type \
-             --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --virtual --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --kl --text --device --kl-save --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
+             --info --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --virtual --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --kl --text --device --kl-save --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
 
@@ -147,6 +147,7 @@ _orangu_gguf() {
         '--max-kl[With -q auto, the most KL from the source over the calibration text]:nats:' \
         '--kl-chunks[With -q auto or --kl, the 512-token chunks of the text KL is measured over]:chunks:' \
         '*--tensor-type[Write tensors whose name matches PATTERN as TYPE (repeatable)]:pattern=type:' \
+        '--info[Print a compact summary of a model file]:model:_files -g "*.gguf"' \
         '--dump[Print a model file'"'"'s metadata and tensor table]:model:_files -g "*.gguf"' \
         '--hash[Print a content hash of every tensor in a model file]:model:_files -g "*.gguf"' \
         '--compare[Compare two model files'"'"' metadata and tensors]:a:_files -g "*.gguf":b:_files -g "*.gguf"' \
@@ -214,6 +215,7 @@ complete -c orangu-gguf      -l max-size           -r -d 'With -q auto, the most
 complete -c orangu-gguf      -l max-kl             -r -d 'With -q auto, the most KL from the source over the calibration text'
 complete -c orangu-gguf      -l kl-chunks           -r -d 'With -q auto or --kl, the 512-token chunks of the text KL is measured over'
 complete -c orangu-gguf      -l tensor-type        -r -d 'Write tensors whose name matches PATTERN as TYPE (repeatable)'
+complete -c orangu-gguf      -l info               -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print a compact summary of a model file'
 complete -c orangu-gguf      -l dump               -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print a model file\'s metadata and tensor table'
 complete -c orangu-gguf      -l hash               -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print a content hash of every tensor in a model file'
 complete -c orangu-gguf      -l compare            -r -k -a '(__fish_complete_suffix .gguf)' -d 'Compare two model files\' metadata and tensors'
@@ -282,6 +284,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('--max-kl', 'With -q auto, the most KL from the source over the calibration text'),
         @('--kl-chunks', 'With -q auto or --kl, the 512-token chunks of the text KL is measured over'),
         @('--tensor-type', 'Write tensors whose name matches PATTERN as TYPE (repeatable)'),
+        @('--info', 'Print a compact summary of a model file'),
         @('--dump', 'Print a model file''s metadata and tensor table'),
         @('--hash', 'Print a content hash of every tensor in a model file'),
         @('--compare', 'Compare two model files'' metadata and tensors'),
@@ -327,7 +330,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
 
     switch ($prev) {
         # A path (the manifest, a model, an output): PowerShell's own completion takes over.
-        { $_ -in '-m', '--model', '-o', '--output', '--imatrix', '--calibration', '--imatrix-out', '--flamegraph', '--dump', '--hash', '--compare', '--merge', '--virtual', '--config', '--perplexity', '--kl', '--text' } { return }
+        { $_ -in '-m', '--model', '-o', '--output', '--imatrix', '--calibration', '--imatrix-out', '--flamegraph', '--info', '--dump', '--hash', '--compare', '--merge', '--virtual', '--config', '--perplexity', '--kl', '--text' } { return }
         { $_ -in '-q', '--quantization' } { return Offer (Quantizations) }
         { $_ -in '-a', '--architecture' } { return Offer @('qwen4exp', 'qwen35moe') }
         '--flamegraph-call-graph' { return Offer @('fp', 'dwarf') }
@@ -426,6 +429,7 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
             "--calibration",
             "--imatrix-out",
             "--flamegraph",
+            "--info",
             "--dump",
             "--hash",
             "--compare",
@@ -487,5 +491,7 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
         assert_eq!(complete("", "--qua", &[], &[]), ["--quantization"]);
         assert_eq!(complete("-a", "qwen", &[], &[]), ["qwen35moe", "qwen4exp"]);
         assert_eq!(complete("--device", "c", &[], &[]), ["cpu", "cuda"]);
+        assert_eq!(complete("", "--inf", &[], &[]), ["--info"]);
+        assert_eq!(complete("", "--virt", &[], &[]), ["--virtual"]);
     }
 }

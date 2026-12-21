@@ -128,6 +128,7 @@ Options:
        --kl-chunks <N>         With -q auto or --kl, the 512-token chunks of the text KL is measured over
        --tensor-type <PATTERN=TYPE>
                                Write tensors whose name matches PATTERN as TYPE (repeatable)
+       --info <FILE>           Print a compact summary of a model file
        --dump <FILE>           Print a model file's metadata and tensor table
        --hash <FILE>           Print a content hash of every tensor in a model file
        --compare <A> <B>       Compare two model files' metadata and tensors
@@ -249,6 +250,13 @@ struct Args {
     /// Write tensors whose name matches PATTERN as TYPE (repeatable).
     #[arg(long = "tensor-type", value_name = "PATTERN=TYPE")]
     tensor_type: Vec<String>,
+
+    /// Print a compact summary of a model file.
+    #[arg(long, value_name = "FILE", conflicts_with_all = [
+        "dump", "hash", "compare", "perplexity", "kl", "worker", "channel",
+        "merge", "virtual_model", "model", "manifest", "list_quantizations", "shell_completions"
+    ])]
+    info: Option<PathBuf>,
 
     /// Print a model file's metadata and tensor table.
     #[arg(long, value_name = "FILE")]
@@ -443,6 +451,9 @@ fn main() -> Result<()> {
         } else {
             node::list(&settings)
         };
+    }
+    if let Some(path) = &args.info {
+        return inspect::info(&listed(path)?);
     }
     if let Some(path) = &args.dump {
         return inspect::dump(&listed(path)?);
@@ -2434,6 +2445,63 @@ fn bytes(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_accepts_a_file_without_a_training_manifest() {
+        let args = Args::try_parse_from(["orangu-gguf", "--info", "my model.gguf"]).unwrap();
+        assert_eq!(args.info, Some(PathBuf::from("my model.gguf")));
+        assert!(args.manifest.is_none());
+        assert!(Args::try_parse_from(["orangu-gguf", "--info"]).is_err());
+        let conflict = Args::try_parse_from([
+            "orangu-gguf",
+            "--info",
+            "a.gguf",
+            "--virtual",
+            "virtual.json",
+            "-o",
+            "out.gguf",
+        ])
+        .unwrap_err();
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+        for flag in ["--dump", "--hash"] {
+            assert!(
+                Args::try_parse_from(["orangu-gguf", "--info", "a.gguf", flag, "b.gguf"]).is_err()
+            );
+        }
+        assert!(
+            Args::try_parse_from([
+                "orangu-gguf",
+                "--info",
+                "a.gguf",
+                "--compare",
+                "b.gguf",
+                "c.gguf"
+            ])
+            .is_err()
+        );
+        // In particular, inspection must not fall through to --kl-save first.
+        let conflict = Args::try_parse_from([
+            "orangu-gguf",
+            "--info",
+            "a.gguf",
+            "--kl",
+            "b.gguf",
+            "c.gguf",
+            "--text",
+            "sample.txt",
+            "--kl-save",
+        ])
+        .unwrap_err();
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+        for flag in [
+            "--worker",
+            "--channel",
+            "--list-quantizations",
+            "--shell-completions",
+        ] {
+            assert!(Args::try_parse_from(["orangu-gguf", "--info", "a.gguf", flag]).is_err());
+        }
+    }
 
     /// Every flag clap parses is offered by all three hand-written
     /// completion scripts — see `orangu::shell_completions::unoffered`.
