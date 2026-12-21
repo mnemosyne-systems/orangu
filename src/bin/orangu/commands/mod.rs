@@ -304,6 +304,15 @@ pub enum AutoReviewTarget<'a> {
     All,
 }
 
+/// The `--` options of `/auto_review`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AutoReviewOptions<'a> {
+    pub base: Option<&'a str>,
+    pub json: Option<&'a str>,
+    pub comment: Option<u64>,
+    pub error: Option<String>,
+}
+
 /// Whether an `/auto_review` file argument is a glob pattern rather than a
 /// plain path: it contains a `*`, `?`, `[`, or `{` metacharacter. A plain path
 /// is looked up as a single file; a pattern selects every file it matches
@@ -601,7 +610,7 @@ pub enum LocalCommand<'a> {
     /// whether to start the run at once (the `immediate` keyword), and
     /// whether to start every file in Deep mode (the `deep` keyword). The
     /// three keywords and a file argument may appear in any order.
-    AutoReview(AutoReviewTarget<'a>, bool, bool),
+    AutoReview(AutoReviewTarget<'a>, bool, bool, AutoReviewOptions<'a>),
     /// `/create_patch`: fix the actionable findings from the most recently
     /// completed `/review` or `/auto_review`. During an in-progress Git
     /// operation it also resolves every unmerged path, with or without a
