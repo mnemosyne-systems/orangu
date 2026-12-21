@@ -33,7 +33,9 @@ use std::path::Path;
 /// What a run asks of the machine.
 #[derive(Debug, Clone, Copy)]
 pub struct Need {
-    /// Parameters trained, a multi-token-prediction head's among them.
+    /// Parameters trained, a multi-token-prediction head's among them: a
+    /// LoRA's are its pairs, and the weights they are beside stay in their
+    /// file.
     pub parameters: usize,
     /// The blocks they are in.
     pub blocks: usize,
@@ -41,9 +43,6 @@ pub struct Need {
     pub training: bool,
     /// How the optimizer's moments are kept.
     pub moments: Moments,
-    /// Whether a LoRA is trained beside the weights: the moments are then
-    /// the pairs', a few hundredths of the model's, and not counted.
-    pub adapted: bool,
     /// Checkpoints on the disk at once that are not there yet: the one being
     /// written, and the one before it.
     pub checkpoints: u64,
@@ -61,12 +60,7 @@ pub enum Place {
 impl Need {
     /// One checkpoint: the weights and the moments.
     fn checkpoint(&self) -> u64 {
-        let moments = if self.adapted {
-            0
-        } else {
-            self.moments.bytes(self.parameters) * 2
-        };
-        (self.parameters * 4 + moments) as u64
+        (self.parameters * 4 + self.moments.bytes(self.parameters) * 2) as u64
     }
 
     /// What a checkpoint has, and the gradient unless one is only written out.
@@ -189,21 +183,9 @@ mod tests {
         blocks: 20,
         training: true,
         moments: Moments::F32,
-        adapted: false,
         checkpoints: 2,
     };
     const GB: u64 = 1_000_000_000;
-
-    /// A LoRA's state is the weights and their gradient.
-    #[test]
-    fn an_adapted_model_counts_its_weights_and_gradient() {
-        let need = Need {
-            adapted: true,
-            checkpoints: 0,
-            ..NEED
-        };
-        assert_eq!((need.state(), NEED.state()), (8 * GB, 16 * GB));
-    }
 
     /// 16 GB of state and the gradient of two blocks of twenty.
     #[test]

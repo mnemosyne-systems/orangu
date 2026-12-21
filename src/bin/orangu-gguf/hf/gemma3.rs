@@ -13,8 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! `gemma3` — Gemma 3, text only; and `gemma2`, Gemma 2, mapped but refused,
-//! since the server does not run it.
+//! `gemma3` — Gemma 3, text only; `gemma`, the first Gemma;
+//! `gemma-embedding`, EmbeddingGemma; and `gemma2`, Gemma 2, mapped but
+//! refused, since the server does not run it.
 //!
 //! One block shape: RMSNorm before and after both the attention and the
 //! feed-forward ("sandwich" norms), a GEGLU feed-forward, grouped-query
@@ -32,16 +33,23 @@
 //! - **A Gemma 3 checkpoint with vision** keeps its language model under
 //!   `language_model.` with its settings in `text_config`; the vision tower
 //!   and its projector are a separate projector file and are not converted.
+//! - **Gemma has no norms after its sub-layers**, so the norm its checkpoint
+//!   calls `post_attention_layernorm` is the one before the feed-forward. It
+//!   has no sliding window either.
+//! - **EmbeddingGemma is Gemma 3 read both ways**, for a vector instead of a
+//!   next token. The two matrices its pooled output passes through are in
+//!   directories of their own, `2_Dense` and `3_Dense`.
 //! - **The vocabulary is a SentencePiece model** (`tokenizer.model`),
 //!   written with each piece's own score.
 //!
 //! The output projection is the token embedding, so no `output.weight` is
 //! written.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use orangu::gguf::GgufValue;
 use orangu::safetensors::SafeTensorsSet;
 use serde_json::Value;
+use std::path::Path;
 
 use super::tokenizer::Style;
 use super::{
@@ -76,8 +84,51 @@ const NOT_TEXT: [&str; 3] = [
     "model.vision_tower.",
 ];
 
-pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option<Conversion>> {
+/// Metadata keys with their values, and tensors.
+type Parts = (Vec<(String, GgufValue)>, Vec<Mapped>);
+
+/// The matrices EmbeddingGemma's pooled output passes through, as
+/// `sentence-transformers` stores them: a directory each, with the widths in
+/// its `config.json`.
+fn dense(dir: &Path) -> Result<Parts> {
+    let (mut metadata, mut tensors) = (Vec::new(), Vec::new());
+    for n in [2, 3] {
+        let at = dir.join(format!("{n}_Dense"));
+        let module = SafeTensorsSet::open_dir(&at)
+            .with_context(|| format!("EmbeddingGemma's {n}_Dense module"))?;
+        let (values, shape) = module.tensor("linear.weight")?;
+        let &[rows, columns] = shape else {
+            bail!("{n}_Dense's weight is not a matrix");
+        };
+        if module.names().len() != 1 {
+            bail!("{n}_Dense holds more than one weight");
+        }
+        for (side, width) in [("in", columns), ("out", rows)] {
+            metadata.push((
+                format!("gemma-embedding.dense_{n}_feat_{side}"),
+                GgufValue::U32(width as u32),
+            ));
+        }
+        tensors.push(Mapped::new(
+            format!("dense_{n}.weight"),
+            Source::Values {
+                values,
+                shape: vec![rows, columns],
+            },
+        ));
+    }
+    Ok((metadata, tensors))
+}
+
+pub fn plan(
+    hf: &str,
+    config: &Value,
+    weights: &SafeTensorsSet,
+    dir: &Path,
+) -> Result<Option<Conversion>> {
     let arch = match hf {
+        "GemmaForCausalLM" => "gemma",
+        "Gemma3TextModel" => "gemma-embedding",
         "Gemma2ForCausalLM" => "gemma2",
         "Gemma3ForCausalLM" | "Gemma3ForConditionalGeneration" => "gemma3",
         _ => return Ok(None),
@@ -87,14 +138,23 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         .filter(|v| v.is_object())
         .unwrap_or(config);
     // Where the language model's tensors live.
-    let prefix = ["language_model.model", "model.language_model", "model"]
-        .into_iter()
-        .find(|p| weights.has(&format!("{p}.embed_tokens.weight")))
-        .ok_or_else(|| anyhow::anyhow!("the checkpoint has no token embedding"))?;
+    let prefix = [
+        "language_model.model.",
+        "model.language_model.",
+        "model.",
+        "",
+    ]
+    .into_iter()
+    .find(|p| weights.has(&format!("{p}embed_tokens.weight")))
+    .ok_or_else(|| anyhow::anyhow!("the checkpoint has no token embedding"))?;
 
     let layers = require_usize(text, &["num_hidden_layers"])?;
     let embed = require_usize(text, &["hidden_size"])?;
-    let gemma3 = arch == "gemma3";
+    let embedding_model = arch == "gemma-embedding";
+    let gemma3 = arch == "gemma3" || embedding_model;
+    if embedding_model && text["use_bidirectional_attention"].as_bool() != Some(true) {
+        bail!("a Gemma 3 without an output head that reads one way only is not converted");
+    }
     let heads = if gemma3 {
         find_usize(text, &["num_attention_heads"]).unwrap_or(8)
     } else {
@@ -107,6 +167,17 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     } else {
         require_usize(text, &["head_dim"])?
     };
+    // What the scores are divided by the root of, which no key of the file has
+    // and its reader knows from the size of the model.
+    if gemma3 && let Some(scalar) = find_usize(text, &["query_pre_attn_scalar"]) {
+        let known = match (arch, layers) {
+            ("gemma3", 62) => embed / heads,
+            _ => head_dim,
+        };
+        if scalar != known {
+            bail!("Gemma 3 with a query_pre_attn_scalar of {scalar} is not converted");
+        }
+    }
     let vocab_size =
         require_usize(text, &["vocab_size"]).or_else(|_| require_usize(config, &["vocab_size"]))?;
 
@@ -169,6 +240,14 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         {
             metadata.push((key("attention.sliding_window"), u(window)));
         }
+    } else if arch == "gemma" {
+        if find(text, &["rope_scaling"]).is_some_and(|v| !v.is_null()) {
+            bail!("Gemma with rope scaling is not converted");
+        }
+        let theta = text["rope_theta"]
+            .as_f64()
+            .or(text["rope_parameters"]["rope_theta"].as_f64());
+        metadata.push((key("rope.freq_base"), f(theta.unwrap_or(10_000.0))));
     } else {
         for (from, to) in [
             ("attn_logit_softcapping", "attn_logit_softcapping"),
@@ -192,7 +271,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     };
     let mut tensors = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
-    let embedding = format!("{prefix}.embed_tokens.weight");
+    let embedding = format!("{prefix}embed_tokens.weight");
     if let Some((shape, _)) = weights.info(&embedding)
         && shape[0] != vocab_size
     {
@@ -204,10 +283,14 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     tensors.push(Mapped::new("token_embd.weight", Source::tensor(embedding)));
     for layer in 0..layers {
         for (suffix, name) in BLOCK {
-            let source = format!("{prefix}.layers.{layer}.{suffix}");
+            let source = format!("{prefix}layers.{layer}.{suffix}");
             if !weights.has(&source) {
                 continue;
             }
+            let name = match name {
+                "post_attention_norm.weight" if arch == "gemma" => "ffn_norm.weight",
+                name => name,
+            };
             tensors.push(
                 Mapped::new(format!("blk.{layer}.{name}"), Source::tensor(source)).with(norm(name)),
             );
@@ -216,7 +299,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     tensors.push(
         Mapped::new(
             "output_norm.weight",
-            Source::tensor(format!("{prefix}.norm.weight")),
+            Source::tensor(format!("{prefix}norm.weight")),
         )
         .with(Transform::AddOne),
     );
@@ -224,6 +307,12 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         if name == "lm_head.weight" || NOT_TEXT.iter().any(|p| name.starts_with(p)) {
             skipped.push(name.to_string());
         }
+    }
+    if embedding_model {
+        metadata.push((key("pooling_type"), u(1)));
+        let (widths, dense) = dense(dir)?;
+        metadata.extend(widths);
+        tensors.extend(dense);
     }
     check_all_read(weights, &tensors, &skipped, arch)?;
     if arch == "gemma2" {

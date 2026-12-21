@@ -184,16 +184,16 @@ pub fn file_type(plans: &[TensorPlan]) -> u32 {
 }
 
 /// Replaces the types of `plans` (the reference mixture, in file order)
-/// with the choice for this machine. `values` reads a tensor's weights from
+/// with the choice for this machine. `open` reads a tensor's weights from
 /// `source`, and `text` is what the KL is measured over.
 #[allow(clippy::too_many_arguments)]
-pub fn select(
+pub fn select<'a>(
     file: &GgufFile,
     source: &Path,
     text: &kl::Text,
     plans: &mut [TensorPlan],
     importance: impl Fn(&str) -> Option<Vec<f32>>,
-    values: impl Fn(&TensorPlan) -> Result<Vec<f32>>,
+    open: impl Fn(&TensorPlan) -> Result<crate::shards::Rows<'a>>,
     place: &Place,
     options: &Options,
 ) -> Result<Summary> {
@@ -215,27 +215,27 @@ pub fn select(
         let plan = &plans[i];
         print!("\r  measuring {}/{} {}    ", n + 1, picked.len(), plan.name);
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        let weights = values(plan).with_context(|| plan.name.clone())?;
-        let ncols = plan.dims[0] as usize;
+        let ncols = plan.ncols();
         let matrix = importance(&plan.name);
         let pin = pinned(&options.overrides, &plan.name);
-        let mut costs = auto::costs(&weights, ncols, matrix.as_deref());
-        let rows = weights.len() / ncols.max(1);
+        let sample = open(plan)
+            .and_then(|mut source| {
+                auto::Sample::of(
+                    &mut source,
+                    plan.elements() / ncols.max(1),
+                    ncols,
+                    matrix.as_deref(),
+                    auto::SAMPLE_ROWS,
+                    crate::pipeline::SLAB,
+                )
+            })
+            .with_context(|| plan.name.clone())?;
+        let mut costs = sample.costs();
         for wanted in [Some(plan.ggml_type), pin].into_iter().flatten() {
             if costs.iter().any(|c| c.ggml_type == wanted) {
                 continue;
             }
-            costs.push(Cost {
-                ggml_type: wanted,
-                bytes: (q::row_bytes(wanted, ncols) * rows) as u64,
-                error: auto::estimated_error(
-                    wanted,
-                    &weights,
-                    ncols,
-                    matrix.as_deref(),
-                    auto::SAMPLE_ROWS,
-                ),
-            });
+            costs.push(sample.cost(wanted));
         }
         tables.push(costs);
     }
@@ -351,13 +351,16 @@ pub fn select(
     let reference_logits = kl::reference(&model, place, text)?;
     let encode = |n: usize, ggml_type: u32| -> Result<TensorBytes> {
         let plan = &plans[picked[n]];
-        let weights = values(plan)?;
-        let ncols = plan.dims[0] as usize;
-        let bytes = match importance(&plan.name).filter(|_| q::takes_importance(ggml_type)) {
-            Some(w) => q::encode_weighted(ggml_type, &weights, ncols, &w),
-            None => q::encode(ggml_type, &weights, ncols),
-        };
-        Ok(Arc::new(bytes))
+        let ncols = plan.ncols();
+        let weights = importance(&plan.name).filter(|_| q::takes_importance(ggml_type));
+        Ok(Arc::new(auto::encode(
+            &mut open(plan)?,
+            ggml_type,
+            plan.elements() / ncols.max(1),
+            ncols,
+            weights.as_deref(),
+            crate::pipeline::SLAB,
+        )?))
     };
     let mut standard: Vec<TensorBytes> = Vec::with_capacity(picked.len());
     for n in 0..picked.len() {

@@ -110,6 +110,33 @@ pub struct Source {
     first: GgufFile,
 }
 
+/// One tensor of a [`Source`], read a run of rows at a time. What was read
+/// leaves this process's memory with the next read. A tensor whose rows are
+/// not stored one after another is read whole, once.
+pub struct Rows<'a> {
+    source: &'a Source,
+    i: usize,
+    requantize: bool,
+    held: Vec<f32>,
+    whole: bool,
+}
+
+impl crate::auto::Rows for Rows<'_> {
+    fn read(&mut self, first: usize, count: usize) -> Result<&[f32]> {
+        let ncols = self.source.tensors[self.i].dims[0] as usize;
+        if self.whole {
+            if self.held.is_empty() {
+                self.held = self.source.values(self.i, self.requantize)?;
+            }
+            return Ok(&self.held[first * ncols..(first + count) * ncols]);
+        }
+        self.source
+            .rows_into(self.i, first, count, self.requantize, &mut self.held)?;
+        self.source.release(self.i, first, count);
+        Ok(&self.held)
+    }
+}
+
 /// Values of a quantized tensor one thread reads back at a time.
 const DEQUANTIZE_CHUNK: usize = 1 << 16;
 
@@ -271,6 +298,17 @@ impl Source {
         }
         #[cfg(not(unix))]
         let _ = (i, first, count);
+    }
+
+    /// Tensor `i`, read a run of rows at a time.
+    pub fn rows(&self, i: usize, requantize: bool) -> Rows<'_> {
+        Rows {
+            source: self,
+            i,
+            requantize,
+            held: Vec::new(),
+            whole: self.row_bytes(i).is_none(),
+        }
     }
 
     /// Where rows of tensor `i` are in its shard: start and length.

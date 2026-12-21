@@ -89,6 +89,10 @@ pub fn plan(
         .get("text_config")
         .filter(|v| v.is_object())
         .unwrap_or(config);
+    let gate = find(config, &["output_gate_type"]).and_then(Value::as_str);
+    if let Some(other) = gate.filter(|g| *g != "sigmoid") {
+        bail!("Qwen 4 with a {other} output gate is not converted");
+    }
     let need = |k: &str| require_usize(config, &[k]);
     let layers = need("num_hidden_layers")?;
     let embed = need("hidden_size")?;

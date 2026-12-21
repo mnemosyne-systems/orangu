@@ -16,24 +16,26 @@
 //! LoRA (`lora`): a pair of low-rank matrices beside each adapted
 //! projection, trained while the model's own weights stay as they are.
 //!
-//! The model is run with every adapted weight at `W + s · B · A`, so its
-//! backward gives the gradient `dW` of that sum, and the pair's follow from
-//! it: `dA = s · Bᵀ · dW` and `dB = s · dW · Aᵀ`. Only the pairs are stepped,
-//! and the change of `s · B · A` is added into the weights after each step.
+//! The model reads its weights from the file it starts from and runs every
+//! adapted one as `W + s · B · A` without forming the sum ([`crate::frozen`]).
+//! The pairs are the parameters such a model trains, so a step, a checkpoint
+//! and a node of the channel treat them as they do any model's.
+//!
 //! The adapted projections are attention's, the delta rule's, and every
-//! expert's, routed and shared, of the model's own blocks, and the output
-//! head; the multi-token-prediction block is not adapted.
+//! expert's, routed and shared, or the dense feed-forward's, of the model's
+//! own blocks, and the output head where it is a tensor of its own; the
+//! multi-token-prediction block is not adapted.
 //!
 //! The pairs are written as a `peft` directory, by the module names of the
 //! checkpoint a model of this architecture converts from. The delta rule's
-//! value heads are regrouped by that conversion, so its pairs are written in
-//! the checkpoint's order, as `orangu-server` reads them.
+//! value heads are regrouped by that conversion, and so are the rows of
+//! Llama's query and key, so their pairs are written in the checkpoint's
+//! order, as `orangu-server` reads them.
 
 use crate::aligned::Aligned;
-use crate::model::{TensorSpec, matmul, matmul_add_dx};
-use crate::model4::Config;
+use crate::model::TensorSpec;
+use crate::model4::{Arch, Config};
 use anyhow::{Context, Result, ensure};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -57,22 +59,23 @@ fn default_alpha() -> f32 {
     32.0
 }
 
-/// How a delta-rule projection's value heads lie: after the query and key
-/// rows, from the first row, or along the columns.
+/// How a projection's rows differ from the checkpoint's: the delta rule's
+/// value heads lie in another order after the query and key rows, from the
+/// first row, or along the columns; and a rotation of neighbours has the two
+/// halves of each of its heads interleaved.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Heads {
     AfterQk,
     Rows,
     Columns,
+    Interleaved(usize),
 }
 
-/// One adapted projection: where its weight lies in the model's flat
-/// buffer, and its pair in the adapter's.
+/// One adapted projection, and where its pair lies among the pairs.
 #[derive(Debug, Clone)]
 struct Adapter {
     /// The `peft` module.
     module: String,
-    weight: usize,
     in_dim: usize,
     out_dim: usize,
     /// `A`, `[rank, in]`, then `B`, `[out, rank]`.
@@ -83,10 +86,10 @@ struct Adapter {
 pub struct Lora {
     pub settings: Settings,
     adapters: Vec<Adapter>,
-    /// Every pair, one after another.
-    pub params: Aligned,
-    /// The pairs as tensors, for the optimizer.
+    /// The pairs as tensors, one after another.
     pub specs: Vec<TensorSpec>,
+    /// The model's adapted tensors: where the pairs of each start.
+    tensors: Vec<(String, usize)>,
     scale: f32,
     /// The delta rule's key heads, value heads and their width.
     delta: (usize, usize, usize),
@@ -105,6 +108,9 @@ fn module_of(suffix: &str) -> Option<(&'static str, Option<Heads>)> {
         "ffn_gate_shexp.weight" => ("mlp.shared_expert.gate_proj", None),
         "ffn_up_shexp.weight" => ("mlp.shared_expert.up_proj", None),
         "ffn_down_shexp.weight" => ("mlp.shared_expert.down_proj", None),
+        "ffn_gate.weight" => ("mlp.gate_proj", None),
+        "ffn_up.weight" => ("mlp.up_proj", None),
+        "ffn_down.weight" => ("mlp.down_proj", None),
         "ffn_gate_exps.weight" => ("gate_proj", None),
         "ffn_up_exps.weight" => ("up_proj", None),
         "ffn_down_exps.weight" => ("down_proj", None),
@@ -112,16 +118,22 @@ fn module_of(suffix: &str) -> Option<(&'static str, Option<Heads>)> {
     })
 }
 
+/// Whether pairs may be beside a block's tensor.
+pub fn adapts(suffix: &str) -> bool {
+    module_of(suffix).is_some()
+}
+
 impl Lora {
-    /// Pairs for every projection of `cfg`'s blocks, `A` drawn from `seed`
-    /// and `B` zero, so the model starts as it is.
-    pub fn new(cfg: &Config, specs: &[TensorSpec], settings: &Settings, seed: u64) -> Result<Self> {
+    /// Pairs for every projection of `cfg`'s blocks, whose tensors are
+    /// `specs`.
+    pub fn new(cfg: &Config, specs: &[TensorSpec], settings: &Settings) -> Result<Self> {
         ensure!(settings.rank > 0, "a LoRA's rank has to be positive");
         let rank = settings.rank;
         let mut adapters = Vec::new();
-        let mut pair_specs = Vec::new();
+        let mut pair_specs: Vec<TensorSpec> = Vec::new();
+        let mut tensors = Vec::new();
         let mut at = 0;
-        let mut push = |module: String, weight: usize, dims: &[u64], heads| {
+        let mut push = |module: String, dims: &[u64], heads| {
             let (in_dim, out_dim) = (dims[0] as usize, dims[1] as usize);
             pair_specs.push(TensorSpec {
                 name: format!("{module}.lora_A.weight"),
@@ -135,22 +147,18 @@ impl Lora {
             });
             adapters.push(Adapter {
                 module,
-                weight,
                 in_dim,
                 out_dim,
                 at,
                 heads,
             });
             at += rank * (in_dim + out_dim);
+            at - rank * (in_dim + out_dim)
         };
         for spec in specs {
             if spec.name == "output.weight" {
-                push(
-                    "base_model.model.lm_head".to_string(),
-                    spec.offset,
-                    &spec.dims,
-                    None,
-                );
+                let first = push("base_model.model.lm_head".to_string(), &spec.dims, None);
+                tensors.push((spec.name.clone(), first));
                 continue;
             }
             let Some(rest) = spec.name.strip_prefix("blk.") else {
@@ -168,108 +176,77 @@ impl Lora {
             let Some((module, heads)) = module_of(suffix) else {
                 continue;
             };
+            let heads = match (cfg.arch, suffix) {
+                (Arch::Llama, "attn_q.weight") => Some(Heads::Interleaved(cfg.heads)),
+                (Arch::Llama, "attn_k.weight") => Some(Heads::Interleaved(cfg.kv_heads)),
+                _ => heads,
+            };
             let prefix = format!("base_model.model.model.layers.{layer}");
-            if spec.dims.len() == 3 {
-                let each = (spec.dims[0] * spec.dims[1]) as usize;
-                for e in 0..spec.dims[2] as usize {
-                    push(
-                        format!("{prefix}.mlp.experts.{e}.{module}"),
-                        spec.offset + e * each,
-                        &spec.dims,
-                        heads,
-                    );
-                }
-            } else {
-                push(format!("{prefix}.{module}"), spec.offset, &spec.dims, heads);
+            let module = |e: usize| match spec.dims.len() {
+                3 => format!("{prefix}.mlp.experts.{e}.{module}"),
+                _ => format!("{prefix}.{module}"),
+            };
+            let first = push(module(0), &spec.dims, heads);
+            for e in 1..spec.dims.get(2).map_or(1, |&n| n as usize) {
+                push(module(e), &spec.dims, heads);
             }
+            tensors.push((spec.name.clone(), first));
         }
         ensure!(!adapters.is_empty(), "the model has no projection to adapt");
-        let mut params = Aligned::zeros(at);
-        let mut rng = crate::model::Rng::new(seed ^ 0x4c6f_5241);
-        for a in &adapters {
-            // Kaiming-uniform, as `peft` draws `A`.
-            let bound = 1.0 / (a.in_dim as f32).sqrt();
-            for v in &mut params[a.at..a.at + rank * a.in_dim] {
-                *v = (2.0 * rng.next_f32() - 1.0) * bound;
-            }
-        }
         Ok(Lora {
             settings: settings.clone(),
             adapters,
-            params,
             specs: pair_specs,
+            tensors,
             scale: settings.alpha / rank as f32,
             delta: (cfg.ssm_k_heads, cfg.ssm_v_heads, cfg.ssm_dim),
         })
     }
 
+    /// The pairs a run starts from: `A` drawn from `seed` and `B` zero, so
+    /// the model starts as it is.
+    pub fn draw(&self, seed: u64) -> Result<Aligned> {
+        let mut params = Aligned::state(self.len(), Aligned::zeros)?;
+        let mut rng = crate::model::Rng::new(seed ^ 0x4c6f_5241);
+        for a in &self.adapters {
+            // Kaiming-uniform, as `peft` draws `A`.
+            let bound = 1.0 / (a.in_dim as f32).sqrt();
+            for v in &mut params[a.at..a.at + self.settings.rank * a.in_dim] {
+                *v = (2.0 * rng.next_f32() - 1.0) * bound;
+            }
+        }
+        Ok(params)
+    }
+
     /// Parameters the pairs hold.
     pub fn len(&self) -> usize {
-        self.params.len()
+        self.specs.last().map_or(0, |s| s.offset + s.len())
     }
 
-    /// Each pair's gradient from the model's: `dA = s · Bᵀ · dW` and
-    /// `dB = s · dW · Aᵀ`.
-    pub fn gradient(&self, model: &[f32]) -> Aligned {
-        let rank = self.settings.rank;
-        let mut out = Aligned::zeros(self.params.len());
-        let parts = split(
-            &mut out,
-            self.adapters
-                .iter()
-                .map(|a| (a.at, rank * (a.in_dim + a.out_dim))),
-        );
-        parts
-            .into_par_iter()
-            .zip(self.adapters.par_iter())
-            .for_each(|(part, a)| {
-                let (i, o) = (a.in_dim, a.out_dim);
-                let dw = &model[a.weight..a.weight + o * i];
-                let pa = &self.params[a.at..a.at + rank * i];
-                let pb = &self.params[a.at + rank * i..a.at + rank * (i + o)];
-                let (da, db) = part.split_at_mut(rank * i);
-                let bt = transpose(pb, o, rank);
-                matmul_add_dx(da, &bt, dw, rank, i, o);
-                matmul(db, dw, pa, o, i, rank);
-                for v in part.iter_mut() {
-                    *v *= self.scale;
-                }
-            });
-        out
+    /// What `B · A` is scaled by.
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
-    /// Adds `s · B · A` of the pairs as they are into `weights`, times
-    /// `sign`: `-1` before a step and `1` after it moves the weights by the
-    /// step's change.
-    pub fn fold(&self, weights: &mut [f32], sign: f32) {
-        let rank = self.settings.rank;
-        let mut order: Vec<&Adapter> = self.adapters.iter().collect();
-        order.sort_by_key(|a| a.weight);
-        let parts = split(
-            weights,
-            order.iter().map(|a| (a.weight, a.in_dim * a.out_dim)),
-        );
-        parts.into_par_iter().zip(order).for_each(|(w, a)| {
-            let (i, o) = (a.in_dim, a.out_dim);
-            let pa = &self.params[a.at..a.at + rank * i];
-            let pb: Vec<f32> = self.params[a.at + rank * i..a.at + rank * (i + o)]
-                .iter()
-                .map(|v| v * self.scale * sign)
-                .collect();
-            matmul_add_dx(w, &pb, pa, o, i, rank);
-        });
+    /// Where the pairs of the model's tensor `name` start, and how long each
+    /// is: one, or one per expert.
+    pub fn pairs_of(&self, name: &str) -> Option<(usize, usize)> {
+        let &(_, at) = self.tensors.iter().find(|(n, _)| n == name)?;
+        let i = self.adapters.partition_point(|a| a.at < at);
+        let a = &self.adapters[i];
+        Some((at, self.settings.rank * (a.in_dim + a.out_dim)))
     }
 
     /// Writes the pairs as a `peft` directory: `adapter_model.safetensors`
     /// and `adapter_config.json`.
-    pub fn save(&self, dir: &Path) -> Result<()> {
+    pub fn save(&self, params: &[f32], dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let rank = self.settings.rank;
         let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         for a in &self.adapters {
             let (i, o) = (a.in_dim, a.out_dim);
-            let mut pa = self.params[a.at..a.at + rank * i].to_vec();
-            let mut pb = self.params[a.at + rank * i..a.at + rank * (i + o)].to_vec();
+            let mut pa = params[a.at..a.at + rank * i].to_vec();
+            let mut pb = params[a.at + rank * i..a.at + rank * (i + o)].to_vec();
             match a.heads {
                 Some(Heads::AfterQk) => {
                     let (k, _, d) = self.delta;
@@ -283,6 +260,7 @@ impl Lora {
                     let (_, _, d) = self.delta;
                     pa = self.untile(pa, rank, i, 0, d);
                 }
+                Some(Heads::Interleaved(heads)) => pb = halves(&pb, rank, o / heads),
                 None => {}
             }
             tensors.push((format!("{}.lora_A.weight", a.module), vec![rank, i], pa));
@@ -342,27 +320,20 @@ impl Lora {
     }
 }
 
-fn transpose(m: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0.0; m.len()];
-    for r in 0..rows {
-        for c in 0..cols {
-            out[c * rows + r] = m[r * cols + c];
+/// The rows of `values`, `width` long and `per_head` to a head, with the
+/// interleaved halves of each head one after the other: the inverse of what
+/// a conversion does.
+fn halves(values: &[f32], width: usize, per_head: usize) -> Vec<f32> {
+    let half = per_head / 2;
+    let mut out = vec![0.0; values.len()];
+    for (head, out) in values
+        .chunks(per_head * width)
+        .zip(out.chunks_mut(per_head * width))
+    {
+        for (row, values) in head.chunks(width).enumerate() {
+            let to = row % 2 * half + row / 2;
+            out[to * width..(to + 1) * width].copy_from_slice(values);
         }
-    }
-    out
-}
-
-/// The disjoint ranges `(start, len)` of `buffer`, ascending, as slices.
-fn split(mut buffer: &mut [f32], ranges: impl Iterator<Item = (usize, usize)>) -> Vec<&mut [f32]> {
-    let mut out = Vec::new();
-    let mut consumed = 0;
-    for (start, len) in ranges {
-        let rest = std::mem::take(&mut buffer);
-        let (_, rest) = rest.split_at_mut(start - consumed);
-        let (part, rest) = rest.split_at_mut(len);
-        out.push(part);
-        buffer = rest;
-        consumed = start + len;
     }
     out
 }
@@ -397,49 +368,116 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model4::Model;
-    use crate::model4::tests::every_tiny;
+    use crate::frozen::{Beside, kept_in_file, transpose};
+    use crate::jobs::ModelRef;
+    use crate::model::{Rng, matmul, matmul_add_dx};
+    use crate::model4::tests::{every_plain, every_tiny, tiny_of};
+    use crate::model4::{Layout, Model};
+    use crate::moments::Moments;
+    use crate::train::{Network, Optimizer};
+    use orangu::quantize::{GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
 
     const TOKENS: [u32; 10] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
     const TARGETS: [u32; 10] = [1, 4, 1, 5, 9, 2, 6, 5, 3, 5];
 
-    /// A model with pairs whose `B` is not zero, folded in.
-    fn adapted(cfg: crate::model4::Config) -> (Model, Lora, Aligned) {
-        let mut model = Model::new(cfg.clone(), 11);
-        let settings = Settings {
-            rank: 2,
-            alpha: 4.0,
+    /// A file of `cfg`'s model, its large weights as `ggml_type`, and the
+    /// model beside it, its pairs' `B` not zero.
+    fn beside(cfg: &Config, ggml_type: u32) -> (tempfile::TempDir, Model) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.gguf");
+        crate::init::tests::write_as(
+            &Model::new(cfg.clone(), 11),
+            &path,
+            &|name| {
+                if kept_in_file(name) {
+                    ggml_type
+                } else {
+                    GGML_TYPE_F32
+                }
+            },
+            None,
+        );
+        let cfg = Config {
+            beside: Some(Beside {
+                file: ModelRef::of(&path).unwrap(),
+                lora: Settings {
+                    rank: 2,
+                    alpha: 4.0,
+                },
+            }),
+            ..cfg.clone()
         };
-        let mut lora = Lora::new(&cfg, &model.layout.specs, &settings, 3).unwrap();
-        let mut rng = crate::model::Rng::new(9);
-        for v in lora.params.iter_mut() {
+        let mut model = Model::adapted(cfg, 3).unwrap();
+        let mut rng = Rng::new(9);
+        for v in model.parts().0.iter_mut() {
             *v += 0.3 * (2.0 * rng.next_f32() - 1.0);
         }
-        let base = model.params.clone();
-        lora.fold(&mut model.params, 1.0);
-        (model, lora, base)
+        (dir, model)
     }
 
-    fn loss(model: &mut Model, lora: &Lora, base: &Aligned) -> f64 {
-        model.params.copy_from_slice(base);
-        lora.fold(&mut model.params, 1.0);
-        // The indexer's own loss trains the indexer alone.
-        let l = model.forward_backward(&TOKENS, &TARGETS, None);
-        (l.ce + l.aux + l.weighted_head()) as f64
+    /// The same model with every weight in memory, the pairs added in.
+    fn merged(model: &Model) -> Model {
+        let cfg = Config {
+            beside: None,
+            ..model.cfg.clone()
+        };
+        let layout = Layout::new(&cfg);
+        let mut params = Aligned::zeros(layout.total);
+        for (spec, (name, _)) in layout.specs.iter().zip(model.file_specs()) {
+            let out = &mut params[spec.offset..spec.offset + spec.len()];
+            out.copy_from_slice(&model.file_values(&name).unwrap());
+            if spec.name.ends_with("ssm_a_log") {
+                out.iter_mut().for_each(|v| *v = (-*v).ln());
+            }
+        }
+        Model::assemble(cfg, params).unwrap()
+    }
+
+    /// A model wide enough for a type of 32-wide blocks. Every token takes
+    /// every expert, so the loss has no jump where a choice changes.
+    fn wide() -> Config {
+        Config {
+            experts_used: tiny_of(Arch::Qwen35Moe).experts,
+            hidden: 64,
+            expert_ffn: 32,
+            shared_ffn: 32,
+            head_dim: 16,
+            ssm_dim: 16,
+            ..tiny_of(Arch::Qwen35Moe)
+        }
+    }
+
+    fn gradient(model: &Model) -> Aligned {
+        let mut grads = Aligned::zeros(model.gradient_len());
+        model.forward_backward(&TOKENS, &TARGETS, Some(&mut grads));
+        grads
     }
 
     /// The pairs' gradients against central differences, on the largest
     /// entries of attention's, the delta rule's and an expert's pairs.
     #[test]
     fn pair_gradients_match_finite_differences() {
-        for cfg in every_tiny() {
-            let (mut model, mut lora, base) = adapted(cfg.clone());
-            let mut grads = Aligned::zeros(model.layout.total);
-            model.forward_backward(&TOKENS, &TARGETS, Some(&mut grads));
-            let analytic = lora.gradient(&grads);
+        for (cfg, ggml_type) in every_tiny()
+            .chain(every_plain())
+            .flat_map(|cfg| [(cfg.clone(), GGML_TYPE_F32), (cfg, GGML_TYPE_BF16)])
+            .chain([(wide(), GGML_TYPE_Q8_0)])
+        {
+            let (_dir, mut model) = beside(&cfg, ggml_type);
+            let analytic = gradient(&model);
+            // The indexer's own loss trains the indexer alone.
+            let loss = |model: &Model| {
+                let l = model.forward_backward(&TOKENS, &TARGETS, None);
+                (l.ce + l.aux + l.weighted_head()) as f64
+            };
             let mut checked = 0;
-            for spec in lora.specs.clone() {
-                let wanted = ["q_proj", "in_proj_qkv", "out_proj", "experts.1.up_proj"];
+            for spec in model.frozen.as_ref().unwrap().lora.specs.clone() {
+                let wanted = [
+                    "q_proj",
+                    "in_proj_qkv",
+                    "out_proj",
+                    "experts.1.up_proj",
+                    "mlp.down_proj",
+                ];
                 if !wanted.iter().any(|w| spec.name.contains(w))
                     || !spec.name.contains("layers.0.") && !spec.name.contains("layers.3.")
                 {
@@ -451,12 +489,12 @@ mod tests {
                     .max_by(|&a, &b| analytic[a].abs().total_cmp(&analytic[b].abs()))
                     .unwrap();
                 let h = 1e-3f32;
-                let keep = lora.params[at];
-                lora.params[at] = keep + h;
-                let up = loss(&mut model, &lora, &base);
-                lora.params[at] = keep - h;
-                let down = loss(&mut model, &lora, &base);
-                lora.params[at] = keep;
+                let keep = model.params[at];
+                model.params[at] = keep + h;
+                let up = loss(&model);
+                model.params[at] = keep - h;
+                let down = loss(&model);
+                model.params[at] = keep;
                 let numeric = ((up - down) / (2.0 * h as f64)) as f32;
                 let a = analytic[at];
                 let noise = f32::EPSILON * (up.abs() as f32).max(1.0) / h;
@@ -472,19 +510,129 @@ mod tests {
         }
     }
 
+    /// The pairs' gradients are what the gradient `dW` of the whole weight
+    /// gives, `dA = s · Bᵀ · dW` and `dB = s · dW · Aᵀ`, whatever type the
+    /// file has the weight in.
+    #[test]
+    fn pair_gradients_are_the_whole_weights() {
+        for (cfg, ggml_type) in every_tiny()
+            .chain(every_plain())
+            .flat_map(|cfg| [(cfg.clone(), GGML_TYPE_F32), (cfg, GGML_TYPE_BF16)])
+            .chain([(wide(), GGML_TYPE_Q8_0)])
+        {
+            let (_dir, model) = beside(&cfg, ggml_type);
+            let ours = gradient(&model);
+            let whole = merged(&model);
+            let of_whole = gradient(&whole);
+            let lora = &model.frozen.as_ref().unwrap().lora;
+            let rank = lora.settings.rank;
+            let mut compared = 0;
+            for spec in &whole.layout.specs {
+                let Some((at, size)) = lora.pairs_of(&spec.name) else {
+                    continue;
+                };
+                let (i, o) = (spec.dims[0] as usize, spec.dims[1] as usize);
+                for e in 0..spec.len() / (i * o) {
+                    let from = spec.offset + e * i * o;
+                    let dw = &of_whole[from..from + i * o];
+                    let range = at + e * size..at + (e + 1) * size;
+                    let (a, b) = model.params[range.clone()].split_at(rank * i);
+                    let mut wanted = vec![0.0f32; size];
+                    let (da, db) = wanted.split_at_mut(rank * i);
+                    matmul_add_dx(da, &transpose(b, o, rank), dw, rank, i, o);
+                    matmul(db, dw, a, o, i, rank);
+                    wanted.iter_mut().for_each(|v| *v *= lora.scale());
+                    let largest = wanted.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    for (a, b) in ours[range].iter().zip(&wanted) {
+                        assert!(
+                            (a - b).abs() <= 1e-3 * largest + 1e-7,
+                            "{} {} {e}: {a} and {b}, the largest {largest}",
+                            cfg.arch.name(),
+                            spec.name
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+            assert_eq!(compared, lora.adapters.len());
+        }
+    }
+
+    /// A run stopped after two steps and carried on from its checkpoint ends
+    /// with the pairs of one that was not, bit for bit, and neither writes
+    /// into the file they are trained beside.
+    #[test]
+    fn a_resumed_run_ends_where_an_unbroken_one_does() {
+        for (cfg, ggml_type) in [
+            (tiny_of(Arch::Qwen4Exp), GGML_TYPE_BF16),
+            (wide(), GGML_TYPE_Q8_0),
+            (tiny_of(Arch::Llama), GGML_TYPE_BF16),
+            (tiny_of(Arch::Qwen3Moe), GGML_TYPE_BF16),
+        ] {
+            for kept in [Moments::F32, Moments::Bf16] {
+                let (dir, start) = beside(&cfg, ggml_type);
+                let base = dir.path().join("base.gguf");
+                let before = std::fs::read(&base).unwrap();
+                let cfg = start.cfg.clone();
+                let step = |model: &mut Model, optimizer: &mut Optimizer| {
+                    let grads = gradient(model);
+                    let (params, specs) = model.parts();
+                    let grads = &grads[..params.len()];
+                    optimizer.apply(params, grads, specs, 1e-3, 0.0, 1.0);
+                };
+                let mut whole = start;
+                let mut optimizer = Optimizer::create(whole.params().len(), kept).unwrap();
+                let checkpoint = dir.path().join("run.ckpt");
+                for at in 0..4 {
+                    if at == 2 {
+                        let cursor = crate::windows::Windows::new(
+                            1,
+                            32,
+                            crate::windows::Mix::new([(0..1000, 1.0)]),
+                        )
+                        .cursor();
+                        crate::train::save(&checkpoint, &whole, &optimizer, 2, cursor).unwrap();
+                    }
+                    step(&mut whole, &mut optimizer);
+                }
+                let (mut resumed, mut optimizer, at) =
+                    crate::train::load::<Model>(&checkpoint, &cfg, kept).unwrap();
+                assert_eq!(at, 2);
+                assert_ne!(resumed.params(), whole.params());
+                for _ in at..4 {
+                    step(&mut resumed, &mut optimizer);
+                }
+                let bits =
+                    |m: &Model| -> Vec<u32> { m.params().iter().map(|v| v.to_bits()).collect() };
+                assert!(bits(&resumed) == bits(&whole));
+                assert!(std::fs::read(&base).unwrap() == before);
+
+                // Other pairs, or pairs beside another file, are not these.
+                let mut other = cfg.clone();
+                other.beside.as_mut().unwrap().lora.rank = 3;
+                assert!(crate::train::load::<Model>(&checkpoint, &other, kept).is_err());
+                let mut other = cfg.clone();
+                other.beside.as_mut().unwrap().file.digest[0] ^= 1;
+                assert!(crate::train::load::<Model>(&checkpoint, &other, kept).is_err());
+                let other = Config {
+                    beside: None,
+                    ..cfg.clone()
+                };
+                assert!(crate::train::load::<Model>(&checkpoint, &other, kept).is_err());
+            }
+        }
+    }
+
     /// The pairs, written as `peft` and merged by the server into the model
     /// they were trained beside, give the trainer's logits.
     #[test]
     fn the_server_merges_what_was_trained() {
-        for cfg in every_tiny() {
-            let (model, lora, base) = adapted(cfg.clone());
-            let dir = tempfile::tempdir().unwrap();
+        for cfg in every_tiny().chain(every_plain()) {
+            let (dir, model) = beside(&cfg, GGML_TYPE_F32);
             let path = dir.path().join("base.gguf");
-            let mut plain = Model::new(cfg.clone(), 11);
-            plain.params.copy_from_slice(&base);
-            crate::init::tests::write(&plain, &path, orangu::quantize::GGML_TYPE_F32, None);
             let adapter = dir.path().join("adapter");
-            lora.save(&adapter).unwrap();
+            let lora = &model.frozen.as_ref().unwrap().lora;
+            lora.save(model.params(), &adapter).unwrap();
 
             let mut loaded = orangu::engine::loader::LoadedModel::open(&path).unwrap();
             let pairs = orangu::engine::text_lora::TextLora::open(
@@ -502,15 +650,22 @@ mod tests {
                 .forward_all_logits(&mut cache, &TOKENS, 0, 0)
                 .unwrap();
             let ours = model.logits(&TOKENS);
-            let before = plain.logits(&TOKENS);
+            let before = Model::new(cfg.clone(), 11).logits(&TOKENS);
             let v = cfg.vocab;
-            // The pairs change the answer, and the server gives the changed one.
+            // The pairs change the answer, and the server gives the changed
+            // one; so does the merged model this tool writes.
             assert!(ours.iter().zip(&before).any(|(a, b)| (a - b).abs() > 1e-2));
+            let written = merged(&model).logits(&TOKENS);
             for (i, row) in theirs.iter().enumerate() {
-                for (a, b) in row.iter().zip(&ours[i * v..(i + 1) * v]) {
+                for ((a, b), c) in row
+                    .iter()
+                    .zip(&ours[i * v..(i + 1) * v])
+                    .zip(&written[i * v..(i + 1) * v])
+                {
                     assert!(
-                        (a - b).abs() < 1e-3 * (1.0 + b.abs()),
-                        "{} position {i}: server {a}, trainer {b}",
+                        (a - b).abs() < 1e-3 * (1.0 + b.abs())
+                            && (c - b).abs() < 1e-3 * (1.0 + b.abs()),
+                        "{} position {i}: server {a}, trainer {b}, merged {c}",
                         cfg.arch.name()
                     );
                 }

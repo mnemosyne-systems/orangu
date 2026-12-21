@@ -616,7 +616,7 @@ pub fn resolve_arch_family(architecture: &str) -> Result<ArchFamily> {
 /// [`tests::the_supported_listing_names_every_family`] binds it to
 /// [`ArchFamily`] through an exhaustive `match`, so adding a variant without
 /// adding its names stops compiling rather than shipping a short list.
-fn supported_architecture_names() -> Vec<&'static str> {
+pub fn supported_architecture_names() -> Vec<&'static str> {
     LLAMA_STYLE_ARCHITECTURES
         .iter()
         .chain(GEMMA_ARCHITECTURES)
@@ -793,6 +793,7 @@ struct TensorLocation {
     bytes: TensorBytes,
 }
 
+#[derive(Clone)]
 pub struct LoadedModel {
     pub config: ModelConfig,
     /// The GGUF file's raw metadata key/value pairs — beyond the common

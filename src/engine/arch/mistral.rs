@@ -63,13 +63,12 @@ use crate::engine::tensor;
 /// 1. **YaRN.** This module builds `RopeParams` with a `freq_scale`, an
 ///    `attn_factor` and an `ext_factor` ramp whenever the GGUF says
 ///    `rope.scaling.type = "yarn"`, which Ministral-3-3B does. The fused
-///    chain's RoPE now carries those terms (`vulkan::RopeYarn`); before it did,
-///    handing it this checkpoint would have rotated by the unscaled angle — no
-///    wrong shape, no assertion, just a quietly wrong answer.
-/// 2. **The attention temperature scale.** The chain has no term for it, so
-///    the path is *gated* on it being the identity rather than taught it. That
-///    is not a compromise here: see [`MistralModel::attn_temperature`], it is
-///    exactly 1.0 for every position below `n_ctx_orig`.
+///    chain's RoPE carries those terms (`vulkan::RopeYarn`).
+/// 2. **The attention temperature scale.** One factor on a token's whole
+///    query, so it is the same factor on its scores: the device paths take it
+///    in their score scale ([`MistralModel::score_scale`]), for passes whose
+///    tokens all have the same one. It changes every `n_ctx_orig` positions,
+///    and a prompt chunk is split there.
 struct MistralLayer {
     attn_norm: Vec<f32>,
     wq: QuantMatrix,
@@ -187,6 +186,20 @@ impl MistralModel {
         }
     }
 
+    /// What the scores of the token at `pos` are multiplied by before the
+    /// softmax, its temperature included.
+    fn score_scale(&self, pos: usize) -> f32 {
+        self.attn_temperature(pos) / (self.head_dim() as f32).sqrt()
+    }
+
+    /// How many positions from `pos` on have its temperature.
+    fn positions_alike(&self, pos: usize) -> usize {
+        match self.attn_temp_scale {
+            Some(_) => self.rope.n_ctx_orig - pos % self.rope.n_ctx_orig,
+            None => usize::MAX,
+        }
+    }
+
     fn head_dim(&self) -> usize {
         self.config.head_dim
     }
@@ -291,12 +304,6 @@ impl MistralModel {
         {
             return None;
         }
-        // The chain applies no temperature to Q. Below `n_ctx_orig` this is
-        // exactly 1.0 and the omission is not an approximation; at or past it
-        // the step-by-step path takes over rather than dropping the term.
-        if self.attn_temperature(start_pos) != 1.0 {
-            return None;
-        }
         if !vulkan.prefill_attention_enabled() {
             return None;
         }
@@ -365,7 +372,7 @@ impl MistralModel {
                     // Causal to this position, no sliding window.
                     window_start: 0,
                     window: None,
-                    scale: 1.0 / (head_dim as f32).sqrt(),
+                    scale: self.score_scale(start_pos),
                     cache: &mut cache.layers[il],
                     wo: &layer.wo,
                     attn_post_norm: None,
@@ -556,11 +563,10 @@ impl MistralModel {
     }
 
     /// Layer `il` as the device-resident stream runs it, a prompt chunk's
-    /// or a batched decode step's.
-    fn resident_layer(&self, il: usize) -> super::ResidentLayer<'_> {
+    /// or a batched decode step's, for tokens with the temperature of `pos`.
+    fn resident_layer(&self, il: usize, pos: usize) -> super::ResidentLayer<'_> {
         let cfg = &self.config;
         let layer = &self.layers[il];
-        let head_dim = self.head_dim();
         let yarn = crate::engine::backend::vulkan::RopeYarn::from_params(&self.rope);
         super::ResidentLayer {
             attn_norm: &layer.attn_norm,
@@ -578,7 +584,7 @@ impl MistralModel {
             rope_freq_base: cfg.rope_freq_base,
             freq_factors: None,
             n_swa: 0,
-            scale: 1.0 / (head_dim as f32).sqrt(),
+            scale: self.score_scale(pos),
             wo: &layer.wo,
             ffn_norm: &layer.ffn_norm,
             ffn_gate: &layer.w_gate,
@@ -608,22 +614,35 @@ impl MistralModel {
             return Ok(None);
         };
         vulkan.fill_deferred_kv_rows(cache);
-        let x = self.token_embeddings(tokens)?;
-        let head_dim = self.head_dim();
-        super::run_layers_resident(
-            vulkan,
-            cache,
-            tokens,
-            &x,
-            start_pos,
-            want_x,
-            cfg.n_head,
-            cfg.n_head_kv,
-            head_dim,
-            cfg.rms_eps,
-            0..self.layers.len(),
-            |il| self.resident_layer(il),
-        )
+        let mut out = Vec::new();
+        let mut done = 0;
+        while done < tokens.len() {
+            let pos = start_pos + done;
+            let run = self.positions_alike(pos).min(tokens.len() - done);
+            let part = &tokens[done..done + run];
+            let x = self.token_embeddings(part)?;
+            let Some(x) = super::run_layers_resident(
+                vulkan,
+                cache,
+                part,
+                &x,
+                pos,
+                want_x,
+                cfg.n_head,
+                cfg.n_head_kv,
+                self.head_dim(),
+                cfg.rms_eps,
+                0..self.layers.len(),
+                |il| self.resident_layer(il, pos),
+            )?
+            else {
+                anyhow::ensure!(done == 0, "the device gave up inside a prompt chunk");
+                return Ok(None);
+            };
+            out.extend(x);
+            done += run;
+        }
+        Ok(Some(out))
     }
 
     /// One decode step for several sequences on the device-resident stream,
@@ -656,6 +675,17 @@ impl MistralModel {
                 },
             "one token per row of the pass"
         );
+        // The rows share one score scale, so they are decoded apart when
+        // their positions differ in temperature.
+        let pos = rows[0].pos;
+        let alike = |row: usize, width: usize| {
+            let first = rows[row].pos;
+            self.attn_temperature(first) == self.attn_temperature(pos)
+                && width <= self.positions_alike(first)
+        };
+        if !(0..rows.len()).all(|i| alike(i, widths.get(i).copied().unwrap_or(1))) {
+            return Ok(None);
+        }
         let cfg = &self.config;
         let x = self.token_embeddings(tokens)?;
         let slots = super::batch_sample_slots(rows, widths);
@@ -670,12 +700,11 @@ impl MistralModel {
             cfg.rms_eps,
             0,
             0..self.layers.len(),
-            |il| self.resident_layer(il),
+            |il| self.resident_layer(il, pos),
         )?
         else {
             return Ok(None);
         };
-        let pos = rows.first().map_or(0, |r| r.pos);
         if let Some(samples) = samples.filter(|_| vulkan.gpu_sample())
             && let Some(outcomes) = vulkan.decode_batch_tail(
                 crate::engine::backend::vulkan::AttnOutSrc::Gpu(&h_dev, 0, n_rows),

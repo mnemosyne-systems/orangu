@@ -5637,7 +5637,7 @@ four heads of its own small query and key projections — that scores whole
 blocks of `attention.compress_ratios` (4) consecutive cached positions,
 each block represented by the mean of its members' keys, and the real
 attention then sees only the best `attention.indexer.top_k` (2048) of them
-plus the always-visible incomplete tail. Below `top_k + 4 - 1` cached
+plus the always-visible incomplete tail. Up to `top_k + 4 - 1` cached
 positions the selection cannot change the answer — every visible position
 is chosen — so short contexts skip the indexer entirely and take the
 ordinary dense path.

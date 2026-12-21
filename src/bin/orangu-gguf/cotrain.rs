@@ -140,15 +140,16 @@ impl<N: Network + Send> Trainee for Held<N> {
 
 /// A model of `kind` and `config`, its parameters zero until loaded.
 pub fn trainee(kind: u32, config: &[u8]) -> Result<Box<dyn Trainee>> {
-    if Arch::of_kind(kind).is_none() {
+    if Arch::of_kind(kind & !crate::model4::beside_a_file(kind)).is_none() {
         bail!("a gguf node does not train models of kind {kind}");
     }
     let cfg = Model::read_config(kind, &mut &config[..])?;
-    let len = Model::parameters(&cfg);
+    let len = Model::parameters(&cfg)?;
     crate::state::node_holds(len)?;
+    let model = Model::assemble(cfg, Aligned::zeros(len))?;
     Ok(Box::new(Held {
-        model: Model::assemble(cfg, Aligned::zeros(len)),
-        grads: Aligned::zeros(len),
+        grads: Aligned::zeros(model.gradient_len()),
+        model,
         version: 0,
     }))
 }
@@ -568,7 +569,10 @@ impl Wire {
                     let (bytes, secs) = *m.lock().unwrap();
                     if bytes > 0 { secs / bytes as f64 } else { 1e-9 }
                 };
-                self.ratio / rate + per_byte(&self.coded) + per_byte(&self.decoded) < 1.0 / rate
+                // A piece is coded while the one before it travels, so the
+                // slower of the two is what a byte costs.
+                let travel = self.ratio / rate + per_byte(&self.decoded);
+                per_byte(&self.coded).max(travel) < 1.0 / rate
             }
         }
     }
@@ -670,22 +674,12 @@ pub fn step<N: Network>(
 ) -> Result<Step> {
     let len = grads.len();
     wire.begin(model.params().len());
-    // Coded before the step's own passes take the cores, when a node is
-    // expected to take it.
-    if links
+    // Coded beside the step, piece by piece in order, when a node is expected
+    // to take it: a link sends each piece once it is there, and this node's
+    // own passes do not wait for the rest.
+    let codes = links
         .iter()
-        .any(|l| wire.takes_change(wire.version, &l.found.name))
-    {
-        let began = Instant::now();
-        let params = model.params();
-        for (i, piece) in params.chunks(PIECE).enumerate() {
-            wire.piece(i, piece);
-        }
-        eprintln!(
-            "train: parameters' change coded in {:.1} s",
-            began.elapsed().as_secs_f64()
-        );
-    }
+        .any(|l| wire.takes_change(wire.version, &l.found.name));
     let coding: &Wire = wire;
     let keep = spare.len();
     let shared = Mutex::new(Shared {
@@ -782,6 +776,18 @@ pub fn step<N: Network>(
     // it took here.
     let mut slow: Vec<Option<(f64, f64)>> = vec![None; links.len()];
     std::thread::scope(|scope| {
+        if codes {
+            scope.spawn(|| {
+                let began = Instant::now();
+                for (i, piece) in model.params().chunks(PIECE).enumerate() {
+                    coding.piece(i, piece);
+                }
+                eprintln!(
+                    "train: parameters' change coded in {:.1} s, beside the step",
+                    began.elapsed().as_secs_f64()
+                );
+            });
+        }
         let mut handles = Vec::new();
         for (l, link) in links.iter_mut().enumerate() {
             let (pick, deliver, buffer, shared, lost, cut) =
@@ -1157,6 +1163,20 @@ pub(crate) mod tests {
         assert!(!wire.takes_change(held + 1, "fast"));
         wire.coding = Coding::Off;
         assert!(!wire.takes_change(held, "slow"));
+
+        // Coding as long as the change takes to travel, which together are
+        // longer than the floats: it is done while the pieces travel, so it
+        // still pays.
+        wire.coding = Coding::Auto;
+        wire.moved("even", 1_000_000_000, 1.0);
+        *wire.decoded.lock().unwrap() = (1_000_000_000, 0.1);
+        *wire.coded.lock().unwrap() = (1_000_000_000, 0.6);
+        assert!(wire.takes_change(held, "even"));
+        *wire.coded.lock().unwrap() = (1_000_000_000, 1.1);
+        assert!(
+            !wire.takes_change(held, "even"),
+            "coding slower than the floats"
+        );
     }
 
     fn settings() -> Settings {

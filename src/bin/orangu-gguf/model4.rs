@@ -69,6 +69,7 @@
 
 use crate::accel;
 use crate::aligned::Aligned;
+use crate::frozen::{Weight, in_file};
 use crate::gemm::{View, library};
 use crate::model::{
     self, Rng, attention, attention_backward, grad_slice, matmul, matmul_add_dw, matmul_add_dx,
@@ -87,17 +88,41 @@ pub enum Arch {
     Qwen4Exp,
     /// One residual stream, each sub-layer behind an RMSNorm.
     Qwen35Moe,
+    /// One residual stream of attention and a SwiGLU, or routed experts.
+    /// These are adapted, never trained whole.
+    Llama,
+    Qwen2,
+    Qwen3,
+    Qwen3Moe,
 }
 
 impl Arch {
+    /// The architectures a run trains whole.
     pub const ALL: [Arch; 2] = [Arch::Qwen4Exp, Arch::Qwen35Moe];
+    /// Those only a LoRA is trained on, beside a model's file.
+    pub const ADAPTED: [Arch; 4] = [Arch::Llama, Arch::Qwen2, Arch::Qwen3, Arch::Qwen3Moe];
 
     /// `general.architecture`, and what a manifest calls it.
     pub fn name(self) -> &'static str {
         match self {
             Arch::Qwen4Exp => "qwen4exp",
             Arch::Qwen35Moe => "qwen35moe",
+            Arch::Llama => "llama",
+            Arch::Qwen2 => "qwen2",
+            Arch::Qwen3 => "qwen3",
+            Arch::Qwen3Moe => "qwen3moe",
         }
+    }
+
+    /// Whether only a LoRA is trained on it.
+    pub fn only_adapted(self) -> bool {
+        Arch::ADAPTED.contains(&self)
+    }
+
+    /// The architecture a model file says it is of.
+    pub fn of_file(name: &str) -> Option<Arch> {
+        let mut all = Arch::ALL.into_iter().chain(Arch::ADAPTED);
+        all.find(|a| a.name() == name)
     }
 
     pub fn named(name: &str) -> Option<Arch> {
@@ -112,6 +137,11 @@ impl Arch {
             (Arch::Qwen35Moe, false) => 3,
             (Arch::Qwen4Exp, true) => 4,
             (Arch::Qwen35Moe, true) => 5,
+            // No head is trained on these.
+            (Arch::Llama, _) => 6,
+            (Arch::Qwen2, _) => 7,
+            (Arch::Qwen3, _) => 8,
+            (Arch::Qwen3Moe, _) => 9,
         }
     }
 
@@ -121,8 +151,24 @@ impl Arch {
         Arch::ALL
             .into_iter()
             .flat_map(|a| [(a, false), (a, true)])
+            .chain(Arch::ADAPTED.map(|a| (a, false)))
             .find(|&(a, mtp)| a.kind(mtp) == kind)
     }
+}
+
+/// What a model that is only adapted has or has not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plain {
+    /// The dense feed-forward's width; 0 where every block routes experts.
+    pub ffn: usize,
+    /// Biases on the query, key and value projections.
+    pub bias: bool,
+    /// Norms on each head's query and key.
+    pub qk_norm: bool,
+    /// The output projection is the token embedding.
+    pub tied: bool,
+    /// The file divides the rotation's frequencies by a tensor of its own.
+    pub rope_factors: bool,
 }
 
 /// Everything needed to build and train one model.
@@ -183,6 +229,10 @@ pub struct Config {
     pub ple: Option<PleConfig>,
     /// Whether a multi-token-prediction head follows the last block.
     pub mtp: bool,
+    /// The file the weights stay in when a LoRA is trained beside them.
+    pub beside: Option<crate::frozen::Beside>,
+    /// Set for the architectures that are only adapted.
+    pub plain: Option<Plain>,
 }
 
 impl Config {
@@ -237,7 +287,7 @@ impl Config {
     fn output_gate(&self) -> OutputGate {
         match self.arch {
             Arch::Qwen4Exp => OutputGate::Sigmoid,
-            Arch::Qwen35Moe => OutputGate::Silu,
+            _ => OutputGate::Silu,
         }
     }
 
@@ -246,19 +296,33 @@ impl Config {
     fn mix_stages(&self) -> [Stage; 2] {
         match self.arch {
             Arch::Qwen4Exp => [Stage::HcMix, Stage::HcMixBackward],
-            Arch::Qwen35Moe => [Stage::RmsNorm, Stage::RmsNormBackward],
+            _ => [Stage::RmsNorm, Stage::RmsNormBackward],
         }
     }
 
     fn combine_stages(&self) -> [Stage; 2] {
         match self.arch {
             Arch::Qwen4Exp => [Stage::HcCombine, Stage::HcCombineBackward],
-            Arch::Qwen35Moe => [Stage::Residual, Stage::ResidualBackward],
+            _ => [Stage::Residual, Stage::ResidualBackward],
         }
     }
 
+    /// The model's parameters, a LoRA's pairs not among them.
     pub fn parameters(&self) -> usize {
         Layout::new(self).total
+    }
+
+    /// The parameters a run trains, and those whose gradient it forms: the
+    /// same unless a LoRA is trained.
+    pub fn trained(&self) -> anyhow::Result<(usize, usize)> {
+        let full = Layout::new(self);
+        match &self.beside {
+            None => Ok((full.total, full.total)),
+            Some(beside) => {
+                let pairs = crate::lora::Lora::new(self, &full.specs, &beside.lora)?.len();
+                Ok((pairs, Layout::beside_a_file(self, pairs).total))
+            }
+        }
     }
 
     /// The model's parameters and those a token passes through, without a
@@ -443,10 +507,12 @@ impl Config {
                 eos,
             }),
             mtp: false,
+            beside: None,
+            plain: None,
         };
         match arch {
             Arch::Qwen4Exp => cfg,
-            Arch::Qwen35Moe => cfg.single_stream(),
+            _ => cfg.single_stream(),
         }
     }
 
@@ -473,23 +539,46 @@ fn put(out: &mut impl std::io::Write, v: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The bit of a checkpoint's version field that says it holds a LoRA's
+/// pairs, and its shape the file they are beside.
+const BESIDE_A_FILE: u32 = 1 << 8;
+
+/// That bit of `kind`.
+pub fn beside_a_file(kind: u32) -> u32 {
+    kind & BESIDE_A_FILE
+}
+
 impl crate::train::Network for Model {
     type Config = Config;
 
     fn kind(cfg: &Config) -> u32 {
-        cfg.arch.kind(cfg.mtp)
+        let beside = if cfg.beside.is_some() {
+            BESIDE_A_FILE
+        } else {
+            0
+        };
+        cfg.arch.kind(cfg.mtp) | beside
     }
     fn config(&self) -> &Config {
         &self.cfg
     }
-    fn specs(&self) -> &[TensorSpec] {
-        &self.layout.specs
-    }
     fn params(&self) -> &[f32] {
-        &self.params
+        &self.params[..self.pairs().unwrap_or(self.params.len())]
     }
     fn parts(&mut self) -> (&mut [f32], &[TensorSpec]) {
-        (&mut self.params, &self.layout.specs)
+        match &self.frozen {
+            Some(frozen) => {
+                let pairs = frozen.lora.len();
+                (&mut self.params[..pairs], &frozen.lora.specs)
+            }
+            None => (&mut self.params, &self.layout.specs),
+        }
+    }
+    fn gradient_len(&self) -> usize {
+        self.layout.total
+    }
+    fn weights_change(&self) -> bool {
+        self.frozen.is_none()
     }
     fn pass(&self, inputs: &[u32], targets: &[u32], grads: Option<&mut [f32]>) -> f32 {
         self.forward_backward(inputs, targets, grads).ce
@@ -499,7 +588,11 @@ impl crate::train::Network for Model {
         (loss.ce, loss.head)
     }
     fn block_ranges(&self) -> Vec<std::ops::Range<usize>> {
-        crate::train::ranges_by_block(&self.layout.specs)
+        // A LoRA's gradient is small, and a block's is in two places of it.
+        match self.frozen {
+            Some(_) => Vec::new(),
+            None => crate::train::ranges_by_block(&self.layout.specs),
+        }
     }
     fn pass_blocks(
         &self,
@@ -511,15 +604,36 @@ impl crate::train::Network for Model {
         self.forward_backward_with(inputs, targets, Some(grads), Some(block_done))
             .ce
     }
-    fn parameters(cfg: &Config) -> usize {
-        cfg.parameters()
+    fn parameters(cfg: &Config) -> anyhow::Result<usize> {
+        Ok(cfg.trained()?.0)
     }
-    fn assemble(cfg: Config, params: Aligned) -> Self {
-        Model {
-            layout: Layout::new(&cfg),
+    fn assemble(cfg: Config, params: Aligned) -> anyhow::Result<Self> {
+        let Some(beside) = &cfg.beside else {
+            return Ok(Model {
+                layout: Layout::new(&cfg),
+                cfg,
+                params,
+                frozen: None,
+            });
+        };
+        let lora = crate::lora::Lora::new(&cfg, &Layout::new(&cfg).specs, &beside.lora)?;
+        anyhow::ensure!(
+            params.len() == lora.len(),
+            "{} values for {} of pairs",
+            params.len(),
+            lora.len()
+        );
+        let layout = Layout::beside_a_file(&cfg, lora.len());
+        let frozen = crate::frozen::Frozen::open(beside, &layout.specs, lora)?;
+        let mut all = Aligned::state(layout.total, Aligned::zeros)?;
+        all[..params.len()].copy_from_slice(&params);
+        frozen.fill(&layout.specs, &mut all)?;
+        Ok(Model {
             cfg,
-            params,
-        }
+            layout,
+            params: all,
+            frozen: Some(frozen),
+        })
     }
     fn write_config(out: &mut impl std::io::Write, cfg: &Config) -> anyhow::Result<()> {
         for v in [
@@ -574,11 +688,25 @@ impl crate::train::Network for Model {
                 }
             }
         }
+        if let Some(p) = &cfg.plain {
+            put(out, p.ffn as u64)?;
+            for v in [p.bias, p.qk_norm, p.tied, p.rope_factors] {
+                put(out, u64::from(v))?;
+            }
+        }
+        if let Some(beside) = &cfg.beside {
+            put(out, beside.lora.rank as u64)?;
+            put(out, u64::from(beside.lora.alpha.to_bits()))?;
+            put(out, beside.file.path.len() as u64)?;
+            out.write_all(beside.file.path.as_bytes())?;
+            put(out, beside.file.size)?;
+            out.write_all(&beside.file.digest)?;
+        }
         Ok(())
     }
     fn read_config(kind: u32, input: &mut impl std::io::Read) -> anyhow::Result<Config> {
         use crate::train::{read_bytes, read_u64};
-        let (arch, mtp) = Arch::of_kind(kind)
+        let (arch, mtp) = Arch::of_kind(kind & !BESIDE_A_FILE)
             .ok_or_else(|| anyhow::anyhow!("no model of kind {kind} is trained here"))?;
         let mut u = [0usize; 24];
         for v in u.iter_mut() {
@@ -615,6 +743,43 @@ impl crate::train::Network for Model {
                 })
             }
         };
+        let plain = if arch.only_adapted() {
+            let ffn = read_u64(input)? as usize;
+            let mut has = [false; 4];
+            for v in has.iter_mut() {
+                *v = read_u64(input)? != 0;
+            }
+            let [bias, qk_norm, tied, rope_factors] = has;
+            Some(Plain {
+                ffn,
+                bias,
+                qk_norm,
+                tied,
+                rope_factors,
+            })
+        } else {
+            None
+        };
+        let beside = if kind & BESIDE_A_FILE == 0 {
+            None
+        } else {
+            let lora = crate::lora::Settings {
+                rank: read_u64(input)? as usize,
+                alpha: f32::from_bits(read_u64(input)? as u32),
+            };
+            let len = read_u64(input)?;
+            anyhow::ensure!(len <= 1 << 16, "a checkpoint's model file has no name");
+            let mut path = vec![0u8; len as usize];
+            input.read_exact(&mut path)?;
+            Some(crate::frozen::Beside {
+                file: crate::jobs::ModelRef {
+                    path: String::from_utf8(path)?,
+                    size: read_u64(input)?,
+                    digest: read_bytes(input)?,
+                },
+                lora,
+            })
+        };
         Ok(Config {
             arch,
             vocab: u[0],
@@ -647,6 +812,8 @@ impl crate::train::Network for Model {
             idx_coef: f[3],
             ple,
             mtp,
+            beside,
+            plain,
         })
     }
 }
@@ -675,13 +842,17 @@ pub struct StreamOffsets {
 /// A full-attention block's token mixer.
 #[derive(Debug, Clone, Copy)]
 pub struct FullOffsets {
-    /// `[Q(head_dim), gate(head_dim)]` per head.
+    /// `[Q(head_dim), gate(head_dim)]` per head, or the query alone where
+    /// the output is not `gated`.
     pub wq: usize,
+    pub gated: bool,
     pub wk: usize,
     pub wv: usize,
     pub wo: usize,
-    pub q_norm: usize,
-    pub k_norm: usize,
+    /// The query, key and value projections' biases.
+    pub bias: Option<[usize; 3]>,
+    /// The gains of each head's query and key norm.
+    pub qk_norm: Option<[usize; 2]>,
     pub indexer: Option<IndexerOffsets>,
 }
 
@@ -730,7 +901,7 @@ pub struct LayerOffsets {
     pub attn_mix: MixerOffsets,
     pub ffn_mix: MixerOffsets,
     pub mixer: TokenMixer,
-    pub moe: MoeOffsets,
+    pub ffn: FfnOffsets,
     /// The n-gram hash embedding's own tensors, on its block.
     pub ple: Option<PleOffsets>,
 }
@@ -829,6 +1000,28 @@ pub struct PleOffsets {
     pub conv: usize,
 }
 
+/// How a block transforms a token.
+#[derive(Debug, Clone, Copy)]
+pub enum FfnOffsets {
+    Moe(MoeOffsets),
+    Dense(SwigluOffsets),
+}
+
+/// A SwiGLU's matrices.
+#[derive(Debug, Clone, Copy)]
+pub struct SwigluOffsets {
+    pub gate: usize,
+    pub up: usize,
+    pub down: usize,
+}
+
+/// A shared expert: its gate's `[hidden]`, and its SwiGLU.
+#[derive(Debug, Clone, Copy)]
+pub struct SharedOffsets {
+    pub gate: usize,
+    pub expert: SwigluOffsets,
+}
+
 /// A block's routed feed-forward.
 #[derive(Debug, Clone, Copy)]
 pub struct MoeOffsets {
@@ -838,11 +1031,7 @@ pub struct MoeOffsets {
     pub gate_exps: usize,
     pub up_exps: usize,
     pub down_exps: usize,
-    /// `[hidden]`: the shared expert's gate.
-    pub shared_gate: usize,
-    pub gate_shexp: usize,
-    pub up_shexp: usize,
-    pub down_shexp: usize,
+    pub shared: Option<SharedOffsets>,
 }
 
 /// The multi-token-prediction head's own tensors, beside its block's.
@@ -870,7 +1059,11 @@ pub struct Layout {
     pub head: MixerOffsets,
     /// The n-gram table, `[rows, hidden / heads]`, when there is one.
     pub ple_table: Option<usize>,
+    /// The token embedding's, where the two are one.
     pub output: usize,
+    /// What the rotation's frequencies are divided by, `[rope_dim / 2]`.
+    pub rope_factors: Option<usize>,
+    /// Values in memory.
     pub total: usize,
 }
 
@@ -878,12 +1071,18 @@ pub struct Layout {
 struct Builder {
     specs: Vec<TensorSpec>,
     at: usize,
+    /// Where they go instead when the large ones stay in a file.
+    beside: Option<crate::frozen::Offsets>,
 }
 
 impl Builder {
     fn push(&mut self, name: String, dims: Vec<usize>) -> usize {
-        let offset = self.at;
-        self.at += dims.iter().product::<usize>();
+        let len = dims.iter().product::<usize>();
+        let offset = match &mut self.beside {
+            Some(offsets) => offsets.take(&name, len),
+            None => self.at,
+        };
+        self.at += len;
         self.specs.push(TensorSpec {
             name,
             offset,
@@ -906,10 +1105,6 @@ impl Builder {
     ) -> MixerOffsets {
         let (w, r) = (cfg.wide(), cfg.hc_rank);
         match cfg.arch {
-            Arch::Qwen35Moe => MixerOffsets {
-                norm: self.push(format!("{block}{plain}.weight"), vec![w]),
-                streams: None,
-            },
             Arch::Qwen4Exp => {
                 let mut p =
                     |part: &str, dims| self.push(format!("{block}{prefix}_{part}.weight"), dims);
@@ -922,15 +1117,31 @@ impl Builder {
                     }),
                 }
             }
+            _ => MixerOffsets {
+                norm: self.push(format!("{block}{plain}.weight"), vec![w]),
+                streams: None,
+            },
         }
     }
 }
 
 impl Layout {
+    /// Every tensor in memory, one after another.
     pub fn new(cfg: &Config) -> Self {
+        Layout::with(cfg, None)
+    }
+
+    /// The small tensors in memory after `pairs` values of a LoRA's pairs,
+    /// and the large ones in the model's file.
+    fn beside_a_file(cfg: &Config, pairs: usize) -> Self {
+        Layout::with(cfg, Some(crate::frozen::Offsets::after(pairs)))
+    }
+
+    fn with(cfg: &Config, beside: Option<crate::frozen::Offsets>) -> Self {
         let mut b = Builder {
             specs: Vec::new(),
             at: 0,
+            beside,
         };
         let (h, q, kv) = (cfg.hidden, cfg.q_dim(), cfg.kv_dim());
         let (ne, fe, fs) = (cfg.experts, cfg.expert_ffn, cfg.shared_ffn);
@@ -941,18 +1152,34 @@ impl Layout {
         for l in 0..cfg.blocks() {
             let block = format!("blk.{l}.");
             let attn_mix = b.mixer(cfg, &block, "hc_attn", "attn_norm", true);
-            let ffn_mix = b.mixer(cfg, &block, "hc_ffn", "post_attention_norm", true);
+            let ffn_norm = match cfg.plain {
+                Some(_) => "ffn_norm",
+                None => "post_attention_norm",
+            };
+            let ffn_mix = b.mixer(cfg, &block, "hc_ffn", ffn_norm, true);
             let mut p = |suffix: &str, dims: Vec<usize>| b.push(format!("blk.{l}.{suffix}"), dims);
             let mixer = if cfg.is_full(l) {
                 TokenMixer::Full(FullOffsets {
-                    wq: p("attn_q.weight", vec![h, 2 * q]),
+                    wq: p(
+                        "attn_q.weight",
+                        vec![h, if cfg.plain.is_some() { q } else { 2 * q }],
+                    ),
+                    gated: cfg.plain.is_none(),
                     wk: p("attn_k.weight", vec![h, kv]),
                     wv: p("attn_v.weight", vec![h, kv]),
                     wo: p("attn_output.weight", vec![q, h]),
-                    q_norm: p("attn_q_norm.weight", vec![cfg.head_dim]),
-                    k_norm: p("attn_k_norm.weight", vec![cfg.head_dim]),
+                    bias: cfg.plain.is_some_and(|plain| plain.bias).then(|| {
+                        [
+                            p("attn_q.bias", vec![q]),
+                            p("attn_k.bias", vec![kv]),
+                            p("attn_v.bias", vec![kv]),
+                        ]
+                    }),
+                    qk_norm: cfg.plain.is_none_or(|plain| plain.qk_norm).then(|| {
+                        ["attn_q_norm.weight", "attn_k_norm.weight"]
+                            .map(|name| p(name, vec![cfg.head_dim]))
+                    }),
                     indexer: match cfg.arch {
-                        Arch::Qwen35Moe => None,
                         Arch::Qwen4Exp => Some(IndexerOffsets {
                             q: p(
                                 "indexer.q_proj.weight",
@@ -963,6 +1190,7 @@ impl Layout {
                             k_norm: p("indexer.k_norm.weight", vec![cfg.idx_dim]),
                             selects: l < cfg.layers,
                         }),
+                        _ => None,
                     },
                 })
             } else {
@@ -982,15 +1210,26 @@ impl Layout {
                 attn_mix,
                 ffn_mix,
                 mixer,
-                moe: MoeOffsets {
-                    router: p("ffn_gate_inp.weight", vec![h, ne]),
-                    gate_exps: p("ffn_gate_exps.weight", vec![h, fe, ne]),
-                    up_exps: p("ffn_up_exps.weight", vec![h, fe, ne]),
-                    down_exps: p("ffn_down_exps.weight", vec![fe, h, ne]),
-                    shared_gate: p("ffn_gate_inp_shexp.weight", vec![h]),
-                    gate_shexp: p("ffn_gate_shexp.weight", vec![h, fs]),
-                    up_shexp: p("ffn_up_shexp.weight", vec![h, fs]),
-                    down_shexp: p("ffn_down_shexp.weight", vec![fs, h]),
+                ffn: match cfg.plain {
+                    Some(Plain { ffn, .. }) if ffn > 0 => FfnOffsets::Dense(SwigluOffsets {
+                        gate: p("ffn_gate.weight", vec![h, ffn]),
+                        up: p("ffn_up.weight", vec![h, ffn]),
+                        down: p("ffn_down.weight", vec![ffn, h]),
+                    }),
+                    _ => FfnOffsets::Moe(MoeOffsets {
+                        router: p("ffn_gate_inp.weight", vec![h, ne]),
+                        gate_exps: p("ffn_gate_exps.weight", vec![h, fe, ne]),
+                        up_exps: p("ffn_up_exps.weight", vec![h, fe, ne]),
+                        down_exps: p("ffn_down_exps.weight", vec![fe, h, ne]),
+                        shared: cfg.plain.is_none().then(|| SharedOffsets {
+                            gate: p("ffn_gate_inp_shexp.weight", vec![h]),
+                            expert: SwigluOffsets {
+                                gate: p("ffn_gate_shexp.weight", vec![h, fs]),
+                                up: p("ffn_up_shexp.weight", vec![h, fs]),
+                                down: p("ffn_down_shexp.weight", vec![fs, h]),
+                            },
+                        }),
+                    }),
                 },
                 ple: cfg.ple.as_ref().filter(|p| p.layer == l).map(|p| {
                     let w = cfg.wide();
@@ -1021,7 +1260,14 @@ impl Layout {
             }
         }
         let head = b.mixer(cfg, "", "output_hc", "output_norm", false);
-        let output = b.push("output.weight".into(), vec![h, cfg.vocab]);
+        let output = match cfg.plain {
+            Some(Plain { tied: true, .. }) => tok_embd,
+            _ => b.push("output.weight".into(), vec![h, cfg.vocab]),
+        };
+        let rope_factors = cfg
+            .plain
+            .is_some_and(|plain| plain.rope_factors)
+            .then(|| b.push("rope_freqs.weight".into(), vec![cfg.rope_dim / 2]));
         let ple_table = cfg.ple.as_ref().map(|p| {
             b.push(
                 "per_layer_token_embd.weight".into(),
@@ -1036,27 +1282,43 @@ impl Layout {
             head,
             ple_table,
             output,
-            total: b.at,
+            rope_factors,
+            total: b.beside.map_or(b.at, |offsets| offsets.memory),
         }
     }
 }
 
-/// Rotary position embedding over the first `rope_dim` of each head,
-/// NEOX pairing (`i` against `i + rope_dim/2`), the rest left as they are:
-/// the engine's `rope_apply_inplace`. Position is the row. `inverse`
-/// negates the sine, which is the rotation's transpose and so its backward.
-fn rope_partial(
-    x: &mut [f32],
-    heads: usize,
-    head_dim: usize,
-    rope_dim: usize,
-    base: f32,
-    inverse: bool,
-) {
-    let half = rope_dim / 2;
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| base.powf(-2.0 * i as f32 / rope_dim as f32))
-        .collect();
+/// Which dimensions of a head are rotated, and how fast.
+struct Rotation {
+    /// The angle between two positions, for each pair.
+    freqs: Vec<f32>,
+    /// Whether a pair is two neighbours (`2i` against `2i + 1`) instead of
+    /// `i` against `i + rope_dim / 2`.
+    neighbours: bool,
+}
+
+impl Rotation {
+    /// Of a head's first `rope_dim`, each frequency divided by its entry of
+    /// `factors`.
+    fn new(rope_dim: usize, base: f32, factors: Option<&[f32]>, neighbours: bool) -> Self {
+        let freqs = (0..rope_dim / 2).map(|i| {
+            let freq = base.powf(-2.0 * i as f32 / rope_dim as f32);
+            factors.map_or(freq, |f| freq / f[i])
+        });
+        Rotation {
+            freqs: freqs.collect(),
+            neighbours,
+        }
+    }
+}
+
+/// Rotary position embedding over the first dimensions of each head, the
+/// rest left as they are: the engine's `rope_apply_inplace`. Position is the
+/// row. `inverse` negates the sine, which is the rotation's transpose and so
+/// its backward.
+fn rotate(x: &mut [f32], heads: usize, head_dim: usize, rotation: &Rotation, inverse: bool) {
+    let Rotation { freqs, neighbours } = rotation;
+    let half = freqs.len();
     x.par_chunks_mut(heads * head_dim)
         .enumerate()
         .for_each(|(pos, row)| {
@@ -1065,13 +1327,31 @@ fn rope_partial(
                 if inverse {
                     sin = -sin;
                 }
+                let (one, other) = if *neighbours {
+                    (2 * i, 2 * i + 1)
+                } else {
+                    (i, i + half)
+                };
                 for head in row.chunks_exact_mut(head_dim) {
-                    let (a, b) = (head[i], head[i + half]);
-                    head[i] = a * cos - b * sin;
-                    head[i + half] = a * sin + b * cos;
+                    let (a, b) = (head[one], head[other]);
+                    head[one] = a * cos - b * sin;
+                    head[other] = a * sin + b * cos;
                 }
             }
         });
+}
+
+/// Adds `bias` to every row of `x`.
+fn add_bias(x: &mut [f32], bias: &[f32]) {
+    x.par_chunks_mut(bias.len())
+        .for_each(|row| vector::update(row, [bias], |v, [b]| v + b));
+}
+
+/// [`add_bias`]'s backward: the rows of `dy` summed into `grad`.
+fn bias_backward(grad: &mut [f32], dy: &[f32]) {
+    for row in dy.chunks(grad.len()) {
+        vector::update(grad, [row], |g, [d]| g + d);
+    }
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -1201,7 +1481,7 @@ struct LayerCache {
     mid: Aligned,
     ffn_mix: MixCache,
     ffn_in: Aligned,
-    moe: MoeCache,
+    ffn: FfnCache,
     ffn_out: Aligned,
     out: Aligned,
 }
@@ -1355,9 +1635,9 @@ impl Held for MoeCache {
     fn held(&self) -> usize {
         [
             &self.probs,
-            &self.s_gate,
-            &self.s_up,
-            &self.s_act,
+            &self.shared.gate,
+            &self.shared.up,
+            &self.shared.act,
             &self.s_out,
         ]
         .iter()
@@ -1376,6 +1656,21 @@ impl Held for MoeCache {
     }
 }
 
+impl Held for SwigluCache {
+    fn held(&self) -> usize {
+        self.gate.held() + self.up.held() + self.act.held()
+    }
+}
+
+impl Held for FfnCache {
+    fn held(&self) -> usize {
+        match self {
+            FfnCache::Moe(c) => c.held(),
+            FfnCache::Dense(c) => c.held(),
+        }
+    }
+}
+
 impl Held for LayerCache {
     fn held(&self) -> usize {
         self.ple.held()
@@ -1389,7 +1684,7 @@ impl Held for LayerCache {
             + self.mid.held()
             + self.ffn_mix.held()
             + self.ffn_in.held()
-            + self.moe.held()
+            + self.ffn.held()
             + self.ffn_out.held()
             + self.out.held()
     }
@@ -1439,7 +1734,11 @@ const INIT_CHUNK: usize = 1 << 16;
 pub struct Model {
     pub cfg: Config,
     pub layout: Layout,
+    /// Every weight, or a LoRA's pairs and then the small tensors of the
+    /// model they are beside.
     pub params: Aligned,
+    /// The file the large weights are in, when a LoRA is trained.
+    pub frozen: Option<crate::frozen::Frozen>,
 }
 
 fn softplus(x: f32) -> f32 {
@@ -1531,6 +1830,8 @@ impl Model {
                 || name.ends_with("ssm_out.weight")
                 || name.ends_with("ffn_down_exps.weight")
                 || name.ends_with("ffn_down_shexp.weight")
+                // Not the hyper-connection's `hc_ffn_down`.
+                || name.ends_with(".ffn_down.weight")
             {
                 0.02 * residual
             } else {
@@ -1555,7 +1856,58 @@ impl Model {
             cfg,
             layout,
             params,
+            frozen: None,
         })
+    }
+
+    /// The model of `cfg`'s file with a LoRA's untrained pairs beside it.
+    pub fn adapted(cfg: Config, seed: u64) -> anyhow::Result<Self> {
+        let beside = cfg
+            .beside
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("a LoRA needs the model it is trained beside"))?;
+        let pairs = crate::lora::Lora::new(&cfg, &Layout::new(&cfg).specs, &beside.lora)?;
+        let pairs = pairs.draw(seed)?;
+        <Model as crate::train::Network>::assemble(cfg, pairs)
+    }
+
+    /// Values of a LoRA's pairs, the first of the parameters.
+    fn pairs(&self) -> Option<usize> {
+        self.frozen.as_ref().map(|f| f.lora.len())
+    }
+
+    /// The weight of `len` values at `offset`, to multiply with.
+    fn weight(&self, offset: usize, len: usize) -> Weight<'_> {
+        match &self.frozen {
+            Some(frozen) if in_file(offset) => frozen.weight(&self.params, offset, len),
+            _ => Weight::trained(self.tensor(offset, len)),
+        }
+    }
+
+    /// Where the gradient of the `len` values at `offset` goes, as an offset
+    /// and a length: none for a weight that is neither trained nor adapted.
+    fn gradient_of(&self, offset: usize, len: usize) -> (usize, usize) {
+        match &self.frozen {
+            Some(frozen) if in_file(offset) => {
+                let range = frozen.gradient(offset, len);
+                (range.start, range.len())
+            }
+            _ => (offset, len),
+        }
+    }
+
+    /// The gradient of the weight of `len` values at `offset`.
+    fn weight_grad<'a>(&self, grads: &'a mut [f32], offset: usize, len: usize) -> &'a mut [f32] {
+        let (offset, len) = self.gradient_of(offset, len);
+        grad_slice(grads, offset, len)
+    }
+
+    /// Row `row` of the `width`-wide table at `offset`.
+    fn table_row(&self, offset: usize, width: usize, row: usize) -> std::borrow::Cow<'_, [f32]> {
+        match &self.frozen {
+            Some(frozen) if in_file(offset) => frozen.row(offset, width, row),
+            _ => self.tensor(offset + row * width, width).into(),
+        }
     }
 
     fn tensor(&self, offset: usize, len: usize) -> &[f32] {
@@ -1770,7 +2122,7 @@ impl Model {
     fn combined(&self, x: &[f32], sub: &[f32], inject: &[f32]) -> Aligned {
         let (h, hc, w) = (self.cfg.hidden, self.cfg.hc, self.cfg.wide());
         let mut out = Aligned::to_overwrite(x.len());
-        if self.cfg.arch == Arch::Qwen35Moe {
+        if self.cfg.arch != Arch::Qwen4Exp {
             out.par_chunks_mut(h)
                 .zip(x.par_chunks(h).zip(sub.par_chunks(h)))
                 .for_each(|(row, (x, sub))| vector::map(row, [x, sub], |[o, v]| o + v));
@@ -1803,7 +2155,7 @@ impl Model {
         inject: &[f32],
         t: usize,
     ) -> (Aligned, Aligned) {
-        if self.cfg.arch == Arch::Qwen35Moe {
+        if self.cfg.arch != Arch::Qwen4Exp {
             return (Aligned::from_slice(dx), Aligned::zeros(0));
         }
         let (h, hc, w) = (self.cfg.hidden, self.cfg.hc, self.cfg.wide());
@@ -1827,48 +2179,70 @@ impl Model {
         (d_sub, d_inject)
     }
 
-    /// Gated full attention over `x` (`[t, hidden]`).
+    /// How attention's heads are rotated.
+    fn rotation(&self) -> Rotation {
+        let cfg = &self.cfg;
+        let factors = self
+            .layout
+            .rope_factors
+            .map(|at| self.tensor(at, cfg.rope_dim / 2));
+        Rotation::new(
+            cfg.rope_dim,
+            cfg.rope_base,
+            factors,
+            cfg.arch == Arch::Llama,
+        )
+    }
+
+    /// Full attention over `x` (`[t, hidden]`).
     fn attn_forward(&self, o: FullOffsets, x: &[f32], t: usize) -> (Aligned, AttnCache) {
         let cfg = &self.cfg;
         let (h, qd, kvd, hd) = (cfg.hidden, cfg.q_dim(), cfg.kv_dim(), cfg.head_dim);
         let shape = cfg.attention();
         // `attn_q` gives each head its query and, beside it, its output
         // gate: `[Q(head_dim), gate(head_dim)]` per head.
-        let mut joint = Aligned::to_overwrite(t * 2 * qd);
+        let width = if o.gated { 2 * qd } else { qd };
+        let mut joint = Aligned::to_overwrite(t * width);
         let mut k = Aligned::to_overwrite(t * kvd);
         let mut v = Aligned::to_overwrite(t * kvd);
-        matmul(&mut joint, x, self.tensor(o.wq, 2 * qd * h), t, h, 2 * qd);
-        matmul(&mut k, x, self.tensor(o.wk, kvd * h), t, h, kvd);
-        matmul(&mut v, x, self.tensor(o.wv, kvd * h), t, h, kvd);
-        let mut q = Aligned::to_overwrite(t * qd);
-        let mut q_gate = Aligned::to_overwrite(t * qd);
-        for (pair, (qh, gh)) in joint
-            .chunks(2 * hd)
-            .zip(q.chunks_mut(hd).zip(q_gate.chunks_mut(hd)))
-        {
-            qh.copy_from_slice(&pair[..hd]);
-            gh.copy_from_slice(&pair[hd..]);
+        self.weight(o.wq, width * h)
+            .forward(&mut joint, x, t, h, width);
+        self.weight(o.wk, kvd * h).forward(&mut k, x, t, h, kvd);
+        self.weight(o.wv, kvd * h).forward(&mut v, x, t, h, kvd);
+        if let Some([bq, bk, bv]) = o.bias {
+            add_bias(&mut joint, self.tensor(bq, width));
+            add_bias(&mut k, self.tensor(bk, kvd));
+            add_bias(&mut v, self.tensor(bv, kvd));
         }
-        let (mut q_rope, q_rms) =
-            model::rmsnorm_forward(&q, self.tensor(o.q_norm, hd), t * cfg.heads, hd, cfg.eps);
-        let (mut k_rope, k_rms) =
-            model::rmsnorm_forward(&k, self.tensor(o.k_norm, hd), t * cfg.kv_heads, hd, cfg.eps);
-        rope_partial(
-            &mut q_rope,
-            cfg.heads,
-            hd,
-            cfg.rope_dim,
-            cfg.rope_base,
-            false,
-        );
-        rope_partial(
-            &mut k_rope,
-            cfg.kv_heads,
-            hd,
-            cfg.rope_dim,
-            cfg.rope_base,
-            false,
-        );
+        let (q, q_gate) = if o.gated {
+            let mut q = Aligned::to_overwrite(t * qd);
+            let mut q_gate = Aligned::to_overwrite(t * qd);
+            for (pair, (qh, gh)) in joint
+                .chunks(2 * hd)
+                .zip(q.chunks_mut(hd).zip(q_gate.chunks_mut(hd)))
+            {
+                qh.copy_from_slice(&pair[..hd]);
+                gh.copy_from_slice(&pair[hd..]);
+            }
+            (q, q_gate)
+        } else {
+            (joint, Aligned::zeros(0))
+        };
+        // What the norms' backward reads is kept only where there are norms.
+        let none = || Aligned::zeros(0);
+        let (q, mut q_rope, q_rms, k, mut k_rope, k_rms) = match o.qk_norm {
+            Some([qn, kn]) => {
+                let (q_rope, q_rms) =
+                    model::rmsnorm_forward(&q, self.tensor(qn, hd), t * cfg.heads, hd, cfg.eps);
+                let (k_rope, k_rms) =
+                    model::rmsnorm_forward(&k, self.tensor(kn, hd), t * cfg.kv_heads, hd, cfg.eps);
+                (q, q_rope, q_rms, k, k_rope, k_rms)
+            }
+            None => (none(), q, none(), none(), k, none()),
+        };
+        let rotation = self.rotation();
+        rotate(&mut q_rope, cfg.heads, hd, &rotation, false);
+        rotate(&mut k_rope, cfg.kv_heads, hd, &rotation, false);
         let (selection, idx_loss, indexer) = match o.indexer {
             Some(io) => time(Stage::Indexer, || {
                 self.indexer_forward(io, x, &q_rope, &k_rope, t)
@@ -1881,12 +2255,18 @@ impl Model {
                 attention_selected(&q_rope, &k_rope, &v, sel, (cfg.heads, cfg.kv_heads, hd))
             }
         };
-        let mut gated = Aligned::zeros(t * qd);
-        for ((g, &c), &z) in gated.iter_mut().zip(ctx.iter()).zip(q_gate.iter()) {
-            *g = c * sigmoid(z);
-        }
+        let (ctx, gated) = if o.gated {
+            let mut gated = Aligned::zeros(t * qd);
+            for ((g, &c), &z) in gated.iter_mut().zip(ctx.iter()).zip(q_gate.iter()) {
+                *g = c * sigmoid(z);
+            }
+            (ctx, gated)
+        } else {
+            (none(), ctx)
+        };
         let mut out = Aligned::to_overwrite(t * h);
-        matmul(&mut out, &gated, self.tensor(o.wo, h * qd), t, qd, h);
+        self.weight(o.wo, h * qd)
+            .forward(&mut out, &gated, t, qd, h);
         (
             out,
             AttnCache {
@@ -1924,16 +2304,28 @@ impl Model {
         let cfg = &self.cfg;
         let (h, qd, kvd, hd) = (cfg.hidden, cfg.q_dim(), cfg.kv_dim(), cfg.head_dim);
         let shape = cfg.attention();
-        matmul_add_dw(grad_slice(grads, o.wo, h * qd), d_out, &c.gated, t, qd, h);
         let mut d_gated = Aligned::zeros(t * qd);
-        matmul_add_dx(&mut d_gated, d_out, self.tensor(o.wo, h * qd), t, qd, h);
-        let mut d_ctx = Aligned::zeros(t * qd);
-        let mut d_q_gate = Aligned::zeros(t * qd);
-        for i in 0..t * qd {
-            let s = sigmoid(c.q_gate[i]);
-            d_ctx[i] = d_gated[i] * s;
-            d_q_gate[i] = d_gated[i] * c.ctx[i] * s * (1.0 - s);
-        }
+        self.weight(o.wo, h * qd).backward(
+            &mut d_gated,
+            self.weight_grad(grads, o.wo, h * qd),
+            d_out,
+            &c.gated,
+            t,
+            qd,
+            h,
+        );
+        let (d_ctx, d_q_gate) = if o.gated {
+            let mut d_ctx = Aligned::zeros(t * qd);
+            let mut d_q_gate = Aligned::zeros(t * qd);
+            for i in 0..t * qd {
+                let s = sigmoid(c.q_gate[i]);
+                d_ctx[i] = d_gated[i] * s;
+                d_q_gate[i] = d_gated[i] * c.ctx[i] * s * (1.0 - s);
+            }
+            (d_ctx, d_q_gate)
+        } else {
+            (d_gated, Aligned::zeros(0))
+        };
         let (mut d_q, mut d_k, d_v) = match &c.selection {
             None => attention_backward(&c.q_rope, &c.k_rope, &c.v, &d_ctx, &shape, t),
             Some(sel) => attention_selected_backward(
@@ -1951,52 +2343,62 @@ impl Model {
                 self.indexer_backward(io, x, &c.indexer, grads, t)
             });
         }
-        rope_partial(&mut d_q, cfg.heads, hd, cfg.rope_dim, cfg.rope_base, true);
-        rope_partial(
-            &mut d_k,
-            cfg.kv_heads,
-            hd,
-            cfg.rope_dim,
-            cfg.rope_base,
-            true,
-        );
-        let mut d_q_pre = Aligned::zeros(t * qd);
-        model::rmsnorm_backward(
-            &mut d_q_pre,
-            grad_slice(grads, o.q_norm, hd),
-            &d_q,
-            &c.q_pre,
-            self.tensor(o.q_norm, hd),
-            &c.q_rms,
-            t * cfg.heads,
-            hd,
-        );
-        let mut d_k_pre = Aligned::zeros(t * kvd);
-        model::rmsnorm_backward(
-            &mut d_k_pre,
-            grad_slice(grads, o.k_norm, hd),
-            &d_k,
-            &c.k_pre,
-            self.tensor(o.k_norm, hd),
-            &c.k_rms,
-            t * cfg.kv_heads,
-            hd,
-        );
-        let mut d_joint = Aligned::to_overwrite(t * 2 * qd);
-        for (pair, (dq, dg)) in d_joint
-            .chunks_mut(2 * hd)
-            .zip(d_q_pre.chunks(hd).zip(d_q_gate.chunks(hd)))
-        {
-            pair[..hd].copy_from_slice(dq);
-            pair[hd..].copy_from_slice(dg);
+        let rotation = self.rotation();
+        rotate(&mut d_q, cfg.heads, hd, &rotation, true);
+        rotate(&mut d_k, cfg.kv_heads, hd, &rotation, true);
+        let (d_q_pre, d_k_pre) = match o.qk_norm {
+            Some([qn, kn]) => {
+                let mut d_q_pre = Aligned::zeros(t * qd);
+                model::rmsnorm_backward(
+                    &mut d_q_pre,
+                    grad_slice(grads, qn, hd),
+                    &d_q,
+                    &c.q_pre,
+                    self.tensor(qn, hd),
+                    &c.q_rms,
+                    t * cfg.heads,
+                    hd,
+                );
+                let mut d_k_pre = Aligned::zeros(t * kvd);
+                model::rmsnorm_backward(
+                    &mut d_k_pre,
+                    grad_slice(grads, kn, hd),
+                    &d_k,
+                    &c.k_pre,
+                    self.tensor(kn, hd),
+                    &c.k_rms,
+                    t * cfg.kv_heads,
+                    hd,
+                );
+                (d_q_pre, d_k_pre)
+            }
+            None => (d_q, d_k),
+        };
+        let (d_joint, width) = if o.gated {
+            let mut d_joint = Aligned::to_overwrite(t * 2 * qd);
+            for (pair, (dq, dg)) in d_joint
+                .chunks_mut(2 * hd)
+                .zip(d_q_pre.chunks(hd).zip(d_q_gate.chunks(hd)))
+            {
+                pair[..hd].copy_from_slice(dq);
+                pair[hd..].copy_from_slice(dg);
+            }
+            (d_joint, 2 * qd)
+        } else {
+            (d_q_pre, qd)
+        };
+        if let Some([bq, bk, bv]) = o.bias {
+            bias_backward(grad_slice(grads, bq, width), &d_joint);
+            bias_backward(grad_slice(grads, bk, kvd), &d_k_pre);
+            bias_backward(grad_slice(grads, bv, kvd), &d_v);
         }
         for (w_at, dy, n) in [
-            (o.wq, &d_joint, 2 * qd),
+            (o.wq, &d_joint, width),
             (o.wk, &d_k_pre, kvd),
             (o.wv, &d_v, kvd),
         ] {
-            matmul_add_dw(grad_slice(grads, w_at, n * h), dy, x, t, h, n);
-            matmul_add_dx(dx, dy, self.tensor(w_at, n * h), t, h, n);
+            let grad = self.weight_grad(grads, w_at, n * h);
+            self.weight(w_at, n * h).backward(dx, grad, dy, x, t, h, n);
         }
     }
 
@@ -2066,14 +2468,14 @@ impl Model {
         };
 
         // The selection, once a query sees more than the budget.
-        let width = cfg.idx_top_k + r - 1;
-        let selection = (o.selects && t > width).then(|| {
+        let budget = cfg.idx_top_k / r;
+        let selection = (o.selects && n_blocks > budget).then(|| {
             (0..t)
                 .into_par_iter()
                 .map(|i| {
                     let visible = i + 1;
                     let scores: Vec<f32> = (0..visible / r).map(|b| score(i, b)).collect();
-                    select_positions(&scores, visible, r, width)
+                    select_positions(&scores, visible, r, budget)
                 })
                 .collect::<Vec<_>>()
         });
@@ -2290,16 +2692,13 @@ impl Model {
         let cfg = &self.cfg;
         let (t, h, hc, w) = (tokens.len(), cfg.hidden, cfg.hc, cfg.wide());
         let hd = h / p.heads();
-        let table = self.tensor(
-            self.layout.ple_table.expect("a PLE block has a table"),
-            p.rows() * hd,
-        );
+        let table = self.layout.ple_table.expect("a PLE block has a table");
         let rows = p.hash(tokens);
         let mut embd = Aligned::zeros(t * h);
         for (i, token_rows) in rows.chunks(p.heads()).enumerate() {
             for (head, &r) in token_rows.iter().enumerate() {
                 embd[i * h + head * hd..i * h + (head + 1) * hd]
-                    .copy_from_slice(&table[r * hd..(r + 1) * hd]);
+                    .copy_from_slice(&self.table_row(table, hd, r));
             }
         }
         let mut key = Aligned::to_overwrite(t * w);
@@ -2470,11 +2869,11 @@ impl Model {
             h,
         );
         matmul_add_dx(&mut d_embd, &d_value, self.tensor(o.value, h * h), t, h, h);
-        let table = grad_slice(
-            grads,
-            self.layout.ple_table.expect("a PLE block has a table"),
-            p.rows() * hd,
-        );
+        let table = self.layout.ple_table.expect("a PLE block has a table");
+        if in_file(table) {
+            return;
+        }
+        let table = grad_slice(grads, table, p.rows() * hd);
         for (i, token_rows) in c.rows.chunks(p.heads()).enumerate() {
             for (head, &r) in token_rows.iter().enumerate() {
                 for j in 0..hd {
@@ -2506,8 +2905,8 @@ impl Model {
         let mut z = Aligned::to_overwrite(t * vd);
         let mut braw = Aligned::to_overwrite(t * nv);
         let mut alpha = Aligned::to_overwrite(t * nv);
-        matmul(&mut mixed, x, self.tensor(o.qkv, ch * h), t, h, ch);
-        matmul(&mut z, x, self.tensor(o.gate, vd * h), t, h, vd);
+        self.weight(o.qkv, ch * h).forward(&mut mixed, x, t, h, ch);
+        self.weight(o.gate, vd * h).forward(&mut z, x, t, h, vd);
         matmul(&mut braw, x, self.tensor(o.beta, nv * h), t, h, nv);
         matmul(&mut alpha, x, self.tensor(o.alpha, nv * h), t, h, nv);
 
@@ -2616,7 +3015,7 @@ impl Model {
                 }
             });
         let mut out = Aligned::to_overwrite(t * h);
-        matmul(&mut out, &y, self.tensor(o.out, h * vd), t, vd, h);
+        self.weight(o.out, h * vd).forward(&mut out, &y, t, vd, h);
         (
             out,
             DeltaCache {
@@ -2658,9 +3057,16 @@ impl Model {
         let (nk, nv, dim, kw) = (cfg.ssm_k_heads, cfg.ssm_v_heads, cfg.ssm_dim, cfg.conv);
 
         // The output projection, the gate and the per-head norm.
-        matmul_add_dw(grad_slice(grads, o.out, h * vd), d_out, &c.y, t, vd, h);
         let mut d_y = Aligned::zeros(t * vd);
-        matmul_add_dx(&mut d_y, d_out, self.tensor(o.out, h * vd), t, vd, h);
+        self.weight(o.out, h * vd).backward(
+            &mut d_y,
+            self.weight_grad(grads, o.out, h * vd),
+            d_out,
+            &c.y,
+            t,
+            vd,
+            h,
+        );
         let mut d_normed = Aligned::to_overwrite(t * vd);
         let gate = cfg.output_gate();
         let mut d_z = Aligned::to_overwrite(t * vd);
@@ -2850,8 +3256,8 @@ impl Model {
             (o.beta, &d_braw, nv),
             (o.alpha, &d_g, nv),
         ] {
-            matmul_add_dw(grad_slice(grads, w_at, n * h), dy, x, t, h, n);
-            matmul_add_dx(dx, dy, self.tensor(w_at, n * h), t, h, n);
+            let grad = self.weight_grad(grads, w_at, n * h);
+            self.weight(w_at, n * h).backward(dx, grad, dy, x, t, h, n);
         }
     }
 
@@ -2862,7 +3268,7 @@ impl Model {
     /// `sigmoid(x · shared_gate)`. The engine's `MoeFfn`.
     fn moe_forward(&self, m: MoeOffsets, x: &[f32], t: usize) -> (Aligned, MoeCache) {
         let cfg = &self.cfg;
-        let (h, ne, k, fs) = (cfg.hidden, cfg.experts, cfg.experts_used, cfg.shared_ffn);
+        let (h, ne, k) = (cfg.hidden, cfg.experts, cfg.experts_used);
         let mut probs = Aligned::to_overwrite(t * ne);
         matmul(&mut probs, x, self.tensor(m.router, ne * h), t, h, ne);
         let (chosen, sums): (Vec<Vec<(usize, f32)>>, Vec<f32>) = probs
@@ -2939,37 +3345,24 @@ impl Model {
         };
 
         // The shared expert and its gate.
-        let mut s_gate = Aligned::to_overwrite(t * fs);
-        let mut s_up = Aligned::to_overwrite(t * fs);
-        matmul(&mut s_gate, x, self.tensor(m.gate_shexp, fs * h), t, h, fs);
-        matmul(&mut s_up, x, self.tensor(m.up_shexp, fs * h), t, h, fs);
-        let mut s_act = Aligned::to_overwrite(t * fs);
-        s_act
-            .par_chunks_mut(fs)
-            .zip(s_gate.par_chunks(fs).zip(s_up.par_chunks(fs)))
-            .for_each(|(act, (gate, up))| {
-                vector::map(act, [gate, up], |[g, u]| g * g.sigmoid() * u);
-            });
-        let mut s_out = Aligned::to_overwrite(t * h);
-        matmul(
-            &mut s_out,
-            &s_act,
-            self.tensor(m.down_shexp, h * fs),
-            t,
-            fs,
-            h,
-        );
-        let shared_w = self.tensor(m.shared_gate, h);
-        let s_score: Vec<f32> = (0..t)
-            .into_par_iter()
-            .map(|i| {
-                x[i * h..(i + 1) * h]
-                    .iter()
-                    .zip(shared_w)
-                    .map(|(a, b)| a * b)
-                    .sum()
-            })
-            .collect();
+        let (shared, s_out, s_score) = match m.shared {
+            Some(s) => {
+                let (s_out, shared) = self.swiglu_forward(s.expert, x, t, cfg.shared_ffn);
+                let shared_w = self.tensor(s.gate, h);
+                let s_score: Vec<f32> = (0..t)
+                    .into_par_iter()
+                    .map(|i| {
+                        x[i * h..(i + 1) * h]
+                            .iter()
+                            .zip(shared_w)
+                            .map(|(a, b)| a * b)
+                            .sum()
+                    })
+                    .collect();
+                (shared, s_out, s_score)
+            }
+            None => (SwigluCache::default(), Aligned::zeros(0), Vec::new()),
+        };
 
         // Shared expert first, then the routed ones in the order chosen.
         let mut out = Aligned::to_overwrite(t * h);
@@ -2980,9 +3373,14 @@ impl Model {
             }
         }
         out.par_chunks_mut(h).enumerate().for_each(|(i, dst)| {
-            let g = sigmoid(s_score[i]);
-            for (d, &s) in dst.iter_mut().zip(&s_out[i * h..(i + 1) * h]) {
-                *d = g * s;
+            match s_score.get(i) {
+                Some(&score) => {
+                    let g = sigmoid(score);
+                    for (d, &s) in dst.iter_mut().zip(&s_out[i * h..(i + 1) * h]) {
+                        *d = g * s;
+                    }
+                }
+                None => dst.fill(0.0),
             }
             for (slot, &(e, wgt)) in chosen[i].iter().enumerate() {
                 let r = position[i][slot];
@@ -3014,15 +3412,130 @@ impl Model {
                 sums,
                 members,
                 experts,
-                s_gate,
-                s_up,
-                s_act,
+                shared,
                 s_out,
                 s_score,
                 share,
                 aux,
             },
         )
+    }
+
+    /// A SwiGLU of the model's over `x` (`[t, hidden]`), `f` wide inside.
+    fn swiglu_forward(
+        &self,
+        o: SwigluOffsets,
+        x: &[f32],
+        t: usize,
+        f: usize,
+    ) -> (Aligned, SwigluCache) {
+        let h = self.cfg.hidden;
+        let mut gate = Aligned::to_overwrite(t * f);
+        let mut up = Aligned::to_overwrite(t * f);
+        self.weight(o.gate, f * h).forward(&mut gate, x, t, h, f);
+        self.weight(o.up, f * h).forward(&mut up, x, t, h, f);
+        let mut act = Aligned::to_overwrite(t * f);
+        act.par_chunks_mut(f)
+            .zip(gate.par_chunks(f).zip(up.par_chunks(f)))
+            .for_each(|(act, (gate, up))| {
+                vector::map(act, [gate, up], |[g, u]| g * g.sigmoid() * u);
+            });
+        let mut out = Aligned::to_overwrite(t * h);
+        self.weight(o.down, h * f).forward(&mut out, &act, t, f, h);
+        (out, SwigluCache { gate, up, act })
+    }
+
+    /// [`Self::swiglu_forward`]'s backward: adds the gradient of its input
+    /// into `dx`.
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_backward_of(
+        &self,
+        o: SwigluOffsets,
+        x: &[f32],
+        c: &SwigluCache,
+        d_out: &[f32],
+        dx: &mut [f32],
+        grads: &mut [f32],
+        t: usize,
+        f: usize,
+    ) {
+        let h = self.cfg.hidden;
+        let [g_gate, g_up, g_down] = regions(
+            grads,
+            [
+                self.gradient_of(o.gate, f * h),
+                self.gradient_of(o.up, f * h),
+                self.gradient_of(o.down, h * f),
+            ],
+        );
+        swiglu_backward(
+            (
+                self.weight(o.gate, f * h),
+                self.weight(o.up, f * h),
+                self.weight(o.down, h * f),
+            ),
+            (g_gate, g_up, g_down),
+            (h, f),
+            x,
+            (&c.gate, &c.up, &c.act),
+            d_out,
+            dx,
+            t,
+        );
+    }
+
+    /// The shared expert's backward, and its gate's.
+    #[allow(clippy::too_many_arguments)]
+    fn shared_backward(
+        &self,
+        o: SharedOffsets,
+        x: &[f32],
+        c: &MoeCache,
+        d_out: &[f32],
+        dx: &mut [f32],
+        grads: &mut [f32],
+        t: usize,
+    ) {
+        let h = self.cfg.hidden;
+        let mut d_s_out = Aligned::to_overwrite(t * h);
+        let mut d_score = vec![0.0f32; t];
+        d_s_out
+            .par_chunks_mut(h)
+            .zip(d_score.par_iter_mut())
+            .enumerate()
+            .for_each(|(i, (d_s_out, d_score))| {
+                let g = sigmoid(c.s_score[i]);
+                let dy = &d_out[i * h..(i + 1) * h];
+                let so = &c.s_out[i * h..(i + 1) * h];
+                let gv = V8::splat(g);
+                vector::map(d_s_out, [dy], |[y]| y * gv);
+                let dot = vector::sum([dy, so], |[y, o]| y * o);
+                *d_score = dot * g * (1.0 - g);
+            });
+        {
+            let shared_w = self.tensor(o.gate, h);
+            // Each column's gradient summed over the tokens in order, and
+            // each token's input gradient on its own row.
+            grad_slice(grads, o.gate, h)
+                .par_chunks_mut(GAMMA_BLOCK)
+                .enumerate()
+                .for_each(|(block, d_w)| {
+                    let col = block * GAMMA_BLOCK;
+                    for (i, &score) in d_score.iter().enumerate() {
+                        let (score, at) = (V8::splat(score), i * h + col);
+                        vector::update(d_w, [&x[at..at + d_w.len()]], |o, [v]| o + score * v);
+                    }
+                });
+            dx.par_chunks_mut(h)
+                .zip(d_score.par_iter())
+                .for_each(|(dx, &score)| {
+                    for (d, &w) in dx.iter_mut().zip(shared_w) {
+                        *d += score * w;
+                    }
+                });
+        }
+        let fs = self.cfg.shared_ffn;
+        self.swiglu_backward_of(o.expert, x, &c.shared, &d_s_out, dx, grads, t, fs);
     }
 
     /// [`Self::moe_forward`]'s backward, the load-balancing term's included:
@@ -3041,75 +3554,9 @@ impl Model {
         t: usize,
     ) {
         let cfg = &self.cfg;
-        let (h, ne, k, fe, fs) = (
-            cfg.hidden,
-            cfg.experts,
-            cfg.experts_used,
-            cfg.expert_ffn,
-            cfg.shared_ffn,
-        );
-
-        // The shared expert and its gate.
-        let mut d_s_out = Aligned::to_overwrite(t * h);
-        let mut d_score = vec![0.0f32; t];
-        d_s_out
-            .par_chunks_mut(h)
-            .zip(d_score.par_iter_mut())
-            .enumerate()
-            .for_each(|(i, (d_s_out, d_score))| {
-                let g = sigmoid(c.s_score[i]);
-                let dy = &d_out[i * h..(i + 1) * h];
-                let so = &c.s_out[i * h..(i + 1) * h];
-                let gv = V8::splat(g);
-                vector::map(d_s_out, [dy], |[y]| y * gv);
-                let dot = vector::sum([dy, so], |[y, o]| y * o);
-                *d_score = dot * g * (1.0 - g);
-            });
-        {
-            let shared_w = self.tensor(m.shared_gate, h);
-            // Each column's gradient summed over the tokens in order, and
-            // each token's input gradient on its own row.
-            grad_slice(grads, m.shared_gate, h)
-                .par_chunks_mut(GAMMA_BLOCK)
-                .enumerate()
-                .for_each(|(block, d_w)| {
-                    let col = block * GAMMA_BLOCK;
-                    for (i, &score) in d_score.iter().enumerate() {
-                        let (score, at) = (V8::splat(score), i * h + col);
-                        vector::update(d_w, [&x[at..at + d_w.len()]], |o, [v]| o + score * v);
-                    }
-                });
-            dx.par_chunks_mut(h)
-                .zip(d_score.par_iter())
-                .for_each(|(dx, &score)| {
-                    for (d, &w) in dx.iter_mut().zip(shared_w) {
-                        *d += score * w;
-                    }
-                });
-        }
-        {
-            let [g_gate, g_up, g_down] = regions(
-                grads,
-                [
-                    (m.gate_shexp, fs * h),
-                    (m.up_shexp, fs * h),
-                    (m.down_shexp, h * fs),
-                ],
-            );
-            swiglu_backward(
-                (
-                    self.tensor(m.gate_shexp, fs * h),
-                    self.tensor(m.up_shexp, fs * h),
-                    self.tensor(m.down_shexp, h * fs),
-                ),
-                (g_gate, g_up, g_down),
-                (h, fs),
-                x,
-                (&c.s_gate, &c.s_up, &c.s_act),
-                &d_s_out,
-                dx,
-                t,
-            );
+        let (h, ne, k, fe) = (cfg.hidden, cfg.experts, cfg.experts_used, cfg.expert_ffn);
+        if let Some(shared) = m.shared {
+            self.shared_backward(shared, x, c, d_out, dx, grads, t);
         }
 
         // The routed experts, all at once: each writes only its own
@@ -3119,15 +3566,14 @@ impl Model {
         let [g_gate, g_up, g_down] = regions(
             grads,
             [
-                (m.gate_exps, ne * fe * h),
-                (m.up_exps, ne * fe * h),
-                (m.down_exps, ne * h * fe),
+                self.gradient_of(m.gate_exps, ne * fe * h),
+                self.gradient_of(m.up_exps, ne * fe * h),
+                self.gradient_of(m.down_exps, ne * h * fe),
             ],
         );
-        let chunks: Vec<(usize, ExpertGrads<'_>)> = g_gate
-            .chunks_mut(fe * h)
-            .zip(g_up.chunks_mut(fe * h))
-            .zip(g_down.chunks_mut(h * fe))
+        let chunks: Vec<(usize, ExpertGrads<'_>)> = per_expert(g_gate, ne)
+            .zip(per_expert(g_up, ne))
+            .zip(per_expert(g_down, ne))
             .map(|((a, b), d)| (a, b, d))
             .enumerate()
             .collect();
@@ -3249,33 +3695,19 @@ impl Model {
         }
         let mut gate = Aligned::to_overwrite(m_n * fe);
         let mut up = Aligned::to_overwrite(m_n * fe);
-        matmul(
-            &mut gate,
-            &xin,
-            self.tensor(m.gate_exps + e * fe * h, fe * h),
-            m_n,
-            h,
-            fe,
-        );
-        matmul(
-            &mut up,
-            &xin,
-            self.tensor(m.up_exps + e * fe * h, fe * h),
-            m_n,
-            h,
-            fe,
-        );
+        if !rows.is_empty() {
+            self.weight(m.gate_exps + e * fe * h, fe * h)
+                .forward(&mut gate, &xin, m_n, h, fe);
+            self.weight(m.up_exps + e * fe * h, fe * h)
+                .forward(&mut up, &xin, m_n, h, fe);
+        }
         let mut act = Aligned::to_overwrite(m_n * fe);
         vector::map(&mut act, [&gate, &up], |[g, u]| g * g.sigmoid() * u);
         let mut out = Aligned::to_overwrite(m_n * h);
-        matmul(
-            &mut out,
-            &act,
-            self.tensor(m.down_exps + e * h * fe, h * fe),
-            m_n,
-            fe,
-            h,
-        );
+        if !rows.is_empty() {
+            self.weight(m.down_exps + e * h * fe, h * fe)
+                .forward(&mut out, &act, m_n, fe, h);
+        }
         ExpertCache {
             xin,
             gate,
@@ -3320,9 +3752,9 @@ impl Model {
         let mut d_xin = Aligned::zeros(m_n * h);
         swiglu_backward(
             (
-                self.tensor(m.gate_exps + e * fe * h, fe * h),
-                self.tensor(m.up_exps + e * fe * h, fe * h),
-                self.tensor(m.down_exps + e * h * fe, h * fe),
+                self.weight(m.gate_exps + e * fe * h, fe * h),
+                self.weight(m.up_exps + e * fe * h, fe * h),
+                self.weight(m.down_exps + e * h * fe, h * fe),
             ),
             (g_gate, g_up, g_down),
             (h, fe),
@@ -3342,6 +3774,10 @@ impl Model {
         let cfg = &self.cfg;
         let (h, fe) = (cfg.hidden, cfg.expert_ffn);
         let rows = t * cfg.experts_used;
+        // The pairs are not given to a card.
+        if self.frozen.is_some() {
+            return None;
+        }
         accel::for_split(rows, fe, h)
             .filter(|card| card.holds(rows * h.max(fe) + cfg.experts * fe * h))
     }
@@ -3636,6 +4072,11 @@ impl Model {
             .collect()
     }
 
+    /// The dense feed-forward's width.
+    fn dense_ffn(&self) -> usize {
+        self.cfg.plain.map_or(0, |plain| plain.ffn)
+    }
+
     /// One block's forward, over the streams `x`.
     fn layer_forward(&self, l: usize, x: &[f32], tokens: &[u32], t: usize) -> LayerCache {
         let o = self.layout.layers[l];
@@ -3659,7 +4100,16 @@ impl Model {
         };
         let mid = time(combine, || self.combined(x, &attn_out, &attn_mix.inject));
         let (ffn_in, ffn_mix) = time(mix, || self.mix(o.ffn_mix, &mid, t));
-        let (ffn_out, moe) = time(Stage::Moe, || self.moe_forward(o.moe, &ffn_in, t));
+        let (ffn_out, ffn) = time(Stage::Moe, || match o.ffn {
+            FfnOffsets::Moe(m) => {
+                let (out, c) = self.moe_forward(m, &ffn_in, t);
+                (out, FfnCache::Moe(Box::new(c)))
+            }
+            FfnOffsets::Dense(s) => {
+                let (out, c) = self.swiglu_forward(s, &ffn_in, t, self.dense_ffn());
+                (out, FfnCache::Dense(c))
+            }
+        });
         let out = time(combine, || self.combined(&mid, &ffn_out, &ffn_mix.inject));
         LayerCache {
             ple,
@@ -3670,7 +4120,7 @@ impl Model {
             mid,
             ffn_mix,
             ffn_in,
-            moe,
+            ffn,
             ffn_out,
             out,
         }
@@ -3710,16 +4160,15 @@ impl Model {
         });
         let mut d_mid = Aligned::from_slice(dout);
         let mut d_ffn_in = Aligned::zeros(t * h);
-        time(Stage::MoeBackward, || {
-            self.moe_backward(
-                o.moe,
-                &c.ffn_in,
-                &c.moe,
-                &d_ffn_out,
-                &mut d_ffn_in,
-                grads,
-                t,
-            )
+        time(Stage::MoeBackward, || match (o.ffn, &c.ffn) {
+            (FfnOffsets::Moe(m), FfnCache::Moe(mc)) => {
+                self.moe_backward(m, &c.ffn_in, mc, &d_ffn_out, &mut d_ffn_in, grads, t)
+            }
+            (FfnOffsets::Dense(s), FfnCache::Dense(sc)) => {
+                let (dx, f) = (&mut d_ffn_in, self.dense_ffn());
+                self.swiglu_backward_of(s, &c.ffn_in, sc, &d_ffn_out, dx, grads, t, f)
+            }
+            _ => unreachable!("a block's cache is of its own kind"),
         });
         time(mix, || {
             self.mix_backward(
@@ -3778,13 +4227,13 @@ impl Model {
     pub fn logits(&self, tokens: &[u32]) -> Vec<f32> {
         let cfg = &self.cfg;
         let (t, h, hc, w) = (tokens.len(), cfg.hidden, cfg.hc, cfg.wide());
-        let embd = self.tensor(self.layout.tok_embd, cfg.vocab * h);
+        let embd = self.layout.tok_embd;
         let mut x = time(Stage::Embed, || {
             let mut x = Aligned::zeros(t * w);
             for (i, &tok) in tokens.iter().enumerate() {
-                let row = &embd[tok as usize * h..(tok as usize + 1) * h];
+                let row = self.table_row(embd, h, tok as usize);
                 for s in 0..hc {
-                    x[i * w + s * h..i * w + (s + 1) * h].copy_from_slice(row);
+                    x[i * w + s * h..i * w + (s + 1) * h].copy_from_slice(&row);
                 }
             }
             x
@@ -3794,10 +4243,9 @@ impl Model {
         }
         let (collapsed, _) = self.mix(self.layout.head, &x, t);
         let mut logits = Aligned::zeros(t * cfg.vocab);
-        matmul(
+        self.weight(self.layout.output, cfg.vocab * h).forward(
             &mut logits,
             &collapsed,
-            self.tensor(self.layout.output, cfg.vocab * h),
             t,
             h,
             cfg.vocab,
@@ -3812,18 +4260,17 @@ impl Model {
         let mut x = Aligned::zeros(0);
         for l in 0..self.cfg.layers {
             if l == 0 {
-                let embd = self.tensor(self.layout.tok_embd, vocab * h);
                 x = Aligned::zeros(t * self.cfg.wide());
                 for (i, row) in x.chunks_mut(h).enumerate() {
                     let tok = tokens[i / self.cfg.hc] as usize;
-                    row.copy_from_slice(&embd[tok * h..(tok + 1) * h]);
+                    row.copy_from_slice(&self.table_row(self.layout.tok_embd, h, tok));
                 }
             }
             x = self.layer_forward(l, &x, tokens, t).out;
         }
         let state = match self.cfg.arch {
             Arch::Qwen4Exp => x,
-            Arch::Qwen35Moe => self.mix(self.layout.head, &x, t).0,
+            _ => self.mix(self.layout.head, &x, t).0,
         };
         let head = self.layout.mtp.expect("a model with a head");
         let c = self.mtp_forward(head, &state, tokens, tokens, false);
@@ -3833,13 +4280,41 @@ impl Model {
         logits.to_vec()
     }
 
-    /// The architecture's metadata, as the engine reads it (`qwen4exp.*` or
-    /// `qwen35moe.*`).
+    /// The architecture's metadata, as the engine reads it (`qwen4exp.*`,
+    /// `qwen35moe.*` and so on).
     pub fn file_metadata(&self) -> Vec<(String, orangu::gguf::GgufValue)> {
         use orangu::gguf::GgufValue as V;
         let cfg = &self.cfg;
         let key = |k: &str| format!("{}.{k}", cfg.arch.name());
         let u = |v: usize| V::U32(v as u32);
+        if let Some(plain) = &cfg.plain {
+            let mut m = vec![
+                (
+                    "general.architecture".to_string(),
+                    V::String(cfg.arch.name().into()),
+                ),
+                (key("block_count"), u(cfg.layers)),
+                (key("context_length"), u(cfg.context)),
+                (key("embedding_length"), u(cfg.hidden)),
+                (key("feed_forward_length"), u(plain.ffn)),
+                (key("vocab_size"), u(cfg.vocab)),
+                (key("attention.head_count"), u(cfg.heads)),
+                (key("attention.head_count_kv"), u(cfg.kv_heads)),
+                (key("attention.key_length"), u(cfg.head_dim)),
+                (key("attention.value_length"), u(cfg.head_dim)),
+                (key("attention.layer_norm_rms_epsilon"), V::F32(cfg.eps)),
+                (key("rope.dimension_count"), u(cfg.rope_dim)),
+                (key("rope.freq_base"), V::F32(cfg.rope_base)),
+            ];
+            if cfg.experts > 0 {
+                m.extend([
+                    (key("expert_count"), u(cfg.experts)),
+                    (key("expert_used_count"), u(cfg.experts_used)),
+                    (key("expert_feed_forward_length"), u(cfg.expert_ffn)),
+                ]);
+            }
+            return m;
+        }
         let mut m = vec![
             (
                 "general.architecture".to_string(),
@@ -3929,13 +4404,16 @@ impl Model {
     }
 
     /// The values of the file's tensor `name`: `ssm_a = −exp(A_log)`, every
-    /// other tensor as trained.
+    /// other tensor as trained, a LoRA's pairs added in.
     pub fn file_values(&self, name: &str) -> Option<Vec<f32>> {
         let (trained, decay) = match name.strip_suffix("ssm_a") {
             Some(prefix) => (format!("{prefix}ssm_a_log"), true),
             None => (name.to_string(), false),
         };
         let s = self.layout.specs.iter().find(|s| s.name == trained)?;
+        if let Some(frozen) = self.frozen.as_ref().filter(|_| in_file(s.offset)) {
+            return frozen.merged(&self.params, s.offset).ok();
+        }
         let values = &self.params[s.offset..s.offset + s.len()];
         Some(if decay {
             values.iter().map(|v| -v.exp()).collect()
@@ -3969,13 +4447,12 @@ impl Model {
         let cfg = &self.cfg;
         let (t, h, hc, w) = (tokens.len(), cfg.hidden, cfg.hc, cfg.wide());
         let [mix, mix_backward] = cfg.mix_stages();
-        let embd = self.tensor(self.layout.tok_embd, cfg.vocab * h);
         // The streams start as `hc` copies of the token's embedding.
         let mut x = Aligned::zeros(t * w);
         for (i, &tok) in tokens.iter().enumerate() {
-            let row = &embd[tok as usize * h..(tok as usize + 1) * h];
+            let row = self.table_row(self.layout.tok_embd, h, tok as usize);
             for s in 0..hc {
-                x[i * w + s * h..i * w + (s + 1) * h].copy_from_slice(row);
+                x[i * w + s * h..i * w + (s + 1) * h].copy_from_slice(&row);
             }
         }
         let mut inputs: Vec<Aligned> = Vec::with_capacity(cfg.layers + 1);
@@ -3986,7 +4463,7 @@ impl Model {
         let mut kept: Vec<Option<Kept>> = Vec::with_capacity(cfg.layers);
         // Where the weights are in a file, a block's are asked for while the
         // one before it runs.
-        let on_disk = if crate::aligned::on_disk() {
+        let on_disk = if crate::aligned::on_disk() && self.frozen.is_none() {
             crate::train::ranges_by_block(&self.layout.specs)
         } else {
             Vec::new()
@@ -4000,7 +4477,7 @@ impl Model {
             ask(l + 1);
             inputs.push(std::mem::take(&mut x));
             let mut c = self.layer_forward(l, &inputs[l], tokens, t);
-            aux += c.moe.aux;
+            aux += c.ffn.aux();
             if let MixerCache::Full(ac) = &c.mixer {
                 idx += ac.idx_loss;
             }
@@ -4013,7 +4490,7 @@ impl Model {
         let head = self.layout.mtp.map(|m| {
             let state = match cfg.arch {
                 Arch::Qwen4Exp => &x,
-                Arch::Qwen35Moe => &collapsed,
+                _ => &collapsed,
             };
             self.mtp_forward(m, state, tokens, targets, want)
         });
@@ -4045,25 +4522,14 @@ impl Model {
             }
             d
         });
-        let out_w = self.tensor(self.layout.output, cfg.vocab * h);
         let mut d_collapsed = time(Stage::OutputHeadBackward, || {
-            matmul_add_dw(
-                grad_slice(grads, self.layout.output, cfg.vocab * h),
-                &logits,
-                &collapsed,
-                t,
-                h,
-                cfg.vocab,
-            );
-            let mut d_collapsed = Aligned::zeros(t * h);
-            matmul_add_dx(&mut d_collapsed, &logits, out_w, t, h, cfg.vocab);
-            d_collapsed
+            self.output_backward(&collapsed, &logits, grads, t)
         });
         let mut dx = Aligned::zeros(t * w);
         if let Some(d) = d_state {
             let into = match cfg.arch {
                 Arch::Qwen4Exp => &mut dx,
-                Arch::Qwen35Moe => &mut d_collapsed,
+                _ => &mut d_collapsed,
             };
             vector::update(into, [&d[..]], |v, [d]| v + d);
         }
@@ -4104,6 +4570,9 @@ impl Model {
             }
         }
         time(Stage::EmbedBackward, || {
+            if in_file(self.layout.tok_embd) {
+                return;
+            }
             let d_embd = grad_slice(grads, self.layout.tok_embd, cfg.vocab * h);
             for (i, &tok) in tokens.iter().enumerate() {
                 let row = &mut d_embd[tok as usize * h..(tok as usize + 1) * h];
@@ -4117,16 +4586,27 @@ impl Model {
         loss
     }
 
+    /// The output projection's backward: the gradient of its input `x` from
+    /// that of its logits.
+    fn output_backward(&self, x: &[f32], logits: &[f32], grads: &mut [f32], t: usize) -> Aligned {
+        let (at, h, vocab) = (self.layout.output, self.cfg.hidden, self.cfg.vocab);
+        let mut dx = Aligned::zeros(t * h);
+        let grad = self.weight_grad(grads, at, vocab * h);
+        self.weight(at, vocab * h)
+            .backward(&mut dx, grad, logits, x, t, h, vocab);
+        dx
+    }
+
     /// The output projection over `x` (`[t, hidden]`) and the mean
     /// cross-entropy of `targets`. The rows come back as the softmax's
     /// unnormalized terms, or, when `want`, as the gradient of `weight`
     /// times that mean.
     fn output(&self, x: &[f32], targets: &[u32], weight: f32, want: bool) -> (Aligned, f32) {
         let (t, h, vocab) = (targets.len(), self.cfg.hidden, self.cfg.vocab);
-        let out_w = self.tensor(self.layout.output, vocab * h);
+        let out_w = self.weight(self.layout.output, vocab * h);
         time(Stage::OutputHead, || {
             let mut logits = Aligned::to_overwrite(t * vocab);
-            matmul(&mut logits, x, out_w, t, h, vocab);
+            out_w.forward(&mut logits, x, t, h, vocab);
             // The mean is over the targets that are learned.
             let ignored = targets.iter().filter(|&&id| id == IGNORED).count();
             let counted = (t - ignored).max(1);
@@ -4173,10 +4653,9 @@ impl Model {
         let (before, embd, s_rms, e_rms, pair, input) = time(Stage::MtpJoin, || {
             let mut before = Aligned::zeros(t * w);
             before[w..].copy_from_slice(&state[..(t - 1) * w]);
-            let table = self.tensor(self.layout.tok_embd, cfg.vocab * h);
             let mut embd = Aligned::to_overwrite(t * h);
             for (row, &tok) in embd.chunks_mut(h).zip(tokens) {
-                row.copy_from_slice(&table[tok as usize * h..(tok as usize + 1) * h]);
+                row.copy_from_slice(&self.table_row(self.layout.tok_embd, h, tok as usize));
             }
             let (s_norm, s_rms) = grouped_norm(&before, self.tensor(o.hnorm, w), hc, h, cfg.eps);
             let (e_norm, e_rms) =
@@ -4194,7 +4673,7 @@ impl Model {
             (before, embd, s_rms, e_rms, pair, input)
         });
         let mut block = self.layer_forward(cfg.layers, &input, tokens, t);
-        let aux = block.moe.aux;
+        let aux = block.ffn.aux();
         let idx_loss = match &block.mixer {
             MixerCache::Full(c) => c.idx_loss,
             MixerCache::Linear(_) => 0.0,
@@ -4235,19 +4714,7 @@ impl Model {
         let cfg = &self.cfg;
         let (h, hc, w, vocab) = (cfg.hidden, cfg.hc, cfg.wide(), cfg.vocab);
         let d_collapsed = time(Stage::OutputHeadBackward, || {
-            let at = self.layout.output;
-            matmul_add_dw(
-                grad_slice(grads, at, vocab * h),
-                &c.logits,
-                &c.collapsed,
-                t,
-                h,
-                vocab,
-            );
-            let mut d = Aligned::zeros(t * h);
-            let out_w = self.tensor(at, vocab * h);
-            matmul_add_dx(&mut d, &c.logits, out_w, t, h, vocab);
-            d
+            self.output_backward(&c.collapsed, &c.logits, grads, t)
         });
         let mut d_out = Aligned::zeros(t * w);
         let [_, mix_backward] = cfg.mix_stages();
@@ -4305,11 +4772,13 @@ impl Model {
                 t,
                 h,
             );
-            let table = grad_slice(grads, self.layout.tok_embd, vocab * h);
-            for (row, &tok) in d_embd.chunks(h).zip(tokens) {
-                let at = tok as usize * h;
-                for (g, d) in table[at..at + h].iter_mut().zip(row) {
-                    *g += d;
+            if !in_file(self.layout.tok_embd) {
+                let table = grad_slice(grads, self.layout.tok_embd, vocab * h);
+                for (row, &tok) in d_embd.chunks(h).zip(tokens) {
+                    let at = tok as usize * h;
+                    for (g, d) in table[at..at + h].iter_mut().zip(row) {
+                        *g += d;
+                    }
                 }
             }
             let mut d_before = Aligned::zeros(t * w);
@@ -4421,6 +4890,30 @@ struct ExpertCache {
     out: Aligned,
 }
 
+/// A SwiGLU's intermediates.
+#[derive(Default)]
+struct SwigluCache {
+    gate: Aligned,
+    up: Aligned,
+    act: Aligned,
+}
+
+/// A feed-forward's intermediates.
+enum FfnCache {
+    Moe(Box<MoeCache>),
+    Dense(SwigluCache),
+}
+
+impl FfnCache {
+    /// The experts' load-balancing term.
+    fn aux(&self) -> f32 {
+        match self {
+            FfnCache::Moe(c) => c.aux,
+            FfnCache::Dense(_) => 0.0,
+        }
+    }
+}
+
 /// The routed feed-forward's intermediates.
 struct MoeCache {
     /// `[t, experts]` — the router's probabilities.
@@ -4432,11 +4925,10 @@ struct MoeCache {
     /// Per expert, its tokens: `(token, slot in that token's choice)`.
     members: Vec<Vec<(usize, usize)>>,
     experts: Vec<ExpertCache>,
-    s_gate: Aligned,
-    s_up: Aligned,
-    s_act: Aligned,
+    /// The shared expert's, empty without one, as the two after it are.
+    shared: SwigluCache,
     s_out: Aligned,
-    /// Per token, `x · shared_gate`, before the sigmoid.
+    /// Per token, the shared expert's gate before the sigmoid.
     s_score: Vec<f32>,
     /// Per expert, its share of the routing slots.
     share: Vec<f32>,
@@ -4448,7 +4940,7 @@ struct MoeCache {
 /// the gradient of `x` into `dx` and of the three matrices into `grads`.
 #[allow(clippy::too_many_arguments)]
 fn swiglu_backward(
-    (w_gate, w_up, w_down): (&[f32], &[f32], &[f32]),
+    (w_gate, w_up, w_down): (Weight<'_>, Weight<'_>, Weight<'_>),
     (g_gate, g_up, g_down): (&mut [f32], &mut [f32], &mut [f32]),
     (h, f): (usize, usize),
     x: &[f32],
@@ -4457,9 +4949,8 @@ fn swiglu_backward(
     dx: &mut [f32],
     t: usize,
 ) {
-    matmul_add_dw(g_down, d_out, act, t, f, h);
     let mut d_act = Aligned::zeros(t * f);
-    matmul_add_dx(&mut d_act, d_out, w_down, t, f, h);
+    w_down.backward(&mut d_act, g_down, d_out, act, t, f, h);
     let mut d_gate = Aligned::to_overwrite(t * f);
     let mut d_up = Aligned::to_overwrite(t * f);
     d_gate
@@ -4476,8 +4967,7 @@ fn swiglu_backward(
             }
         });
     for (grad, w, dy) in [(g_gate, w_gate, &d_gate), (g_up, w_up, &d_up)] {
-        matmul_add_dw(grad, dy, x, t, h, f);
-        matmul_add_dx(dx, dy, w, t, h, f);
+        w.backward(dx, grad, dy, x, t, h, f);
     }
 }
 
@@ -4545,6 +5035,17 @@ fn regions<const N: usize>(grads: &mut [f32], at: [(usize, usize); N]) -> [&mut 
     out.map(|r| r.expect("every region is taken"))
 }
 
+/// `grads` in `experts` equal parts, empty ones where there is none.
+fn per_expert(grads: &mut [f32], experts: usize) -> impl Iterator<Item = &mut [f32]> {
+    let each = grads.len() / experts;
+    let mut rest = grads;
+    (0..experts).map(move |_| {
+        let (part, tail) = std::mem::take(&mut rest).split_at_mut(each);
+        rest = tail;
+        part
+    })
+}
+
 /// [`rope_partial`] on one row at position `pos`.
 fn rope_at(
     row: &mut [f32],
@@ -4569,33 +5070,29 @@ fn rope_at(
     }
 }
 
-/// Which of a query's `visible` positions it attends, ascending: all of
-/// them up to `width`; past that, the incomplete tail block and the
-/// `width` best positions by their block's score (`block_scores[b]` for
-/// positions `b·ratio..(b+1)·ratio`), ties to the earlier position. The
-/// engine's `select_positions`.
+/// Which of a query's `visible` positions it attends, ascending: every member
+/// of the `budget` best blocks by score (`block_scores[b]` for positions
+/// `b·ratio..(b+1)·ratio`), ties to the earlier one, and the incomplete tail
+/// block. The engine's `select_positions`.
 fn select_positions(
     block_scores: &[f32],
     visible: usize,
     ratio: usize,
-    width: usize,
+    budget: usize,
 ) -> Vec<usize> {
-    if visible <= width {
+    let complete = visible / ratio;
+    if complete <= budget {
         return (0..visible).collect();
     }
-    let tail = visible / ratio * ratio;
-    let score = |j: usize| {
-        if j >= tail {
-            f32::INFINITY
-        } else {
-            block_scores[j / ratio]
-        }
-    };
-    let mut order: Vec<usize> = (0..visible).collect();
-    order.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
-    order.truncate(width);
-    order.sort_unstable();
-    order
+    let mut blocks: Vec<usize> = (0..complete).collect();
+    blocks.sort_by(|&a, &b| block_scores[b].total_cmp(&block_scores[a]));
+    blocks.truncate(budget);
+    blocks.sort_unstable();
+    blocks
+        .into_iter()
+        .flat_map(|b| b * ratio..(b + 1) * ratio)
+        .chain(complete * ratio..visible)
+        .collect()
 }
 
 /// Attention over each query's own `selection` of positions (GQA, scale
@@ -5445,7 +5942,42 @@ pub(crate) mod tests {
         match arch {
             Arch::Qwen4Exp => tiny(),
             Arch::Qwen35Moe => tiny().single_stream(),
+            _ => plain_of(arch),
         }
+    }
+
+    /// A tiny model of an architecture that is only adapted, each with what
+    /// sets it apart: Llama's rotation with factors of its own, the biases
+    /// of Qwen2, the norms of Qwen3, and the routed experts of its mixture.
+    fn plain_of(arch: Arch) -> Config {
+        let moe = arch == Arch::Qwen3Moe;
+        Config {
+            arch,
+            experts: if moe { 4 } else { 0 },
+            experts_used: if moe { 2 } else { 0 },
+            expert_ffn: if moe { 6 } else { 0 },
+            shared_ffn: 0,
+            aux_coef: if moe { 0.01 } else { 0.0 },
+            rope_dim: 4,
+            interval: 1,
+            ssm_k_heads: 0,
+            ssm_v_heads: 0,
+            ssm_dim: 0,
+            conv: 0,
+            plain: Some(Plain {
+                ffn: if moe { 0 } else { 12 },
+                bias: arch == Arch::Qwen2,
+                qk_norm: matches!(arch, Arch::Qwen3 | Arch::Qwen3Moe),
+                tied: arch == Arch::Qwen3,
+                rope_factors: arch == Arch::Llama,
+            }),
+            ..tiny().single_stream()
+        }
+    }
+
+    /// [`tiny_of`] every architecture that is only adapted.
+    pub(crate) fn every_plain() -> impl Iterator<Item = Config> {
+        Arch::ADAPTED.into_iter().map(tiny_of)
     }
 
     pub(crate) fn tiny() -> Config {
@@ -5489,6 +6021,8 @@ pub(crate) mod tests {
                 eos: 10,
             }),
             mtp: false,
+            beside: None,
+            plain: None,
         }
     }
 
@@ -5570,7 +6104,7 @@ pub(crate) mod tests {
     /// Every tensor's largest gradient against a central difference.
     #[test]
     fn gradients_match_finite_differences() {
-        for tiny in every_tiny() {
+        for tiny in every_tiny().chain(every_plain()) {
             let mut model = Model::new(tiny, 7);
             // Every matrix at one moderate scale, the out-mix weights off zero:
             // at initialization some paths are products of several small
@@ -5588,13 +6122,18 @@ pub(crate) mod tests {
             let mut grads = Aligned::zeros(model.layout.total);
             model.forward_backward(&tokens, &targets, Some(&mut grads));
             for spec in model.layout.specs.clone() {
+                // Part of the rotation, not a weight.
+                if spec.name == "rope_freqs.weight" {
+                    continue;
+                }
                 let (at, analytic) = (spec.offset..spec.offset + spec.len())
                     .map(|i| (i, grads[i]))
                     .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
                     .unwrap();
                 assert!(
                     analytic.abs() > 1e-6,
-                    "{} is not connected to the loss",
+                    "{} {} is not connected to the loss",
+                    model.cfg.arch.name(),
                     spec.name
                 );
                 let eps = 1e-3f32;
@@ -5626,7 +6165,8 @@ pub(crate) mod tests {
             .map(|i| (i as f32 * 0.37).sin())
             .collect();
         let mut ours = original.clone();
-        rope_partial(&mut ours, heads, hd, rd, base, false);
+        let rotation = Rotation::new(rd, base, None, false);
+        rotate(&mut ours, heads, hd, &rotation, false);
         for pos in 0..rows {
             let mut theirs = original[pos * heads * hd..(pos + 1) * heads * hd].to_vec();
             orangu::engine::tensor::rope_apply_inplace(&mut theirs, heads, hd, rd, pos, base);
@@ -5637,7 +6177,7 @@ pub(crate) mod tests {
                 assert!((a - b).abs() < 1e-6, "position {pos}: {a} vs {b}");
             }
         }
-        rope_partial(&mut ours, heads, hd, rd, base, true);
+        rotate(&mut ours, heads, hd, &rotation, true);
         for (a, b) in ours.iter().zip(&original) {
             assert!((a - b).abs() < 1e-5);
         }
@@ -5828,6 +6368,22 @@ pub(crate) mod tests {
     /// The chunked form gives the recurrence's outputs, and its states
     /// before each chunk, to rounding: for chunks that divide the sequence,
     /// that do not, and one longer than it.
+    /// Only the projections that write into the residual start small: the
+    /// hyper-connection's own `hc_ffn_down` is not one of them.
+    #[test]
+    fn only_residual_writers_start_small() {
+        let model = Model::new(tiny(), 1);
+        let spread = |name: &str| -> f32 {
+            let spec = model.layout.specs.iter().find(|s| s.name == name).unwrap();
+            let values = model.tensor(spec.offset, spec.len());
+            (values.iter().map(|v| v * v).sum::<f32>() / values.len() as f32).sqrt()
+        };
+        let full = spread("blk.0.hc_attn_down.weight");
+        assert!((full - 0.02).abs() < 0.002, "{full}");
+        assert!((spread("blk.0.hc_ffn_down.weight") - full).abs() < 0.002);
+        assert!(spread("blk.0.ssm_out.weight") < 0.8 * full);
+    }
+
     #[test]
     fn the_chunked_form_is_the_recurrence() {
         let (t, dim) = (11, 8);
@@ -6031,7 +6587,9 @@ pub(crate) mod tests {
         let model = Model::new(tiny(), 17);
         let (h, ne) = (model.cfg.hidden, model.cfg.experts);
         let x: Vec<f32> = (0..3 * h).map(|i| (i as f32 * 0.31).cos()).collect();
-        let m = model.layout.layers[0].moe;
+        let FfnOffsets::Moe(m) = model.layout.layers[0].ffn else {
+            unreachable!("its blocks route experts");
+        };
         let (_, c) = model.moe_forward(m, &x, 3);
         for i in 0..3 {
             let p = &c.probs[i * ne..(i + 1) * ne];
@@ -6051,15 +6609,15 @@ pub(crate) mod tests {
     /// blocks, and equal scores break towards the earlier position.
     #[test]
     fn the_selection_is_the_engines() {
-        assert_eq!(select_positions(&[], 5, 4, 7), vec![0, 1, 2, 3, 4]);
-        // Ten visible, blocks of 4: positions 8 and 9 are the tail; a
-        // budget of 6 takes it and the better block.
+        assert_eq!(select_positions(&[0.0], 5, 4, 1), vec![0, 1, 2, 3, 4]);
+        // Ten visible, blocks of 4: positions 8 and 9 are the tail,
+        // taken with the better block.
         assert_eq!(
-            select_positions(&[1.0, 3.0], 10, 4, 6),
+            select_positions(&[1.0, 3.0], 10, 4, 1),
             vec![4, 5, 6, 7, 8, 9]
         );
         assert_eq!(
-            select_positions(&[2.0, 2.0], 10, 4, 6),
+            select_positions(&[2.0, 2.0], 10, 4, 1),
             vec![0, 1, 2, 3, 8, 9]
         );
     }

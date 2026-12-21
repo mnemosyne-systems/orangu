@@ -327,6 +327,9 @@ impl Backend for OpenClBackend {
     }
 
     fn matmul(&self, x: &[f32], n_tokens: usize, w: &QuantMatrix) -> Vec<f32> {
+        if crate::engine::importance::recording() {
+            crate::engine::importance::record_matmul(w, x, n_tokens);
+        }
         let in_dim = w.in_dim as u32;
         let out_dim = w.out_dim as u32;
         let row_bytes = w.row_bytes() as u32;
@@ -407,6 +410,11 @@ impl Backend for OpenClBackend {
     /// upload a weight it has not seen, and `Mutex` here is not reentrant, so
     /// resolving one inside the chunk would deadlock on the first cache miss.
     fn matmul_batch(&self, ops: &[MatmulOp<'_>]) -> Vec<Vec<f32>> {
+        if crate::engine::importance::recording() {
+            for op in ops {
+                crate::engine::importance::record_matmul(op.w, op.x, op.n_tokens);
+            }
+        }
         use crate::engine::backend::{BATCH_DEVICE_BUDGET_BYTES, plan_batch};
 
         let (stripes, chunks) = plan_batch(ops, BATCH_DEVICE_BUDGET_BYTES);

@@ -266,6 +266,9 @@ impl Backend for CudaBackend {
     }
 
     fn matmul(&self, x: &[f32], n_tokens: usize, w: &QuantMatrix) -> Vec<f32> {
+        if crate::engine::importance::recording() {
+            crate::engine::importance::record_matmul(w, x, n_tokens);
+        }
         let launched = self.launch(x, n_tokens, w);
         self.stream
             .clone_dtoh(&launched.y)
@@ -287,6 +290,11 @@ impl Backend for CudaBackend {
     /// [`crate::engine::backend::plan_batch`] for what a chunk is and why
     /// there is more than one.
     fn matmul_batch(&self, ops: &[MatmulOp<'_>]) -> Vec<Vec<f32>> {
+        if crate::engine::importance::recording() {
+            for op in ops {
+                crate::engine::importance::record_matmul(op.w, op.x, op.n_tokens);
+            }
+        }
         use crate::engine::backend::{BATCH_DEVICE_BUDGET_BYTES, plan_batch};
 
         let (stripes, chunks) = plan_batch(ops, BATCH_DEVICE_BUDGET_BYTES);

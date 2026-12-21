@@ -25,7 +25,6 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use half::f16;
 use orangu::engine::{arch::ModelForward, loader::LoadedModel, tokenizer::Tokenizer};
 use rayon::prelude::*;
 
@@ -90,10 +89,93 @@ impl Text {
     }
 }
 
-/// Every position's log-probabilities under the source model, and the token
-/// it finds likeliest there.
+/// Tokens a position's reference holds: its likeliest, and a sample of the
+/// others.
+const HELD: (usize, usize) = (512, 512);
+
+/// A number that differs from one row of logits to the next.
+fn hash(row: &[f32]) -> u32 {
+    row.iter().take(16).fold(0x811C_9DC5, |h: u32, v| {
+        (h ^ v.to_bits()).wrapping_mul(0x9E37_79B1).rotate_left(13)
+    })
+}
+
+/// The source model's predictions at every position.
 pub struct Reference {
-    rows: Vec<(Vec<f16>, usize)>,
+    rows: Vec<Position>,
+}
+
+/// The source's prediction at one position: its likeliest tokens, the first
+/// the likeliest, and a sample of the others.
+///
+/// The others are too many to hold and too much of the KL to leave out or to
+/// count as one token. They are drawn as likely as the source finds them, so
+/// the mean of what the drawn ones lose is the mean of what they all do, and
+/// every draw stands for the same share of the probability. An estimate over
+/// many positions is as often above the full KL as below it, and two
+/// encodings are read against the same draws.
+struct Position {
+    tokens: Vec<u32>,
+    log_p: Vec<f32>,
+    /// How many of `tokens` are the likeliest ones.
+    kept: usize,
+    /// The probability one drawn token stands for.
+    share: f64,
+}
+
+impl Position {
+    fn of(row: &[f32], (kept, drawn): (usize, usize)) -> Self {
+        let log_sum = log_sum(row);
+        let log_p = |t: u32| row[t as usize] as f64 - log_sum;
+        let mut tokens: Vec<u32> = (0..row.len() as u32).collect();
+        // Equals in the vocabulary's order, as `likeliest` has them.
+        let order = |a: &u32, b: &u32| row[*b as usize].total_cmp(&row[*a as usize]).then(a.cmp(b));
+        let mut rest = Vec::new();
+        if kept + drawn < tokens.len() {
+            tokens.select_nth_unstable_by(kept, order);
+            rest = tokens.split_off(kept);
+            rest.sort_unstable();
+        }
+        tokens.sort_unstable_by(order);
+        let kept = tokens.len();
+        // Evenly spaced along the others' summed probability: every token is
+        // drawn as often as it is likely, and the same ones every time.
+        let total: f64 = rest.iter().map(|&t| log_p(t).exp()).sum();
+        let share = total / drawn.max(1) as f64;
+        let start = f64::from(hash(row)) / (u32::MAX as f64 + 1.0);
+        let mut sum = 0.0;
+        for &t in &rest {
+            sum += log_p(t).exp();
+            while tokens.len() < kept + drawn
+                && (start + (tokens.len() - kept) as f64) * share < sum
+            {
+                tokens.push(t);
+            }
+        }
+        tokens.shrink_to_fit();
+        Self {
+            log_p: tokens.iter().map(|&t| log_p(t) as f32).collect(),
+            share: total / (tokens.len() - kept).max(1) as f64,
+            kept,
+            tokens,
+        }
+    }
+
+    /// The KL divergence of an encoding's logits `row` from this, and
+    /// whether the likeliest token is the same.
+    fn against(&self, row: &[f32]) -> (f64, bool) {
+        let log_sum = log_sum(row);
+        let held = |range: std::ops::Range<usize>| {
+            range.map(|i| {
+                let (p, q) = (self.log_p[i] as f64, row[self.tokens[i] as usize] as f64);
+                (p, q - log_sum)
+            })
+        };
+        let kept = || held(0..self.kept);
+        let drawn: f64 = held(self.kept..self.tokens.len()).map(|(p, q)| p - q).sum();
+        let kl = divergence(kept().map(|v| v.0), kept().map(|v| v.1)) + drawn * self.share;
+        (kl, likeliest(row) as u32 == self.tokens[0])
+    }
 }
 
 /// What the positions of a text say of an encoding, in the text's order.
@@ -231,6 +313,7 @@ pub fn divergence(p: impl Iterator<Item = f64>, q: impl Iterator<Item = f64>) ->
     if sum < 0.0 { 0.0 } else { sum }
 }
 
+#[cfg(test)]
 fn log_softmax(row: &[f32]) -> Vec<f64> {
     let log_sum = log_sum(row);
     row.iter().map(|&v| v as f64 - log_sum).collect()
@@ -240,11 +323,7 @@ fn log_softmax(row: &[f32]) -> Vec<f64> {
 pub fn reference(loaded: &LoadedModel, place: &Place, text: &Text) -> Result<Reference> {
     let mut rows = Vec::with_capacity(text.positions());
     read(loaded, place, &text.chunks, |chunk| {
-        rows.par_extend(chunk.into_par_iter().map(|row| {
-            let best = likeliest(&row);
-            let row = log_softmax(&row).into_iter().map(f16::from_f64).collect();
-            (row, best)
-        }));
+        rows.par_extend(chunk.into_par_iter().map(|row| Position::of(&row, HELD)));
         true
     })?;
     Ok(Reference { rows })
@@ -268,11 +347,7 @@ pub fn measure(
         let (kl, agreed): (Vec<f64>, Vec<bool>) = chunk
             .into_par_iter()
             .zip(&reference.rows[at..])
-            .map(|(row, (p, best))| {
-                let q = log_softmax(&row);
-                let kl = divergence(p.iter().map(|lp| lp.to_f64()), q.into_iter());
-                (kl, likeliest(&row) == *best)
-            })
+            .map(|(row, p)| p.against(&row))
             .unzip();
         out.kl.extend(kl);
         out.agreed.extend(agreed);
@@ -291,6 +366,102 @@ mod tests {
         let total: f64 = lp.iter().map(|v| v.exp()).sum();
         assert!((total - 1.0).abs() < 1e-12);
         assert!(lp[2] > lp[1] && lp[1] > lp[0]);
+    }
+
+    /// With every token held the KL is the full one; with fewer it is near
+    /// it, over or under, and nothing when the two are the same.
+    #[test]
+    fn a_reference_of_some_tokens_stands_for_them_all() {
+        let logits = |seed: u64| -> Vec<f32> {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (0..2000)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (state >> 40) as f32 / (1u64 << 24) as f32 * 6.0
+                })
+                .collect()
+        };
+        let (mut full, mut some) = (0.0, 0.0);
+        let mut over = 0;
+        for seed in 0..200 {
+            let p = logits(seed);
+            let q: Vec<f32> = p
+                .iter()
+                .zip(logits(seed + 1000))
+                .map(|(p, d)| p + d * 0.1)
+                .collect();
+            let all = divergence(log_softmax(&p).into_iter(), log_softmax(&q).into_iter());
+            let held = Position::of(&p, (2000, 0)).against(&q).0;
+            assert!((held - all).abs() < 1e-4 * all, "{held} {all}");
+            let part = Position::of(&p, (256, 256));
+            assert_eq!(part.tokens.len(), 512);
+            let kl = part.against(&q).0;
+            over += usize::from(kl > all);
+            full += all;
+            some += kl;
+            let (same, agreed) = part.against(&p);
+            assert!(same.abs() < 1e-6 && agreed);
+        }
+        assert!((some - full).abs() < 0.1 * full, "{some} {full}");
+        assert!((60..140).contains(&over), "{over} of 200 over");
+        let part = Position::of(&logits(1), (64, 64));
+        assert!(!part.against(&[f32::NAN; 2000]).0.is_finite());
+    }
+
+    /// How far a reference of so many tokens is from the full one on a real
+    /// model: `ORANGU_GGUF` is the source, `ORANGU_OTHER` two encodings of it
+    /// with a comma between them and `ORANGU_TEXT` what they read.
+    #[test]
+    #[ignore = "needs ORANGU_GGUF, ORANGU_OTHER and ORANGU_TEXT"]
+    fn a_reference_of_some_tokens_of_a_real_model() {
+        let var = |name: &str| std::env::var(name).unwrap();
+        let source = std::path::PathBuf::from(var("ORANGU_GGUF"));
+        let text = Text::open(&source, Path::new(&var("ORANGU_TEXT")), 16).unwrap();
+        let logits = |path: &Path| -> Vec<Vec<f32>> {
+            let mut out = Vec::new();
+            let loaded = LoadedModel::open(path).unwrap();
+            read(
+                &loaded,
+                &Place::choose("auto").unwrap(),
+                &text.chunks,
+                |rows| {
+                    out.extend(rows);
+                    true
+                },
+            )
+            .unwrap();
+            out
+        };
+        let p = logits(&source);
+        let others: Vec<Vec<Vec<f32>>> = var("ORANGU_OTHER")
+            .split(',')
+            .map(|path| logits(Path::new(path)))
+            .collect();
+        for kept in [
+            (p[0].len(), 0),
+            (64, 64),
+            (256, 256),
+            (512, 512),
+            (2048, 2048),
+        ] {
+            let means: Vec<f64> = others
+                .iter()
+                .map(|q| {
+                    let kl: Vec<f64> = p
+                        .par_iter()
+                        .zip(q)
+                        .map(|(p, q)| Position::of(p, kept).against(q).0)
+                        .collect();
+                    mean(&kl)
+                })
+                .collect();
+            println!(
+                "{kept:?} tokens: {means:.6?}, apart {:.6}",
+                means[0] - means[1]
+            );
+        }
     }
 
     /// Two encodings whose difference is the same in every chunk are told

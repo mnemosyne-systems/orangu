@@ -55,6 +55,7 @@ mod choose;
 mod corpus;
 mod cotrain;
 mod eval;
+mod frozen;
 mod gemm;
 mod gpu;
 mod hf;
@@ -315,7 +316,7 @@ struct Args {
     #[arg(long, num_args = 2, value_names = ["SOURCE", "CANDIDATE"], requires = "text")]
     kl: Option<Vec<PathBuf>>,
 
-    /// Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name.
+    /// Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, a card by number or name, cuda[:N], rocm[:N].
     #[arg(long, value_name = "DEVICE")]
     device: Option<String>,
 
@@ -980,8 +981,32 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         );
     }
     let init = manifest.init.as_deref().map(init::Init::open).transpose()?;
+    if let Some(init) = &init
+        && init.cfg.arch.only_adapted()
+        && manifest.lora.is_none()
+    {
+        bail!(
+            "{} is {}, whose weights are not trained here, only a LoRA beside them: give the \
+             manifest a \"lora\"",
+            init.path.display(),
+            init.cfg.arch.name()
+        );
+    }
+    // A LoRA is trained beside the file's weights, which stay in it.
+    let from_file = |init: &init::Init| -> Result<Config> {
+        Ok(Config {
+            beside: match &manifest.lora {
+                Some(settings) => Some(frozen::Beside {
+                    file: jobs::ModelRef::of(&init.path)?,
+                    lora: settings.clone(),
+                }),
+                None => None,
+            },
+            ..init.cfg.clone()
+        })
+    };
     let (expected, name) = match &init {
-        Some(init) => (init.cfg.clone(), init.label()),
+        Some(init) => (from_file(init)?, init.label()),
         None => {
             let (arch, size, name) = shape(&manifest, manifest.vocab_size)?;
             let context = parse_context(&manifest.context_size)?;
@@ -1007,6 +1032,9 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         streams.tokenizer = init.stamp();
         if !manifest.conversations.is_empty() {
             streams.tokenizer += &format!(":{}", chat_stamp(&manifest, init)?);
+            if manifest.has_corpus() {
+                streams.tokenizer += ":corpus";
+            }
         }
     }
     let checkpoint_path = work.join("checkpoint.bin");
@@ -1044,10 +1072,17 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         "blocks      {} of them {} wide, {} heads",
         expected.layers, expected.hidden, expected.heads
     );
-    println!(
-        "experts     {} of {} a token, {} wide, beside a shared one {} wide",
-        expected.experts_used, expected.experts, expected.expert_ffn, expected.shared_ffn
-    );
+    match expected.plain {
+        Some(plain) if expected.experts == 0 => println!("feed-forward {} wide", plain.ffn),
+        Some(_) => println!(
+            "experts     {} of {} a token, {} wide",
+            expected.experts_used, expected.experts, expected.expert_ffn
+        ),
+        None => println!(
+            "experts     {} of {} a token, {} wide, beside a shared one {} wide",
+            expected.experts_used, expected.experts, expected.expert_ffn, expected.shared_ffn
+        ),
+    }
     if expected.mtp {
         println!(
             "MTP head    one more block of {} parameters, in the model's own file",
@@ -1062,12 +1097,15 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
             .is_none_or(|steps| steps > manifest.checkpoint_every);
     state::settle(
         &state::Need {
-            parameters: expected.parameters(),
-            blocks: expected.blocks(),
+            parameters: expected.trained()?.1,
+            // A LoRA's gradient is not handed over a block at a time.
+            blocks: match manifest.lora {
+                Some(_) => 1,
+                None => expected.blocks(),
+            },
             training: !manifest.export_only,
             moments: manifest.moments,
-            adapted: manifest.lora.is_some(),
-            checkpoints: if manifest.export_only || manifest.lora.is_some() {
+            checkpoints: if manifest.export_only {
                 0
             } else if repeated && !checkpoint_path.exists() {
                 2
@@ -1104,7 +1142,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         // corpus, the tokenizer and the model are made ready.
         jobs::claim_ahead("train");
         let (wikipedia_source, vocabulary, vocab_len) = if let Some(init) =
-            init.as_ref().filter(|_| !manifest.conversations.is_empty())
+            init.as_ref().filter(|_| !manifest.has_corpus())
         {
             let size = pack_chat(&manifest, init, &streams)?;
             (None, None, size)
@@ -1255,10 +1293,18 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
                 let started = std::time::Instant::now();
                 let documents =
                     pack::documents(&files, &roots, &corpus_dir, &work.join("wikipedia"));
-                let report = pack::pack(&documents, encoder, &streams, near, &|line| {
-                    print!("\r  {line}    ");
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                })?;
+                let pack = |chats: Option<&pack::Chats<'_>>| {
+                    pack::pack(&documents, encoder, &streams, near, chats, &|line| {
+                        print!("\r  {line}    ");
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                    })
+                };
+                let report = match (&init, &file_tokenizer) {
+                    (Some(init), Some(tokenizer)) if !manifest.conversations.is_empty() => {
+                        with_chats(&manifest, init, tokenizer, |chats| pack(Some(chats)))?
+                    }
+                    _ => pack(None)?,
+                };
                 println!(
                     "\npacked: {} documents, {} tokens ({} duplicates, {} near-duplicates of {}, {} \
                      unreadable) in {:.1} s",
@@ -1270,6 +1316,16 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
                     report.unreadable,
                     started.elapsed().as_secs_f64()
                 );
+                if report.pooled > 0 {
+                    println!(
+                        "packed: {} of the sources are too small to hold text back from alone, and \
+                         are taken as one",
+                        report.pooled
+                    );
+                }
+                if let Some(chat) = &report.chat {
+                    print_chats(chat);
+                }
             } else {
                 println!("packed: reusing {}", streams.tokens.display());
             }
@@ -1299,7 +1355,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
         // 4. The model, over the vocabulary there is, which a small corpus
         // leaves short of the one asked for.
         let (shape, label, learning_rate) = match (&init, &vocabulary) {
-            (Some(init), _) => (init.cfg.clone(), init.label(), init::LEARNING_RATE),
+            (Some(init), _) => (from_file(init)?, init.label(), init::LEARNING_RATE),
             (None, Some(vocabulary)) => {
                 let (arch, size, label) = shape(&manifest, vocabulary.len())?;
                 let cfg = Config {
@@ -1342,17 +1398,14 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
                 Some(_) => (steps / 100).clamp(1, 100),
                 None => (steps / 20).clamp(1, 2000),
             },
-            weight_decay: 0.1,
+            // A pair is not decayed: that would pull the model back to the
+            // file's.
+            weight_decay: if manifest.lora.is_some() { 0.0 } else { 0.1 },
             grad_clip: 1.0,
             seed: manifest.seed,
             log_every: manifest.log_every,
             eval_every: manifest.eval_every,
-            // A LoRA run keeps no checkpoint: its optimizer holds the pairs'.
-            checkpoint_every: if manifest.lora.is_some() {
-                0
-            } else {
-                manifest.checkpoint_every
-            },
+            checkpoint_every: manifest.checkpoint_every,
             validate_first: init.is_some(),
         };
         let output = manifest.output.clone().unwrap_or_else(|| {
@@ -1421,10 +1474,14 @@ fn chat_stamp(manifest: &Manifest, init: &init::Init) -> Result<String> {
     Ok(format!("{:016x}", hasher.finish()))
 }
 
-/// Packs the manifest's conversations, unless they are packed already: the
-/// tokens the model takes.
-fn pack_chat(manifest: &Manifest, init: &init::Init, streams: &pack::Streams) -> Result<usize> {
-    let tokenizer = init.tokenizer()?;
+/// Hands `body` the manifest's conversations, rendered as `init`'s model is
+/// served them and read with its `tokenizer`.
+fn with_chats<T>(
+    manifest: &Manifest,
+    init: &init::Init,
+    tokenizer: &init::FileTokenizer,
+    body: impl FnOnce(&pack::Chats<'_>) -> Result<T>,
+) -> Result<T> {
     let template = chat_template(manifest, init);
     if template.is_empty() {
         bail!(
@@ -1433,6 +1490,23 @@ fn pack_chat(manifest: &Manifest, init: &init::Init, streams: &pack::Streams) ->
             init.path.display()
         );
     }
+    let renderer = chat::Renderer::new(
+        &template,
+        tokenizer.spelling(init.token_id("bos")),
+        tokenizer.spelling(init.token_id("eos")),
+    );
+    body(&pack::Chats {
+        files: &manifest.conversations,
+        pieces: &|line| renderer.pieces(line),
+        encode: &|text| tokenizer.encode_markup(text),
+        eos: pack::Encode::eos(tokenizer),
+    })
+}
+
+/// Packs the manifest's conversations, unless they are packed already: the
+/// tokens the model takes.
+fn pack_chat(manifest: &Manifest, init: &init::Init, streams: &pack::Streams) -> Result<usize> {
+    let tokenizer = init.tokenizer()?;
     println!(
         "tokenizer: {} tokens, from {}",
         tokenizer.len(),
@@ -1443,26 +1517,18 @@ fn pack_chat(manifest: &Manifest, init: &init::Init, streams: &pack::Streams) ->
         return Ok(tokenizer.len());
     };
     println!("packing: {why}");
-    let renderer = chat::Renderer::new(
-        &template,
-        tokenizer.spelling(init.token_id("bos")),
-        tokenizer.spelling(init.token_id("eos")),
-    );
-    let started = Instant::now();
-    let report = pack::pack_conversations(
-        &manifest.conversations,
-        &|line| renderer.pieces(line),
-        &|text| tokenizer.encode_markup(text),
-        pack::Encode::eos(&tokenizer),
-        streams,
-    )?;
+    let report = with_chats(manifest, init, &tokenizer, |chats| {
+        pack::pack_conversations(chats, streams)
+    })?;
+    print_chats(&report);
+    Ok(tokenizer.len())
+}
+
+/// What was packed of the conversations, and what was not.
+fn print_chats(report: &pack::ChatReport) {
     println!(
-        "packed: {} conversations, {} tokens of which {} are learned, {} held back, in {:.1} s",
-        report.conversations,
-        report.tokens,
-        report.learned,
-        report.held,
-        started.elapsed().as_secs_f64()
+        "packed: {} conversations, {} tokens of which {} are learned, {} held back",
+        report.conversations, report.tokens, report.learned, report.held
     );
     if let Some(why) = &report.first_refusal {
         println!(
@@ -1470,7 +1536,6 @@ fn pack_chat(manifest: &Manifest, init: &init::Init, streams: &pack::Streams) ->
             report.refused
         );
     }
-    Ok(tokenizer.len())
 }
 
 /// The architecture a manifest names and the shape of its size, over a
@@ -1564,6 +1629,7 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
                 println!("replacing the finished checkpoint at step {reached}");
             }
             let network = match run.init {
+                Some(_) if cfg.beside.is_some() => Model::adapted(cfg, manifest.seed)?,
                 Some(init) => {
                     let network = init.load()?;
                     println!("weights from {}", init.path.display());
@@ -1572,30 +1638,22 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
                 None => Model::create(cfg, manifest.seed)?,
             };
             stages::phase("model initialized");
-            let trained = match &manifest.lora {
-                Some(_) => 0,
-                None => network.cfg.parameters(),
-            };
-            let optimizer = train::Optimizer::create(trained, manifest.moments)?;
+            let optimizer =
+                train::Optimizer::create(train::Network::params(&network).len(), manifest.moments)?;
             stages::phase("optimizer state allocated");
             (network, optimizer, 0)
         };
     let parameters = network.cfg.parameters();
-    let mut adapter = match &manifest.lora {
-        Some(settings) => {
-            let lora =
-                lora::Lora::new(&network.cfg, &network.layout.specs, settings, manifest.seed)?;
-            optimizer = train::Optimizer::create(lora.len(), manifest.moments)?;
-            println!(
-                "lora: rank {}, alpha {}, {} parameters beside {parameters} that stay as they are",
-                settings.rank,
-                settings.alpha,
-                lora.len()
-            );
-            Some(lora)
-        }
-        None => None,
-    };
+    if let Some(frozen) = &network.frozen {
+        println!(
+            "lora: rank {}, alpha {}, {} parameters beside {parameters} that stay as they are, {} \
+             of them read from the file",
+            frozen.lora.settings.rank,
+            frozen.lora.settings.alpha,
+            frozen.lora.len(),
+            bytes(frozen.file_bytes())
+        );
+    }
     let mut order = windows::Windows::new(options.seed, options.sequence, run.mix.clone());
     if start_step > 0 && !manifest.export_only {
         let carried_on = match train::drawn(run.checkpoint)? {
@@ -1646,17 +1704,16 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
             options,
             run.checkpoint,
             start_step,
-            adapter.as_mut(),
         )?;
-        if let Some(lora) = &adapter {
-            let dir = lora_dir(run.output);
-            lora.save(&dir)?;
-            println!("lora: written to {}", dir.display());
-        }
+    }
+    if let Some(frozen) = &network.frozen {
+        let dir = lora_dir(run.output);
+        frozen.lora.save(train::Network::params(&network), &dir)?;
+        println!("lora: written to {}", dir.display());
     }
     // The last checkpoint: on its own thread, beside the model file, since
     // neither changes the weights.
-    let final_checkpoint = !manifest.export_only && adapter.is_none();
+    let final_checkpoint = !manifest.export_only;
 
     // 5. The model file.
     let metadata = |ftype| {
@@ -1667,7 +1724,11 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
             run.label,
             run.wikipedia_source,
         );
-        out.extend(architecture_metadata(&network));
+        out.extend(match run.init {
+            // The file's own say more than the shape that is trained.
+            Some(init) if network.cfg.plain.is_some() => init.architecture_metadata(),
+            _ => architecture_metadata(&network),
+        });
         out
     };
     std::thread::scope(|scope| {
@@ -2132,11 +2193,11 @@ fn convert(
         .enumerate()
         .map(|(i, t)| (t.name.as_str(), i))
         .collect();
-    let read = |plan: &write::TensorPlan| -> Result<Vec<f32>> {
+    let open = |plan: &write::TensorPlan| -> Result<shards::Rows<'_>> {
         let &i = index
             .get(plan.name.as_str())
             .ok_or_else(|| anyhow::anyhow!("{} vanished from the source", plan.name))?;
-        set.values(i, layout.requantize)
+        Ok(set.rows(i, layout.requantize))
     };
 
     if auto {
@@ -2166,7 +2227,7 @@ fn convert(
             &text,
             &mut plans,
             |name| matrix.and_then(|m| m.matrix.get(name)).map(<[f32]>::to_vec),
-            read,
+            open,
             &place::Place::choose(options.device.as_deref().unwrap_or("auto"))?,
             options,
         )?;
@@ -2249,29 +2310,15 @@ fn convert(
         };
         let importance = |plan: &write::TensorPlan| matrix.and_then(|m| m.for_plan(plan));
         written += match spread.as_mut() {
-            // The nodes are timed against whole tensors, read here whole.
             Some(spread) => {
                 write::write_with(
                     &path,
                     &keys,
                     &part,
                     |plan, sink| {
-                        let reading = Instant::now();
-                        let values = read(plan)?;
-                        if values.len() != plan.elements() {
-                            bail!(
-                                "{} weights for a tensor of {}",
-                                values.len(),
-                                plan.elements()
-                            );
-                        }
-                        spread.tensor(
-                            plan,
-                            &values,
-                            importance(plan),
-                            reading.elapsed().as_secs_f64(),
-                            sink,
-                        )
+                        let rows =
+                            || -> Result<Box<dyn auto::Rows + '_>> { Ok(Box::new(open(plan)?)) };
+                        spread.tensor(plan, &rows, importance(plan), sink)
                     },
                     &progress,
                 )?

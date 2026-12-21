@@ -370,12 +370,10 @@ pub enum Session {
     Train(Box<dyn crate::cotrain::Trainee>),
 }
 
-/// A source model a node encodes rows of, and the last tensor it read,
-/// which the pieces of one tensor share.
+/// A source model a node encodes rows of.
 pub struct Source {
     set: crate::shards::Source,
     requantize: bool,
-    held: Option<(String, Vec<f32>)>,
 }
 
 /// Rows `first..first + count` of tensor `name` of a `rows`-row tensor,
@@ -405,22 +403,17 @@ impl Piece<'_> {
         w.0
     }
 
-    /// The piece's bytes, from `values`: the whole tensor's rows.
-    pub fn quantize(&self, values: &[f32]) -> Vec<u8> {
-        let ncols = values.len() / self.rows.max(1);
-        let rows = &values[self.first * ncols..(self.first + self.count) * ncols];
-        if self.importance.is_empty() {
-            orangu::quantize::encode(self.ggml_type, rows, ncols)
-        } else {
-            orangu::quantize::encode_weighted_rows(
-                self.ggml_type,
-                rows,
-                ncols,
-                self.importance,
-                self.first,
-                self.rows,
-            )
-        }
+    /// The piece's bytes, its rows read from `source`.
+    pub fn quantize(&self, source: &mut dyn crate::auto::Rows) -> Result<Vec<u8>> {
+        let values = source.read(self.first, self.count)?;
+        Ok(crate::auto::encode_rows(
+            self.ggml_type,
+            values,
+            values.len() / self.count.max(1),
+            (!self.importance.is_empty()).then_some(self.importance),
+            self.first,
+            self.rows,
+        ))
     }
 }
 
@@ -553,7 +546,6 @@ pub fn serve(session: &mut Session, name: &str, data: &[u8]) -> Result<Vec<u8>> 
                 "quantize" => Session::Quantize(Box::new(Source {
                     set: crate::shards::Source::open(&model)?,
                     requantize: chunk != 0,
-                    held: None,
                 })),
                 other => bail!("a gguf node does not take {other}"),
             };
@@ -576,20 +568,17 @@ pub fn serve(session: &mut Session, name: &str, data: &[u8]) -> Result<Vec<u8>> 
                     .iter()
                     .map(|b| f32::from_le_bytes(*b))
                     .collect();
-                if source.held.as_ref().is_none_or(|(held, _)| *held != name) {
-                    source.held = None;
-                    let i = source
-                        .set
-                        .index_of(&name)
-                        .ok_or_else(|| anyhow!("{name} is not in this node's copy"))?;
-                    let values = source.set.values(i, source.requantize)?;
-                    source.held = Some((name.clone(), values));
-                }
-                let values = &source.held.as_ref().expect("held").1;
-                if rows == 0 || values.len() % rows != 0 || first + count > rows {
+                let i = source
+                    .set
+                    .index_of(&name)
+                    .ok_or_else(|| anyhow!("{name} is not in this node's copy"))?;
+                let tensor = &source.set.tensors[i];
+                let ncols = tensor.dims[0] as usize;
+                if rows * ncols != tensor.element_count() as usize
+                    || first.checked_add(count).is_none_or(|end| end > rows)
+                {
                     bail!("rows {first}+{count} of {rows} do not fit {name}");
                 }
-                let ncols = values.len() / rows;
                 let experts = importance.len() / ncols.max(1);
                 if orangu::quantize::type_name(ggml_type) == "?"
                     || !ncols.is_multiple_of(orangu::quantize::block_size(ggml_type))
@@ -602,7 +591,7 @@ pub fn serve(session: &mut Session, name: &str, data: &[u8]) -> Result<Vec<u8>> 
                         importance.len()
                     );
                 }
-                Ok(Piece {
+                Piece {
                     name: &name,
                     ggml_type,
                     first,
@@ -610,7 +599,7 @@ pub fn serve(session: &mut Session, name: &str, data: &[u8]) -> Result<Vec<u8>> 
                     rows,
                     importance: &importance,
                 }
-                .quantize(values))
+                .quantize(&mut source.set.rows(i, source.requantize))
             }
             _ => bail!("no model is open to quantize"),
         },
@@ -871,7 +860,10 @@ fn measurer(model: &Path, chunk: usize, place: &Place) -> Result<Measurer> {
         Place::cpu()
     };
     Measurer::open(model, chunk, |loaded| {
-        let (backend, on) = place.backend(loaded)?;
+        let (backend, on, layers) = place.backend(loaded)?;
+        if let Some(layers) = layers {
+            loaded.set_layer_devices(layers);
+        }
         eprintln!("measuring on {on}");
         Ok(backend)
     })

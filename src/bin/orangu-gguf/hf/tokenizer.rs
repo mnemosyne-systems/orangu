@@ -103,24 +103,11 @@ fn tiktoken(path: &Path, tokenizer_config: &Value) -> Result<Value> {
         });
         tokens.push(parsed.ok_or_else(|| anyhow!("{line:?} is not a token and its rank"))?);
     }
-    tokens.sort_by_key(|(_, rank)| *rank);
-    let ranks: HashMap<&[u8], u32> = tokens.iter().map(|(t, r)| (t.as_slice(), *r)).collect();
-    let alphabet = orangu::engine::tokenizer::byte_to_unicode_table();
-    let spelled =
-        |bytes: &[u8]| -> String { bytes.iter().map(|&b| alphabet[b as usize]).collect() };
-    let mut vocab = serde_json::Map::new();
-    let mut merges = Vec::new();
-    for (token, rank) in &tokens {
-        vocab.insert(spelled(token), Value::from(*rank));
-        if let Some(at) = last_merge(&ranks, token, *rank) {
-            merges.push(Value::from(format!(
-                "{} {}",
-                spelled(&token[..at]),
-                spelled(&token[at..])
-            )));
-        }
-    }
-    let first = tokens.last().map_or(0, |(_, rank)| u64::from(*rank) + 1);
+    let first = tokens
+        .iter()
+        .map(|(_, rank)| u64::from(*rank) + 1)
+        .max()
+        .unwrap_or(0);
     let added: Vec<Value> = (first..first + TIKTOKEN_SPECIALS)
         .map(|id| {
             let named =
@@ -130,8 +117,86 @@ fn tiktoken(path: &Path, tokenizer_config: &Value) -> Result<Value> {
         })
         .collect();
     Ok(serde_json::json!({
-        "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+        "model": ranked(tokens, 0),
         "added_tokens": added,
+    }))
+}
+
+/// Byte strings and their ranks as the `model` of a `tokenizer.json`: a
+/// byte-level vocabulary whose ids start at `first`, and the merge each longer
+/// token is made by.
+fn ranked(mut tokens: Vec<(Vec<u8>, u32)>, first: u32) -> Value {
+    tokens.sort_by_key(|(_, rank)| *rank);
+    let ranks: HashMap<&[u8], u32> = tokens.iter().map(|(t, r)| (t.as_slice(), *r)).collect();
+    let alphabet = orangu::engine::tokenizer::byte_to_unicode_table();
+    let spelled =
+        |bytes: &[u8]| -> String { bytes.iter().map(|&b| alphabet[b as usize]).collect() };
+    let mut vocab = serde_json::Map::new();
+    let mut merges = Vec::new();
+    for (token, rank) in &tokens {
+        vocab.insert(spelled(token), Value::from(first + *rank));
+        if let Some(at) = last_merge(&ranks, token, *rank) {
+            merges.push(Value::from(format!(
+                "{} {}",
+                spelled(&token[..at]),
+                spelled(&token[at..])
+            )));
+        }
+    }
+    serde_json::json!({"type": "BPE", "vocab": vocab, "merges": merges})
+}
+
+/// `tekken.json` in the form of a `tokenizer.json`: its special tokens come
+/// first, the ones it does not name included, and its ranks after them.
+fn tekken(file: &Value) -> Result<Value> {
+    use base64::Engine;
+    let config = &file["config"];
+    let size = |k: &str| {
+        config[k]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| anyhow!("tekken.json has no {k}"))
+    };
+    let specials = size("default_num_special_tokens")?;
+    let ordinary = size("default_vocab_size")?.saturating_sub(specials);
+    let pattern = config["pattern"]
+        .as_str()
+        .ok_or_else(|| anyhow!("tekken.json has no pattern"))?;
+    let mut names: Vec<String> = (0..specials).map(|i| format!("<SPECIAL_{i}>")).collect();
+    for token in file["special_tokens"].as_array().into_iter().flatten() {
+        let at = token["rank"].as_u64().map(|r| r as usize);
+        if let (Some(name), Some(text)) = (
+            at.and_then(|at| names.get_mut(at)),
+            token["token_str"].as_str(),
+        ) {
+            *name = text.to_string();
+        }
+    }
+    let mut tokens = Vec::new();
+    for entry in file["vocab"].as_array().into_iter().flatten() {
+        let parsed = entry["rank"].as_u64().zip(
+            entry["token_bytes"]
+                .as_str()
+                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()),
+        );
+        let (rank, bytes) = parsed.ok_or_else(|| anyhow!("{entry} is not a token and its rank"))?;
+        // A list may be longer than the model's vocabulary.
+        if rank < u64::from(ordinary) {
+            tokens.push((bytes, rank as u32));
+        }
+    }
+    let added: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(id, text)| serde_json::json!({"id": id, "content": text, "special": true}))
+        .collect();
+    Ok(serde_json::json!({
+        "model": ranked(tokens, specials),
+        "added_tokens": added,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": pattern}},
+            {"type": "ByteLevel", "use_regex": false},
+        ]},
     }))
 }
 
@@ -376,16 +441,27 @@ const PRE_TOKENIZERS: &[(&str, &[StepSpec])] = &[
         &[StepSpec::Split(BAILING_REGEX), StepSpec::ByteLevel(false)],
     ),
     (
+        "flint",
+        &[
+            StepSpec::Split(r"\p{N}{1,3}"),
+            StepSpec::Split(CJK_REGEX),
+            StepSpec::Split(FLINT_REGEX),
+            StepSpec::ByteLevel(false),
+        ],
+    ),
+    (
         "joyai-llm",
         &[
             StepSpec::Split(r"\p{N}{1,3}"),
-            StepSpec::Split("[一-龥\u{3040}-ゟ゠-ヿ]+"),
+            StepSpec::Split(CJK_REGEX),
             StepSpec::Split(DEEPSEEK_REGEX),
             StepSpec::ByteLevel(false),
         ],
     ),
 ];
 
+const CJK_REGEX: &str = "[一-龥\u{3040}-ゟ゠-ヿ]+";
+const FLINT_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const GPT4O_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DEEPSEEK_REGEX: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
 const BAILING_REGEX: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+";
@@ -495,8 +571,13 @@ pub fn metadata(
     let tokenizer_config = read_json(&dir.join("tokenizer_config.json"))?.unwrap_or(Value::Null);
     let tokenizer = match style {
         Style::Tiktoken { .. } => tiktoken(&dir.join("tiktoken.model"), &tokenizer_config)?,
-        _ => read_json(&dir.join("tokenizer.json"))?
-            .ok_or_else(|| anyhow!("{} has no tokenizer.json", dir.display()))?,
+        _ => match read_json(&dir.join("tokenizer.json"))? {
+            Some(tokenizer) => tokenizer,
+            None => read_json(&dir.join("tekken.json"))?
+                .map(|t| tekken(&t))
+                .transpose()?
+                .ok_or_else(|| anyhow!("{} has no tokenizer.json", dir.display()))?,
+        },
     };
     let model = &tokenizer["model"];
     let spm = matches!(style, Style::SentencePiece);

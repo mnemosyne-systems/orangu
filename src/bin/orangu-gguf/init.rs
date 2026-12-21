@@ -15,10 +15,11 @@
 
 //! Training that starts from a model file (`init`): its shape from its
 //! metadata, its weights from its tensors at whatever type they are stored
-//! in, and its tokenizer. The file has to be of an architecture trained here
-//! and hold exactly the tensors that shape takes.
+//! in, and its tokenizer. The file has to be of an architecture trained or
+//! adapted here and hold exactly the tensors that shape takes.
 
-use crate::model4::{Arch, Config, Model, PleConfig};
+use crate::model4::{Arch, Config, Model, Plain, PleConfig};
+use crate::shards::Source;
 use crate::train::Network;
 use crate::{aligned::Aligned, pack::Encode};
 use anyhow::{Context, Result, bail, ensure};
@@ -91,6 +92,15 @@ impl Init {
             .collect()
     }
 
+    /// The file's keys of its architecture, as they are.
+    pub fn architecture_metadata(&self) -> Vec<(String, GgufValue)> {
+        let prefix = format!("{}.", self.cfg.arch.name());
+        let keys = self.file.metadata.iter();
+        keys.filter(|(k, _)| k.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
     /// The file's chat template, if it has one.
     pub fn chat_template(&self) -> Option<String> {
         match self.value("tokenizer.chat_template") {
@@ -125,54 +135,39 @@ impl Init {
     pub fn load(&self) -> Result<Model> {
         let layout = crate::model4::Layout::new(&self.cfg);
         let mut params = Aligned::state(layout.total, Aligned::zeros)?;
-        let opened = std::fs::File::open(&self.path)
-            .with_context(|| format!("opening {}", self.path.display()))?;
-        // SAFETY: read-only, and the file is not written while training reads
-        // it.
-        let map = unsafe { memmap2::Mmap::map(&opened) }
-            .with_context(|| format!("mapping {}", self.path.display()))?;
+        let source = Source::open(&self.path)?;
         for spec in &layout.specs {
-            let (name, decay) = file_name(&spec.name);
-            let values = self
-                .tensor(&map, &name)
-                .with_context(|| format!("reading {name} from {}", self.path.display()))?;
-            ensure!(
-                values.len() == spec.len(),
-                "{name} holds {} values",
-                values.len()
-            );
             let out = &mut params[spec.offset..spec.offset + spec.len()];
-            if decay {
-                // `ssm_a = −exp(A_log)`, so a decay rate that is not
-                // negative has no logarithm to train.
-                for (o, &a) in out.iter_mut().zip(&values) {
-                    ensure!(a < 0.0, "{name} holds {a}, and has to be negative");
-                    *o = (-a).ln();
-                }
-            } else {
-                out.copy_from_slice(&values);
-            }
+            read_into(&source, &spec.name, out)?;
         }
-        Ok(Model::assemble(self.cfg.clone(), params))
+        Model::assemble(self.cfg.clone(), params)
     }
 }
 
-impl Init {
-    fn tensor(&self, map: &[u8], name: &str) -> Result<Vec<f32>> {
-        let t = self
-            .file
-            .tensors
-            .iter()
-            .find(|t| t.name == name)
-            .with_context(|| format!("no {name}"))?;
-        let count = t.element_count();
-        let len = orangu::dequantize::tensor_byte_size(t.ggml_type, count)? as usize;
-        let start = (self.file.data_offset + t.offset) as usize;
-        let bytes = map
-            .get(start..start + len)
-            .context("the file ends inside the tensor")?;
-        orangu::dequantize::dequantize(t.ggml_type, bytes, count as usize)
+/// The trained tensor `trained` from a model file, in `f32`.
+pub fn read_into(source: &Source, trained: &str, out: &mut [f32]) -> Result<()> {
+    let (name, decay) = file_name(trained);
+    let values = source
+        .index_of(&name)
+        .with_context(|| format!("no {name}"))
+        .and_then(|i| source.values(i, true))
+        .with_context(|| format!("reading {name} from {}", source.paths[0].display()))?;
+    ensure!(
+        values.len() == out.len(),
+        "{name} holds {} values",
+        values.len()
+    );
+    if decay {
+        // `ssm_a = −exp(A_log)`, so a decay rate that is not negative has no
+        // logarithm to train.
+        for (o, &a) in out.iter_mut().zip(&values) {
+            ensure!(a < 0.0, "{name} holds {a}, and has to be negative");
+            *o = (-a).ln();
+        }
+    } else {
+        out.copy_from_slice(&values);
     }
+    Ok(())
 }
 
 /// A trained name as the file has it: `ssm_a_log` is written as `ssm_a`.
@@ -257,12 +252,16 @@ fn config_of(file: &GgufFile) -> Result<Config> {
         Some(GgufValue::String(s)) => s.clone(),
         _ => bail!("the file names no architecture"),
     };
-    let Some(arch) = Arch::named(&name) else {
+    let Some(arch) = Arch::of_file(&name) else {
         bail!(
-            "{name} is not trained here — one of: {}",
-            Arch::ALL.map(Arch::name).join(", ")
+            "{name} is not trained here — one of: {}, or with \"lora\" {}",
+            Arch::ALL.map(Arch::name).join(", "),
+            Arch::ADAPTED.map(Arch::name).join(", ")
         );
     };
+    if arch.only_adapted() {
+        return plain_config_of(file, arch);
+    }
     let key = |k: &str| format!("{name}.{k}");
     let int = |k: &str| -> Result<usize> {
         value(file, &key(k))
@@ -361,6 +360,111 @@ fn config_of(file: &GgufFile) -> Result<Config> {
         idx_coef: if streams { 0.01 } else { 0.0 },
         ple,
         mtp: mtp == 1,
+        beside: None,
+        plain: None,
+    })
+}
+
+/// [`config_of`] for an architecture that is only adapted. What the file
+/// leaves out takes the value the server gives it, and what the trainer does
+/// not compute as the server does is refused.
+fn plain_config_of(file: &GgufFile, arch: Arch) -> Result<Config> {
+    let key = |k: &str| format!("{}.{k}", arch.name());
+    let find = |k: &str| value(file, &key(k)).and_then(GgufValue::as_u64);
+    let int = |k: &str| -> Result<usize> {
+        find(k)
+            .map(|v| v as usize)
+            .with_context(|| format!("the file has no {}", key(k)))
+    };
+    let tensor = |name: &str| file.tensors.iter().find(|t| t.name == name);
+    let has = |name: &str| tensor(name).is_some();
+    let heads = int("attention.head_count")?;
+    let hidden = int("embedding_length")?;
+    ensure!(heads > 0, "the file's model has no attention heads");
+    let head_dim = find("attention.key_length").map_or(hidden / heads, |v| v as usize);
+    let experts = find("expert_count").unwrap_or(0) as usize;
+    for (k, wanted) in [
+        ("expert_gating_func", 1),
+        ("expert_weights_norm", 1),
+        ("expert_group_count", 0),
+        ("expert_shared_count", 0),
+    ] {
+        ensure!(
+            experts == 0 || find(k).is_none_or(|v| v == wanted),
+            "experts with {} are not trained here",
+            key(k)
+        );
+    }
+    let scale = value(file, &key("expert_weights_scale")).and_then(float);
+    ensure!(
+        scale.is_none_or(|s| s == 1.0 || s == 0.0) || experts == 0,
+        "experts with {} are not trained here",
+        key("expert_weights_scale")
+    );
+    let vocab = tensor("token_embd.weight")
+        .and_then(|t| t.dims.get(1))
+        .context("the file has no token_embd.weight")?;
+    Ok(Config {
+        arch,
+        vocab: *vocab as usize,
+        hidden,
+        experts,
+        experts_used: if experts > 0 {
+            int("expert_used_count")?
+        } else {
+            0
+        },
+        expert_ffn: match (experts, tensor("blk.0.ffn_gate_exps.weight")) {
+            (1.., Some(t)) if t.dims.len() == 3 => t.dims[1] as usize,
+            _ => 0,
+        },
+        shared_ffn: 0,
+        // The router stays as it is, so nothing balances it.
+        aux_coef: 0.0,
+        layers: int("block_count")?,
+        heads,
+        kv_heads: find("attention.head_count_kv").map_or(heads, |v| v as usize),
+        head_dim,
+        hc: 1,
+        hc_rank: 0,
+        context: int("context_length")?,
+        rope_base: value(file, &key("rope.freq_base"))
+            .and_then(float)
+            .unwrap_or(10000.0),
+        rope_dim: find("rope.dimension_count").map_or(head_dim, |v| v as usize),
+        eps: value(file, &key("attention.layer_norm_rms_epsilon"))
+            .and_then(float)
+            .with_context(|| {
+                format!(
+                    "the file has no {}",
+                    key("attention.layer_norm_rms_epsilon")
+                )
+            })?,
+        interval: 1,
+        ssm_k_heads: 0,
+        ssm_v_heads: 0,
+        ssm_dim: 0,
+        conv: 0,
+        chunk: 64,
+        idx_heads: 0,
+        idx_dim: 0,
+        idx_top_k: 0,
+        ratio: 0,
+        idx_coef: 0.0,
+        ple: None,
+        mtp: false,
+        beside: None,
+        plain: Some(Plain {
+            ffn: if experts > 0 {
+                0
+            } else {
+                int("feed_forward_length")?
+            },
+            bias: has("blk.0.attn_q.bias"),
+            qk_norm: has("blk.0.attn_q_norm.weight"),
+            tied: !has("output.weight"),
+            rope_factors: has("rope_freqs.weight"),
+        }),
     })
 }
 
@@ -395,18 +499,27 @@ fn check_tensors(file: &GgufFile, cfg: &Config) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model4::tests::every_tiny;
+    use crate::model4::tests::{every_plain, every_tiny};
     use orangu::quantize::{GGML_TYPE_BF16, GGML_TYPE_F32};
 
     pub(crate) fn write(model: &Model, path: &Path, ggml_type: u32, leave_out: Option<&str>) {
+        write_as(model, path, &|_| ggml_type, leave_out);
+    }
+
+    pub(crate) fn write_as(
+        model: &Model,
+        path: &Path,
+        type_of: &dyn Fn(&str) -> u32,
+        leave_out: Option<&str>,
+    ) {
         let plans: Vec<crate::write::TensorPlan> = model
             .file_specs()
             .into_iter()
             .filter(|(name, _)| Some(name.as_str()) != leave_out)
             .map(|(name, dims)| crate::write::TensorPlan {
+                ggml_type: type_of(&name),
                 name,
                 dims,
-                ggml_type,
             })
             .collect();
         crate::write::write(
@@ -450,7 +563,7 @@ pub(crate) mod tests {
     #[test]
     fn a_file_starts_where_it_was_written() {
         let tokens: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
-        for cfg in every_tiny() {
+        for cfg in every_tiny().chain(every_plain()) {
             let model = trained(cfg.clone());
             let ours = model.logits(&tokens);
             let dir = tempfile::tempdir().unwrap();
@@ -460,7 +573,8 @@ pub(crate) mod tests {
                 let init = Init::open(&path).unwrap();
                 assert_eq!(with_knobs_of(&init.cfg, &cfg), cfg, "{}", cfg.arch.name());
                 let loaded = init.load().unwrap();
-                let loaded = Model::assemble(with_knobs_of(&loaded.cfg, &cfg), loaded.params);
+                let loaded =
+                    Model::assemble(with_knobs_of(&loaded.cfg, &cfg), loaded.params).unwrap();
                 let theirs = loaded.logits(&tokens);
                 if ggml_type == GGML_TYPE_F32 {
                     for (spec_at, (a, b)) in

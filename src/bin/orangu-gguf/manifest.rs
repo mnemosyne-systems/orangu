@@ -120,6 +120,7 @@ pub struct Mixture {
     pub code: Option<f64>,
     pub prose: Option<f64>,
     pub pdf: Option<f64>,
+    pub conversations: Option<f64>,
 }
 
 impl Mixture {
@@ -129,8 +130,7 @@ impl Mixture {
             Group::Code => self.code,
             Group::Prose => self.prose,
             Group::Pdf => self.pdf,
-            // Conversations are trained on alone, and have no share.
-            Group::Chat => None,
+            Group::Chat => self.conversations,
         }
     }
 }
@@ -357,8 +357,8 @@ pub struct Manifest {
     /// `context_size`.
     #[serde(default)]
     pub init: Option<PathBuf>,
-    /// JSONL files of conversations to train on, in place of the
-    /// repositories: the loss is taken on the assistant's turns only.
+    /// JSONL files of conversations to train on, alone or beside the
+    /// corpus: the loss is taken on the assistant's turns only.
     #[serde(default)]
     pub conversations: Vec<PathBuf>,
     /// Train low-rank pairs beside the projections of the `init` model
@@ -400,8 +400,8 @@ pub struct Manifest {
     /// of their runs of five words they have in common.
     #[serde(default = "default_near_duplicates")]
     pub near_duplicates: f64,
-    /// How much of the training is code, prose and PDFs. Absent takes each by
-    /// its size.
+    /// How much of the training is code, prose, PDFs and conversations.
+    /// Absent takes each by its size.
     #[serde(default)]
     pub mixture: Option<Mixture>,
 
@@ -448,7 +448,9 @@ impl Manifest {
         let mut manifest: Manifest = serde_json::from_value(value)?;
         manifest.check_structure()?;
         manifest.exclude_unapproved();
-        if manifest.repositories.is_empty() && manifest.conversations.is_empty() {
+        if manifest.repositories.is_empty()
+            && (manifest.conversations.is_empty() || !manifest.excluded.is_empty())
+        {
             bail!(
                 "every repository was excluded for its licence:\n  {}\n\
                  Only OSI-approved licences (<https://opensource.org/license>) are trained \
@@ -493,22 +495,11 @@ impl Manifest {
         if self.lora.is_some() && self.init.is_none() {
             bail!("\"lora\" adapts a trained model: name it in \"init\"");
         }
-        if self.lora.is_some() && self.resume {
-            bail!("a \"lora\" run starts over: it keeps no checkpoint to resume from");
-        }
-        if !self.conversations.is_empty() {
-            if self.init.is_none() {
-                bail!(
-                    "\"conversations\" are rendered with a model's chat template and tokenizer: \
-                     name the model in \"init\""
-                );
-            }
-            if !self.repositories.is_empty() || self.wikipedia.is_some() {
-                bail!(
-                    "\"conversations\" are trained on alone: leave out \"repositories\" and \
-                     \"wikipedia\""
-                );
-            }
+        if !self.conversations.is_empty() && self.init.is_none() {
+            bail!(
+                "\"conversations\" are rendered with a model's chat template and tokenizer: \
+                 name the model in \"init\""
+            );
         }
         if self.vocab_size == 0 || self.sequence_length == 0 || self.batch == 0 {
             bail!("vocab_size, sequence_length and batch have to be nonzero");
@@ -551,6 +542,11 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Whether there is a corpus, beside any conversations.
+    pub fn has_corpus(&self) -> bool {
+        !self.repositories.is_empty() || self.wikipedia.is_some()
     }
 
     /// Every distinct corpus licence, sorted — written into the model file
@@ -1079,16 +1075,23 @@ mod tests {
     }
 
     #[test]
-    fn conversations_need_a_model_and_come_alone() {
+    fn conversations_need_a_model_and_take_a_corpus() {
         let chat = r#""conversations": ["c.jsonl"]"#;
         assert!(Manifest::parse(&format!(r#"{{"init": "m.gguf", {chat}}}"#)).is_ok());
         let err = Manifest::parse(&format!(r#"{{{chat}}}"#)).unwrap_err();
         assert!(format!("{err:#}").contains("init"), "{err:#}");
-        let err = Manifest::parse(&format!(
-            r#"{{"init": "m.gguf", {chat}, "repositories": [{{"url": "u", "license": "MIT"}}]}}"#
-        ))
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("alone"), "{err:#}");
+        let beside = |license: &str| {
+            Manifest::parse(&format!(
+                r#"{{"init": "m.gguf", {chat}, "mixture": {{"code": 1, "conversations": 4}},
+                    "repositories": [{{"url": "u", "license": "{license}"}}]}}"#
+            ))
+        };
+        let both = beside("MIT").unwrap();
+        assert!(both.has_corpus());
+        assert_eq!(both.mixture.unwrap().share(Group::Chat), Some(4.0));
+        // A corpus that was asked for does not go missing.
+        let err = beside("CC-BY-NC-4.0").unwrap_err();
+        assert!(format!("{err:#}").contains("excluded"), "{err:#}");
         assert!(Manifest::parse("{}").is_err());
     }
 

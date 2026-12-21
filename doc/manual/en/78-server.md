@@ -1732,7 +1732,7 @@ mod`), so adding a family is additive rather than a rewrite:
   share no code. **Query-sparse attention**: a four-head indexer per
   full-attention layer scores whole blocks of
   `attention.compress_ratios` positions by their members' mean key and
-  hands `FullAttn::forward` a gathered key set instead of a window. Below
+  hands `FullAttn::forward` a gathered key set instead of a window. Up to
   `indexer.top_k + ratio - 1` positions that set is every visible position,
   so the batch takes the ordinary dense (GPU-capable) path instead.
   **Per-layer embeddings**: the layers in `ple.layers` gather sixteen rows

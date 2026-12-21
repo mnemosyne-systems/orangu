@@ -22,7 +22,8 @@
 //! (`engine::arch::llama`) — per the real graph-building code, a gemma4
 //! layer has:
 //! - **QK-norm**: `attn_q_norm`/`attn_k_norm` (weighted RMSNorm) applied to
-//!   Q/K per-head, before RoPE; V gets a *weightless* RMSNorm.
+//!   Q/K per-head, before RoPE; V gets a *weightless* RMSNorm. gemma 3
+//!   leaves V as it is.
 //! - **Per-layer-varying head dimension and RoPE**: SWA layers and
 //!   full-attention layers use different head sizes, RoPE dimensions, and
 //!   RoPE frequency bases (`attention.key_length` vs `.key_length_swa`,
@@ -30,7 +31,8 @@
 //! - **Cross-layer KV cache sharing**: the last `attention.shared_kv_layers`
 //!   layers have no K/V projections of their own at all; they reuse the
 //!   last layer before them that did.
-//! - **Attention scale override**: `1.0`, not `1/sqrt(head_dim)`.
+//! - **Attention scale override**: `1.0`, not the `1/sqrt(head_dim)` of its
+//!   predecessors.
 //! - **Dual sub-layer norms**: `attn_post_norm`/`ffn_post_norm` applied
 //!   *after* each sub-layer, before its residual add (on top of the usual
 //!   pre-norms).
@@ -190,12 +192,14 @@ struct GemmaLayer {
     /// 'blk.0.attn_q_norm.weight'`.
     attn_q_norm: Option<Vec<f32>>,
     attn_k_norm: Option<Vec<f32>>,
-    attn_post_norm: Vec<f32>,
+    /// `None` for the first Gemma, which adds each sub-layer's output as it
+    /// is; so is [`Self::ffn_post_norm`].
+    attn_post_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
     ffn_gate: QuantMatrix,
     ffn_up: QuantMatrix,
     ffn_down: QuantMatrix,
-    ffn_post_norm: Vec<f32>,
+    ffn_post_norm: Option<Vec<f32>>,
     /// `Some` only for MoE layers (`gemma-4-26B-A4B`) — the routed-expert
     /// branch that runs alongside the dense FFN above. `None` (dense-only)
     /// for every other Gemma variant.
@@ -365,6 +369,9 @@ pub struct GemmaModel {
     /// models through the CPU-orchestrated forward instead.
     is_moe: bool,
     attention_scale: f32,
+    /// Whether the values are normalized, without weights, per head: gemma 4
+    /// and `gemma-embedding2` do, their predecessors do not.
+    normalize_v: bool,
     final_logit_softcapping: Option<f32>,
     /// `false` only for `gemma-embedding` and `gemma-embedding2` — every
     /// other Gemma family member
@@ -484,6 +491,7 @@ gemma 4 checkpoint."
 
         let is_embedding2 = config.architecture == "gemma-embedding2";
         let is_embedding_arch = bidirectional(&config.architecture);
+        let is_gemma4_block = is_embedding2 || config.architecture == "gemma4";
         let is_swa: Vec<bool> = loaded
             .metadata_array_u64("attention.sliding_window_pattern")
             .map(|arr| arr.iter().map(|&v| v != 0).collect())
@@ -495,22 +503,9 @@ gemma 4 checkpoint."
                     // it always is. Every 6th layer (the last of each group
                     // of 6) is full attention, the rest sliding-window.
                     //
-                    // **This was `false` for every layer of gemma 3**,
-                    // which cannot be right: those files carry
-                    // `attention.sliding_window` (512 for 1B, 1024 for 4B)
-                    // and all-dense makes that key dead. It also decides
-                    // the RoPE base per layer — a gemma 3 file has
-                    // `rope.freq_base = 1000000` and no `..._swa`, so
-                    // all-dense rotated every layer at the global base
-                    // where five in six want 10000.
-                    //
-                    // **It does not fix gemma 3**, which still answers in
-                    // word salad on the CPU backend at both sizes. The
-                    // output changes, so the pattern is reaching the
-                    // attention, and something else is also wrong. This
-                    // stays because it matches upstream and the previous
-                    // value contradicted the file, not because it was
-                    // measured to help.
+                    // It also decides the RoPE base per layer: a gemma 3
+                    // file has `rope.freq_base = 1000000` and may have no
+                    // `..._swa`, where five layers in six want 10000.
                     //
                     // Gemma 4 is untouched by this default: its files carry
                     // the pattern explicitly, and a *period-5* one
@@ -545,7 +540,18 @@ gemma 4 checkpoint."
             tok_embeddings.clone()
         };
 
-        let rope_freqs = loaded.tensor("rope_freqs.weight").ok().map(|(v, _)| v);
+        // What a full layer's frequencies are divided by: gemma 4 has a
+        // divisor for each, gemma 3 one for all.
+        let rope_freqs = loaded
+            .tensor("rope_freqs.weight")
+            .ok()
+            .map(|(v, _)| v)
+            .or_else(|| {
+                let factor = loaded.metadata_f32("rope.scaling.factor")?;
+                let linear =
+                    loaded.metadata_string("rope.scaling.type").as_deref() == Some("linear");
+                (linear && factor != 1.0).then(|| vec![factor; rope_dim_full / 2])
+            });
 
         // `gemma-embedding`'s sentence-transformers Dense adapters —
         // `TENSOR_NOT_REQUIRED` upstream, so a model converted without
@@ -705,6 +711,10 @@ gemma 4 checkpoint."
                 n_layer_kv_from_start.saturating_sub(1)
             };
 
+            anyhow::ensure!(
+                moe.is_none() || loaded.has_tensor(&format!("blk.{i}.post_attention_norm.weight")),
+                "blk.{i} has experts and no post_attention_norm.weight"
+            );
             layers.push(GemmaLayer {
                 attn_norm: get("attn_norm.weight")?,
                 wq: get_matrix("attn_q.weight")?,
@@ -725,12 +735,12 @@ gemma 4 checkpoint."
                 } else {
                     None
                 },
-                attn_post_norm: get("post_attention_norm.weight")?,
+                attn_post_norm: get_optional("post_attention_norm.weight")?,
                 ffn_norm: get("ffn_norm.weight")?,
                 ffn_gate: get_matrix("ffn_gate.weight")?,
                 ffn_up: get_matrix("ffn_up.weight")?,
                 ffn_down: get_matrix("ffn_down.weight")?,
-                ffn_post_norm: get("post_ffw_norm.weight")?,
+                ffn_post_norm: get_optional("post_ffw_norm.weight")?,
                 moe,
                 layer_output_scale: get_optional("layer_output_scale.weight")?.map(|v| v[0]),
                 per_layer_inp_gate: if n_embd_per_layer > 0 {
@@ -814,18 +824,18 @@ gemma 4 checkpoint."
             n_swa,
             n_expert_used,
             is_moe,
-            // Gemma4 uses self.scaling = 1.0 (no 1/sqrt(head_dim) scaling),
-            // and so does `gemma-embedding2`, whose QK-norm makes it
-            // unnecessary. `gemma-embedding` is the one exception: `hparams.
-            // f_attention_scale = 1/sqrt(n_embd_head_k)`, applied via an
-            // explicit `ggml_scale` on Q in upstream `llama.cpp`'s
-            // `src/models/gemma-embedding.cpp` (confirmed directly against
-            // that file, not guessed).
-            attention_scale: if is_embedding_arch && !is_embedding2 {
-                1.0 / (head_dim_full as f32).sqrt()
-            } else {
+            // Gemma 4 and `gemma-embedding2` do not scale their scores; the
+            // ones before them do, by the width of a head. The 62-layer
+            // gemma 3 (27B) takes the embedding's share of a head instead,
+            // which its file says nowhere.
+            attention_scale: if is_gemma4_block {
                 1.0
+            } else if loaded.config.architecture == "gemma3" && n_layer == 62 {
+                1.0 / (loaded.config.n_embd as f32 / n_head as f32).sqrt()
+            } else {
+                1.0 / (head_dim_full as f32).sqrt()
             },
+            normalize_v: is_gemma4_block,
             final_logit_softcapping,
             causal: !is_embedding_arch,
             dense_2,
@@ -1316,9 +1326,7 @@ gemma 4 checkpoint."
                 FusedLayerInput {
                     stop_at_ffn_norm: false,
                     q_bias: None,
-                    // gemma normalizes V per head, weightlessly — the third
-                    // convention, which the decode chain used to assume.
-                    normalize_v: true,
+                    normalize_v: self.normalize_v,
                     // gemma is NEOX with GEGLU, which is what this chain
                     // assumed before either became a parameter.
                     pairing: crate::engine::tensor::RopeLayout::Neox,
@@ -1345,13 +1353,13 @@ gemma 4 checkpoint."
                     scale: self.attention_scale,
                     cache: &mut cache.layers[cache_index],
                     wo: &layer.wo,
-                    attn_post_norm: Some(&layer.attn_post_norm),
+                    attn_post_norm: layer.attn_post_norm.as_deref(),
                     ffn_norm: &layer.ffn_norm,
                     ffn_gate: Some(&layer.ffn_gate),
                     ffn_up: Some(&layer.ffn_up),
                     ffn_gate_up: ffn_gate_up.as_ref(),
                     ffn_down: Some(&layer.ffn_down),
-                    ffn_post_norm: Some(&layer.ffn_post_norm),
+                    ffn_post_norm: layer.ffn_post_norm.as_deref(),
                     ple,
                     layer_output_scale: layer.layer_output_scale,
                     attn_gate: None,
@@ -1895,9 +1903,7 @@ gemma 4 checkpoint."
                         // gemma is NEOX; `arch::llama`'s two NORM
                         // architectures pass their own.
                         pairing: crate::engine::tensor::RopeLayout::Neox,
-                        // gemma normalizes V per head; the llama family
-                        // does not.
-                        normalize_v: true,
+                        normalize_v: self.normalize_v,
                         attn_gate: None,
                         normed: if x_dev.is_some() { &[] } else { &normed },
                         x_gpu: x_dev.as_ref().map(|b| (b, 0)),
@@ -2129,7 +2135,14 @@ gemma 4 checkpoint."
                     } else {
                         k.clone()
                     };
-                    rmsnorm_weightless_inplace(&mut v, n_tokens * layer.n_head_kv, head_dim, eps);
+                    if self.normalize_v {
+                        rmsnorm_weightless_inplace(
+                            &mut v,
+                            n_tokens * layer.n_head_kv,
+                            head_dim,
+                            eps,
+                        );
+                    }
 
                     // RoPE across tokens in parallel (per-row and position-only,
                     // like `q` above), then push in order — the cache is appended
@@ -2261,12 +2274,12 @@ gemma 4 checkpoint."
                         },
                         n_tokens,
                         &layer.wo,
-                        Some(&layer.attn_post_norm),
+                        layer.attn_post_norm.as_deref(),
                         &layer.ffn_norm,
                         &layer.ffn_gate,
                         &layer.ffn_up,
                         &layer.ffn_down,
-                        Some(&layer.ffn_post_norm),
+                        layer.ffn_post_norm.as_deref(),
                         eps,
                         crate::engine::backend::vulkan::FfnActivation::Geglu,
                         match (&stream_bufs, on_device) {
@@ -2345,7 +2358,10 @@ gemma 4 checkpoint."
                                 &x,
                                 n_tokens,
                                 &layer.wo,
-                                &layer.attn_post_norm,
+                                layer
+                                    .attn_post_norm
+                                    .as_deref()
+                                    .expect("a MoE layer has its norms"),
                                 &router_weight,
                                 &moe.gate_inp,
                                 &layer.ffn_norm,
@@ -2379,13 +2395,9 @@ gemma 4 checkpoint."
                             attn_out = v.readback_rows(buf, attn_elems);
                         }
                         backend.matmul_into(&mut attn_proj, &attn_out, n_tokens, &layer.wo);
-                        tensor::rmsnorm_inplace(
-                            &mut attn_proj,
-                            &layer.attn_post_norm,
-                            n_tokens,
-                            n_embd,
-                            eps,
-                        );
+                        if let Some(norm) = &layer.attn_post_norm {
+                            tensor::rmsnorm_inplace(&mut attn_proj, norm, n_tokens, n_embd, eps);
+                        }
                         tensor::add_inplace(&mut x, &attn_proj);
                         None
                     }
@@ -2426,13 +2438,9 @@ gemma 4 checkpoint."
                         }
                         None => self.moe_ffn_result(il, layer, moe, &x, n_tokens, false),
                     };
-                    tensor::rmsnorm_inplace(
-                        &mut ffn_out,
-                        &layer.ffn_post_norm,
-                        n_tokens,
-                        n_embd,
-                        eps,
-                    );
+                    if let Some(norm) = &layer.ffn_post_norm {
+                        tensor::rmsnorm_inplace(&mut ffn_out, norm, n_tokens, n_embd, eps);
+                    }
                     tensor::add_inplace(&mut x, &ffn_out);
                 } else {
                     // `x` is the post-attention residual and is *not* mutated
@@ -2490,13 +2498,9 @@ gemma 4 checkpoint."
                                 t0.elapsed().as_secs_f64() * 1000.0
                             );
                         }
-                        tensor::rmsnorm_inplace(
-                            &mut ffn_out,
-                            &layer.ffn_post_norm,
-                            n_tokens,
-                            n_embd,
-                            eps,
-                        );
+                        if let Some(norm) = &layer.ffn_post_norm {
+                            tensor::rmsnorm_inplace(&mut ffn_out, norm, n_tokens, n_embd, eps);
+                        }
                         tensor::add_inplace(&mut x, &ffn_out);
                     } else {
                         // The NPU, when this model's block was compiled for
@@ -2547,13 +2551,9 @@ gemma 4 checkpoint."
                                 );
                             }
                         }
-                        tensor::rmsnorm_inplace(
-                            &mut ffn_out,
-                            &layer.ffn_post_norm,
-                            n_tokens,
-                            n_embd,
-                            eps,
-                        );
+                        if let Some(norm) = &layer.ffn_post_norm {
+                            tensor::rmsnorm_inplace(&mut ffn_out, norm, n_tokens, n_embd, eps);
+                        }
                         tensor::add_inplace(&mut x, &ffn_out);
                     }
                 }

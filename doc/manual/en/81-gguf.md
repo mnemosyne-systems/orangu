@@ -16,17 +16,18 @@ user-facing chapter is *Building a model*.
 | `corpus.rs` | Cloning, and the walk that decides what counts as training text. |
 | `wikipedia.rs` | Prose: which Wikimedia dump, and streaming article text out of it. |
 | `vocab.rs` | Byte-level BPE: training the merges, and encoding with them. |
-| `pack.rs` | Corpus text to token streams on disk, in two or four bytes a token behind a header, where each source's tokens lie, the share of each held back for validation, how often each is drawn, and reading windows back. |
+| `pack.rs` | Corpus text to token streams on disk, in two or four bytes a token behind a header, where each source's tokens lie, the share of each held back for validation, with the sources too small for one taken as one, how often each is drawn, conversations after the documents, and reading windows back. |
 | `similar.rs` | Which documents are nearly the same: MinHash signatures propose, the shingles themselves decide. |
 | `windows.rs` | Which window of the tokens each sequence trains on: every one once a pass, in an order computed from the seed; with weights, a ring of its own for each rate, which take turns. |
 | `pipeline.rs` | Writing a GGUF file's tensors at other types: reading, encoding and writing overlapped, a slab of rows at a time. |
 | `moe.rs` | The manifest's `moe` and `--moe`: which parts of a size's mixture of experts they change, and what is refused. |
 | `sizing.rs` | Sizes by their name: reading `35B-A4B`, the shape that has those counts, and what counts as active. |
 | `chat.rs` | The manifest's `conversations`: a JSONL line rendered with the chat template and split into what is read and what is learned. In a packed stream the top bit of an id marks a token not learned (`train::UNTRAINED`); its target is `train::IGNORED`, which the output head neither counts nor takes a gradient from. |
-| `lora.rs` | The manifest's `lora`: a pair beside each adapted projection, their gradients from the model's own (`dA = s·Bᵀ·dW`, `dB = s·dW·Aᵀ`), the change of `s·B·A` folded into the weights around each step, and the `peft` directory, with the delta rule's value heads in the checkpoint's order. |
-| `init.rs` | The manifest's `init`: a model file's shape from its metadata, its tensors checked against that shape and read as `f32`, and its tokenizer for packing. |
+| `lora.rs` | The manifest's `lora`: a pair beside each adapted projection, which are the parameters such a run trains, and the `peft` directory, with the delta rule's value heads and Llama's query and key rows in the checkpoint's order. |
+| `frozen.rs` | The weights a LoRA is trained beside: read from the mapped `init` file in its own type, a slab at a time, forward and transposed, with the pairs' part of each product and their gradients from the activations (`dB = s·dYᵀ·(X·Aᵀ)`, `dA = s·(dY·B)ᵀ·X`). |
+| `init.rs` | The manifest's `init`: a model file's shape from its metadata, its tensors checked against that shape and read as `f32`, and its tokenizer for packing. The architectures that are only adapted take what their file leaves out as the server does. |
 | `state.rs` | The manifest's `state`: in memory or in files of the work directory, and what is refused. |
-| `model4.rs` | The two architectures, `qwen4exp` and `qwen35moe`: sizes, parameter layout, forward, backward. |
+| `model4.rs` | The two architectures trained whole, `qwen4exp` and `qwen35moe`, and the four only adapted, `llama`, `qwen2`, `qwen3` and `qwen3moe` (`Config::plain`): sizes, parameter layout, forward, backward. |
 | `model.rs` | What both are computed with: the processor's matrix products, attention, RMSNorm, and the activation cache with its memory reserve. |
 | `vector.rs` | Eight `f32` lanes with one recipe on every processor, so the elementwise loops round the same everywhere. |
 | `gemm.rs` | Matrix products over strided operands, through the `rten_gemm` library. |
@@ -36,7 +37,7 @@ user-facing chapter is *Building a model*.
 | `aligned.rs` | The cache-line-aligned `f32` buffer, the pools that hand freed buffers out again, and the buffers kept in files. |
 | `moments.rs` | AdamW's moments in BF16 or in a byte each, and the step over them. |
 | `train.rs` | AdamW, the schedule, the loop, the fold of a batch's gradients, and the checkpoint. |
-| `cotrain.rs` | A step's sequences spread over the gguf nodes of a `[workers]` channel. `Wire` keeps the last step's parameters and their version, codes the change once a step for every node, and decides per link (`Coding`, from `ORANGU_GGUF_WIRE`) from the link's measured rate and the coding's; a node answers `open` with the version it holds, so one that missed a step, or an older node that answers with nothing, is sent floats. |
+| `cotrain.rs` | A step's sequences spread over the gguf nodes of a `[workers]` channel. `Wire` keeps the last step's parameters and their version, codes the change once a step for every node, on a thread beside the step and a piece at a time so each is sent as it is ready, and decides per link (`Coding`, from `ORANGU_GGUF_WIRE`) from the link's measured rate and the coding's; a node answers `open` with the version it holds, so one that missed a step, or an older node that answers with nothing, is sent floats. |
 | `wire.rs` | What co-training sends: a parameter change as the XOR of the bits, split into byte planes with the high two deflated, in blocks coded in parallel; a gradient as a bitmap of non-zero blocks and those blocks. Both are exact, negative zeros included. |
 | `stages.rs` | `ORANGU_GGUF_STAGES`: elapsed time by stage. |
 | `quant.rs` | Float encodings, block quantizations, and the per-tensor type rules. |
@@ -44,11 +45,11 @@ user-facing chapter is *Building a model*.
 | `write.rs` | The GGUF writer, shared with the library (`orangu::gguf_write`). |
 | `shards.rs` | Shard sets: model files split over several shards, and their metadata. |
 | `node.rs`, `jobs.rs`, `spread.rs` | `--worker`: a gguf node on a channel, the importance, perplexity and KL chunks divided over the nodes, and quantization divided by rows. |
-| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs`, `gemma3.rs`, `qwen35.rs`, `qwen4.rs` (both with the multi-token-prediction head), `glm.rs` (likewise), `bailing.rs`, `deepseek.rs`, `kimi.rs`, `minimax.rs`, `mistral4.rs`, `qwen3next.rs` and `whisper.rs` the architectures' tables, `engram.rs` what a DeepSeek V4.1 file's table lookup hashes with, `reference.rs` the tests that compare a converted tiny checkpoint with reference logits (`testdata/`), `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
+| `hf/` | Hugging Face checkpoints: `mod.rs` the conversion and its transforms, `llama.rs`, `phi.rs`, `gemma.rs`, `gemma3.rs`, `qwen35.rs`, `qwen4.rs` (both with the multi-token-prediction head), `glm.rs` (likewise), `bailing.rs`, `deepseek.rs`, `embeddinggemma.rs`, `flint.rs`, `inkling.rs`, `inkling2.rs`, `kimi.rs`, `minimax.rs`, `mistral4.rs`, `muse.rs`, `nemochonk.rs`, `nemotron.rs`, `qwen3next.rs` and `whisper.rs` the architectures' tables, `CONVERTED` in `mod.rs` the classes they are for, which a test holds against the architectures the server loads, `engram.rs` what a DeepSeek V4.1 file's table lookup hashes with, `reference.rs` the tests that compare a converted tiny checkpoint with reference logits (`testdata/`), `tokenizer.rs` `tokenizer.json` as `tokenizer.*` keys. |
 | `inspect.rs` | `--dump`, `--hash` and `--compare`. |
-| `place.rs` | Where a model is read: the card or the cores; each model on a thread and a device of its own. |
+| `place.rs` | Where a model is read: a card (Vulkan or Metal, else CUDA or ROCm), Vulkan's cards together (`spread` fills them in order; `MultiDeviceBackend` and `LoadedModel::set_layer_devices`, on a clone when the loaded model is shared), or the cores; each model on a thread and a device of its own. |
 | `eval.rs` | `--kl`: two files' predictions compared over a text, and the `quantize.eval.*` keys. |
-| `imatrix.rs` | Importance matrices for `--imatrix` and `--calibration`: both file formats, measuring one (`orangu::engine::calibrate`, which runs the model through the library's engine where `place.rs` puts it while `orangu::engine::importance` records every block matmul's inputs; on a card `VulkanBackend::record_importance` adds the squares up beside each matmul and they are read back once a chunk), finding or downloading a repository's matrix, checking it against the planned tensors, and the `quantize.imatrix.*` keys. The weighted encoders are `encode_weighted` in `src/quantize.rs`, and the lattice types' in `src/quantize_lattice.rs`. |
+| `imatrix.rs` | Importance matrices for `--imatrix` and `--calibration`: both file formats, measuring one (`orangu::engine::calibrate`, which runs the model through the library's engine where `place.rs` puts it while `orangu::engine::importance` records every block matmul's inputs; on a card `VulkanBackend::record_importance` adds the squares up beside each matmul and they are read back once a chunk, from every card of a spread model (`Backend::cards`); CUDA, ROCm and OpenCL record their host inputs), finding or downloading a repository's matrix, checking it against the planned tensors, and the `quantize.imatrix.*` keys. The weighted encoders are `encode_weighted` in `src/quantize.rs`, and the lattice types' in `src/quantize_lattice.rs`. |
 | `shell.rs` | The bash/zsh/fish/PowerShell completion scripts `-s` prints. |
 
 Each stage's output is a file in the work directory, and each stage reads
@@ -123,6 +124,17 @@ norm takes the place of the last in-mix. It has no indexer and no n-gram
 embedding, and the delta rule's output gate is a SiLU rather than a sigmoid
 (`OutputGate`). `Config::arch` decides each of these; the token mixers, the
 experts and every product under them are the same code.
+
+**`llama`, `qwen2`, `qwen3` and `qwen3moe`** are the same module once more,
+for a LoRA beside a downloaded file only (`Arch::ADAPTED`, `Config::plain`).
+Every block attends (`interval` 1), with no output gate, Q/K norms only where
+the file has them, Qwen2's biases, and a dense SwiGLU (`SwigluOffsets`) or
+routed experts without a shared one. A tied head reads the token embedding.
+Llama rotates neighbouring pairs and divides by `rope_freqs` where the file
+has it (`Rotation`). `init` takes these files and `build` refuses them without
+`lora`, since no weight of theirs is stepped. `the_trainer_answers_as_the_references`
+holds the forward to the reference logits of `hf/testdata`, and
+`the_server_merges_what_was_trained` the pairs to what the server merges.
 
 The server runs both, with the same arithmetic, so a file this tool writes
 is served without a conversion step. `the_engine_serves_what_was_trained`
@@ -427,10 +439,14 @@ Every type encodes a row on its own, so the bytes do not depend on where a
 tensor is cut. A row fitted to an importance matrix is told its place in the
 whole tensor, which decides the expert it belongs to.
 
-Two paths read whole tensors: a conversion divided over a channel's nodes,
-which times whole tensors to decide what to divide, and `-q auto`, which
-measures each tensor at several types before it writes. A Hugging Face
+A conversion divided over a channel's nodes decides what to divide from a timed
+sample of rows, and reads and sends slabs as well. `-q auto` ranks a tensor's
+rows a slab at a time and then reads only the rows it measures. A Hugging Face
 checkpoint is read as its tensors are mapped and shares only the writer thread.
+
+The predictions `-q auto` compares with are kept as each token's likeliest
+entries and a sample of the rest, drawn in proportion to their probability, so
+they do not grow with the vocabulary.
 
 ### Devices
 

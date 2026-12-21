@@ -842,11 +842,10 @@ pub fn run<N: Network>(
     options: &Options,
     checkpoint: &Path,
     start_step: u64,
-    mut lora: Option<&mut crate::lora::Lora>,
 ) -> Result<()> {
     let need = options.sequence + 1;
 
-    let len: usize = model.specs().iter().map(TensorSpec::len).sum();
+    let len = model.gradient_len();
     let mut grads = Aligned::state(len, Aligned::resident)?;
     let at_once = sequences_at_once(options.batch, len);
     // A model folded a block at a time gives every sequence a buffer that
@@ -1005,11 +1004,7 @@ pub fn run<N: Network>(
 
         // One scale carries both the batch average and the clip, so the
         // gradient is only ever multiplied through once.
-        // With a LoRA, its pairs' gradient is what is clipped and stepped.
-        let pairs = lora
-            .as_deref()
-            .map(|l| time(Stage::Optimizer, || l.gradient(&grads)));
-        let stepped = pairs.as_deref().unwrap_or(&grads);
+        let stepped = &grads[..model.params().len()];
         let norm =
             time(Stage::GradientNorm, || Optimizer::gradient_norm(stepped)) / options.batch as f32;
         let clip = if norm > options.grad_clip && norm > 0.0 {
@@ -1020,33 +1015,19 @@ pub fn run<N: Network>(
         let lr = learning_rate(step, options);
         time(Stage::Optimizer, || {
             let (params, specs) = model.parts();
-            match lora.as_deref_mut() {
-                Some(lora) => {
-                    lora.fold(params, -1.0);
-                    let lora_specs = std::mem::take(&mut lora.specs);
-                    optimizer.apply(
-                        &mut lora.params,
-                        stepped,
-                        &lora_specs,
-                        lr,
-                        0.0,
-                        clip / options.batch as f32,
-                    );
-                    lora.specs = lora_specs;
-                    lora.fold(params, 1.0);
-                }
-                None => optimizer.apply(
-                    params,
-                    &grads,
-                    specs,
-                    lr,
-                    options.weight_decay,
-                    clip / options.batch as f32,
-                ),
-            }
+            optimizer.apply(
+                params,
+                stepped,
+                specs,
+                lr,
+                options.weight_decay,
+                clip / options.batch as f32,
+            );
         });
 
-        crate::accel::weights_changed();
+        if model.weights_change() {
+            crate::accel::weights_changed();
+        }
         let done = step + 1;
         stages::phase(&format!("step {done} done, loss {loss:.4}"));
         let short = crate::model::step_ended();
@@ -1202,10 +1183,19 @@ pub trait Network: Sized + Sync {
     /// The checkpoint's version field: which model `cfg` describes.
     fn kind(cfg: &Self::Config) -> u32;
     fn config(&self) -> &Self::Config;
-    fn specs(&self) -> &[TensorSpec];
     fn params(&self) -> &[f32];
     /// The parameters to step, beside the tensors they belong to.
     fn parts(&mut self) -> (&mut [f32], &[TensorSpec]);
+    /// Floats a pass's gradient takes: the parameters', and after them any
+    /// it forms and no step uses.
+    fn gradient_len(&self) -> usize {
+        self.params().len()
+    }
+    /// Whether a step changes the model's large weights, so a device's copy
+    /// of them lasts no longer than a step.
+    fn weights_change(&self) -> bool {
+        true
+    }
     /// The cross-entropy of predicting `targets`, with the gradient of the
     /// training objective added into `grads` when one is supplied.
     fn pass(&self, inputs: &[u32], targets: &[u32], grads: Option<&mut [f32]>) -> f32;
@@ -1233,10 +1223,10 @@ pub trait Network: Sized + Sync {
         }
         loss
     }
-    /// The parameters `cfg` takes.
-    fn parameters(cfg: &Self::Config) -> usize;
+    /// The parameters a model of `cfg` trains.
+    fn parameters(cfg: &Self::Config) -> Result<usize>;
     /// A model of `cfg` holding `params`.
-    fn assemble(cfg: Self::Config, params: Aligned) -> Self;
+    fn assemble(cfg: Self::Config, params: Aligned) -> Result<Self>;
     fn write_config(out: &mut impl Write, cfg: &Self::Config) -> Result<()>;
     /// The shape [`Network::write_config`] wrote for a model of `kind`.
     fn read_config(kind: u32, input: &mut impl Read) -> Result<Self::Config>;
@@ -1244,11 +1234,17 @@ pub trait Network: Sized + Sync {
 
 /// The name of the model a checkpoint's version field says it holds.
 fn kind_name(kind: u32) -> String {
-    match crate::model4::Arch::of_kind(kind) {
+    let beside = crate::model4::beside_a_file(kind);
+    let name = match crate::model4::Arch::of_kind(kind & !beside) {
         Some((arch, false)) => arch.name().to_string(),
         Some((arch, true)) => format!("{}-with-MTP-head", arch.name()),
         None if kind == 1 => "qwen3".to_string(),
         None => "unknown".to_string(),
+    };
+    if beside == 0 {
+        name
+    } else {
+        format!("{name} LoRA")
     }
 }
 
@@ -1370,7 +1366,7 @@ pub fn load<N: Network>(
             path.display()
         );
     }
-    let total = N::parameters(&cfg);
+    let total = N::parameters(&cfg)?;
     let truncated = || format!("{} is truncated", path.display());
     let params = read_floats(&mut input, total)?.with_context(truncated)?;
     let (first, had) = read_moment(&mut input, total, kept, false)?.with_context(truncated)?;
@@ -1383,7 +1379,8 @@ pub fn load<N: Network>(
         );
     }
     let optimizer = Optimizer::resumed(kept, first, second, step);
-    Ok((N::assemble(cfg, params), optimizer, step))
+    // As asked for: the same model, where this run has its files.
+    Ok((N::assemble(expected.clone(), params)?, optimizer, step))
 }
 
 fn write_floats(out: &mut impl Write, values: &[f32]) -> Result<()> {
@@ -1530,7 +1527,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let len: usize = model.specs().iter().map(TensorSpec::len).sum();
+        let len = model.gradient_len();
         let step = |at_once: usize| {
             let mut grads = Aligned::zeros(len);
             let mut spare: Vec<Aligned> = (0..at_once).map(|_| Aligned::zeros(len)).collect();
@@ -1577,7 +1574,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let len: usize = model.specs().iter().map(TensorSpec::len).sum();
+        let len = model.gradient_len();
         let mut expected = vec![0.0f32; len];
         for (w, window) in windows.iter().enumerate() {
             let mut alone = Aligned::zeros(len);
@@ -1819,7 +1816,10 @@ mod tests {
             let mut optimizer = Optimizer::create(model.layout.total, kept).unwrap();
             let before = model.params.to_vec();
             let norm_offset = model.layout.layers[0].attn_mix.norm;
-            let matrix_offset = model.layout.layers[0].moe.router;
+            let crate::model4::FfnOffsets::Moe(moe) = model.layout.layers[0].ffn else {
+                unreachable!("its blocks route experts");
+            };
+            let matrix_offset = moe.router;
             model.params[norm_offset] = 1.0;
             model.params[matrix_offset] = 1.0;
 

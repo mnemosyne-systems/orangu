@@ -25,9 +25,12 @@
 //! how fast the tensors of that type that were divided went, from the
 //! first piece sent to the last one back. Until a type has been divided
 //! once past its first tensor, the nodes are taken to be as fast as this
-//! one, behind their links' measured latency and bandwidth and the time
-//! each takes to read the tensor. The decision is logged with its numbers
-//! whenever it changes for a type.
+//! one, behind their links' measured latency and bandwidth. The decision is
+//! logged with its numbers whenever it changes for a type.
+//!
+//! No node holds a whole tensor: a piece is at most a slab of values, and a
+//! tensor encoded alone is read a slab at a time. Only a tensor whose rows
+//! are not stored one after another is read whole.
 
 use anyhow::Result;
 use orangu::gguf_write::{Sink, TensorPlan};
@@ -36,8 +39,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
+use crate::auto::Rows;
 use crate::jobs::{self, Bytes, ModelRef, Piece, Report};
 use crate::node::Claimed;
+use crate::pipeline::SLAB;
 
 /// The most encoded bytes one piece carries.
 const MAX_PIECE_BYTES: usize = 64 << 20;
@@ -85,6 +90,9 @@ struct Measured {
     /// Tensors divided and encoded alone.
     count: (usize, usize),
 }
+
+/// Opens a tensor to read its rows; every piece reads its own.
+pub type Open<'a> = dyn Fn() -> Result<Box<dyn Rows + 'a>> + Sync + 'a;
 
 /// The claimed nodes of one conversion and what has been measured of them.
 pub struct Spread {
@@ -153,20 +161,19 @@ impl Spread {
         }))
     }
 
-    /// Encodes `values`, the whole of tensor `plan`, into `sink`: divided
+    /// Encodes tensor `plan`, whose rows `open` reads, into `sink`: divided
     /// over the nodes when that is measured to finish sooner, here
-    /// otherwise. `read` is how long reading the tensor took here.
+    /// otherwise.
     pub fn tensor(
         &mut self,
         plan: &TensorPlan,
-        values: &[f32],
+        open: &Open<'_>,
         importance: Option<&[f32]>,
-        read: f64,
         sink: &mut Sink<'_>,
     ) -> Result<()> {
         let ty = plan.ggml_type;
         let ncols = plan.ncols().max(1);
-        let rows = values.len() / ncols;
+        let rows = plan.elements() / ncols;
         let importance = importance.unwrap_or(&[]);
         let piece = |first: usize, count: usize| Piece {
             name: &plan.name,
@@ -178,14 +185,14 @@ impl Spread {
         };
         let workers = self.links.len() + 1;
         if self.links.is_empty() || rows < PIECES_PER_NODE * workers {
-            return self.alone(&piece(0, rows), values, sink);
+            return self.alone(&piece(0, rows), ncols, open, sink);
         }
         let here = match self.types.get(&ty).and_then(|m| m.here.rate()) {
             Some(rate) => rate,
-            None => self.sample(&piece(0, rows), values),
+            None => self.sample(&piece(0, rows), ncols, open)?,
         };
 
-        let elements = values.len() as f64;
+        let elements = plan.elements() as f64;
         let alone = elements / here;
         let measured = self.types.entry(ty).or_default();
         let (divided, basis) = match measured.divided.rate() {
@@ -194,23 +201,21 @@ impl Spread {
                 format!("measured {} divided", per_second(rate)),
             ),
             None => {
-                // Every node reads the tensor before its first piece; then
-                // it encodes as fast as this one, and its bytes cross the
-                // link.
+                // Every node reads and encodes its rows as fast as this one,
+                // and its bytes cross the link.
                 let per_element = plan.bytes() as f64 / elements;
                 let mut rate = here;
                 let mut setup = 0.0f64;
                 let mut speeds = Vec::new();
                 for link in self.link.values() {
                     rate += 1.0 / (1.0 / here + per_element / link.bandwidth);
-                    setup = setup.max(read + link.latency);
+                    setup = setup.max(link.latency);
                     speeds.push(format!("{}/s", crate::bytes(link.bandwidth as u64)));
                 }
                 (
                     setup + elements / rate,
                     format!(
-                        "nodes taken as fast as here, over {} links, reading the tensor first \
-                         ({read:.2} s)",
+                        "nodes taken as fast as here, over {} links",
                         speeds.join(", ")
                     ),
                 )
@@ -234,11 +239,12 @@ impl Spread {
             );
         }
         if !divide {
-            return self.alone(&piece(0, rows), values, sink);
+            return self.alone(&piece(0, rows), ncols, open, sink);
         }
 
         let k = (PIECES_PER_NODE * workers)
             .max(plan.bytes().div_ceil(MAX_PIECE_BYTES))
+            .max(plan.elements().div_ceil(SLAB))
             .min(rows);
         let at = |i: usize| {
             let first = rows * i / k;
@@ -254,7 +260,7 @@ impl Spread {
                 if forced {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Ok(at(i).quantize(values))
+                at(i).quantize(&mut *open()?)
             },
             &mut self.links,
             "quantize",
@@ -275,34 +281,52 @@ impl Spread {
         Ok(())
     }
 
-    /// Encodes the whole tensor here, and keeps its pace.
-    fn alone(&mut self, whole: &Piece<'_>, values: &[f32], sink: &mut Sink<'_>) -> Result<()> {
-        let started = Instant::now();
-        let bytes = whole.quantize(values);
+    /// Encodes the whole tensor here, a slab at a time, and keeps its pace.
+    fn alone(
+        &mut self,
+        whole: &Piece<'_>,
+        ncols: usize,
+        open: &Open<'_>,
+        sink: &mut Sink<'_>,
+    ) -> Result<()> {
+        let mut source = open()?;
+        let mut seconds = 0.0;
+        let step = (SLAB / ncols).max(1);
+        for first in (0..whole.rows).step_by(step) {
+            let started = Instant::now();
+            let count = step.min(whole.rows - first);
+            let slab = Piece {
+                first,
+                count,
+                ..*whole
+            };
+            let bytes = slab.quantize(&mut *source)?;
+            seconds += started.elapsed().as_secs_f64();
+            sink(bytes)?;
+        }
         let measured = self.types.entry(whole.ggml_type).or_default();
-        measured
-            .here
-            .add(values.len() as f64, started.elapsed().as_secs_f64());
+        measured.here.add((whole.rows * ncols) as f64, seconds);
         measured.count.1 += 1;
-        sink(bytes)
+        Ok(())
     }
 
-    /// This node's pace for a type not encoded yet, timed on a few rows.
-    fn sample(&mut self, whole: &Piece<'_>, values: &[f32]) -> f64 {
+    /// This node's pace for a type not encoded yet, timed on a few rows:
+    /// reading them and encoding them.
+    fn sample(&mut self, whole: &Piece<'_>, ncols: usize, open: &Open<'_>) -> Result<f64> {
         let rows = (rayon::current_num_threads() * 4).min(whole.rows);
-        let ncols = values.len() / whole.rows;
+        let mut source = open()?;
         // One row first: a type's tables are built on its first use.
-        Piece { count: 1, ..*whole }.quantize(values);
+        Piece { count: 1, ..*whole }.quantize(&mut *source)?;
         let started = Instant::now();
         Piece {
             count: rows,
             ..*whole
         }
-        .quantize(values);
+        .quantize(&mut *source)?;
         let seconds = started.elapsed().as_secs_f64().max(1e-9);
         let measured = self.types.entry(whole.ggml_type).or_default();
         measured.here.add((rows * ncols) as f64, seconds);
-        measured.here.rate().unwrap_or(f64::MAX)
+        Ok(measured.here.rate().unwrap_or(f64::MAX))
     }
 
     /// Logs what was divided and who encoded it.
@@ -444,9 +468,15 @@ mod tests {
             spread.forced = true;
             for ((p, importance), expected) in cases.iter().zip(&expected) {
                 let v = values(p.elements() / p.ncols(), p.ncols(), p.ncols() as u64);
+                let open = || -> Result<Box<dyn Rows + '_>> {
+                    Ok(Box::new(crate::auto::Held {
+                        values: &v,
+                        ncols: p.ncols(),
+                    }))
+                };
                 let mut out = Vec::new();
                 spread
-                    .tensor(p, &v, importance.as_deref(), 0.0, &mut |b| {
+                    .tensor(p, &open, importance.as_deref(), &mut |b| {
                         out.extend_from_slice(&b);
                         Ok(())
                     })

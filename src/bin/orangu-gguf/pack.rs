@@ -164,7 +164,7 @@ pub fn documents(
 
 /// How the streams are laid out and chosen. Raised when either changes, so
 /// that streams of another format are packed again instead of read.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// What a stream's file begins with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,7 +346,11 @@ pub struct PackReport {
     pub tokens: u64,
     /// Tokens held back, by group.
     pub held: Vec<(Group, u64)>,
+    /// Sources too small to hold anything back alone, which do it together.
+    pub pooled: usize,
     pub bytes: u64,
+    /// The conversations packed after the documents.
+    pub chat: Option<ChatReport>,
 }
 
 /// Files read at a time, and their bytes unless one alone is larger. Large
@@ -399,6 +403,97 @@ impl Share {
         };
         self.held += taken;
         taken
+    }
+}
+
+/// The documents being written to the streams, source by source.
+struct Packing<'a> {
+    documents: &'a [Document],
+    /// For every document, whether another has much of it too.
+    related: &'a [bool],
+    eos: u32,
+    train: Stream,
+    /// One for each group.
+    held: Vec<Stream>,
+    parts: Vec<Part>,
+    /// Of the source being written.
+    share: Share,
+    /// Whether that source is known to be large enough to hold back from.
+    large: bool,
+    /// Its documents until then.
+    waiting: Vec<(usize, Vec<u32>)>,
+    waiting_tokens: u64,
+    /// Of the sources that never were, taken as one.
+    small: Share,
+    /// How many those are.
+    pooled: usize,
+}
+
+impl Packing<'_> {
+    /// The next document in packing order, as `ids`.
+    fn add(&mut self, i: usize, ids: Vec<u32>) -> Result<()> {
+        let Document { source, group, .. } = &self.documents[i];
+        if self
+            .parts
+            .last()
+            .is_none_or(|p| p.source != *source || p.group != *group)
+        {
+            self.end_source()?;
+            self.parts.push(Part {
+                source: source.clone(),
+                group: *group,
+                tokens: 0,
+            });
+            self.share = Share::default();
+            self.large = false;
+        }
+        if self.large {
+            return self.write(i, &ids, false);
+        }
+        self.waiting_tokens += ids.len() as u64;
+        self.waiting.push((i, ids));
+        if self.waiting_tokens >= HELD_SHARE * HELD_PIECE {
+            self.large = true;
+            self.write_waiting(false)?;
+        }
+        Ok(())
+    }
+
+    /// Writes what is left of the last source.
+    fn end_source(&mut self) -> Result<()> {
+        self.pooled += usize::from(self.waiting_tokens > 0);
+        self.write_waiting(true)
+    }
+
+    fn write_waiting(&mut self, small: bool) -> Result<()> {
+        self.waiting_tokens = 0;
+        for (i, ids) in std::mem::take(&mut self.waiting) {
+            self.write(i, &ids, small)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a document, less what is held back of it: its source's due, or
+    /// what all the `small` ones together are due.
+    fn write(&mut self, i: usize, ids: &[u32], small: bool) -> Result<()> {
+        let share = if small {
+            &mut self.small
+        } else {
+            &mut self.share
+        };
+        let kept = ids.len() - share.take(ids.len() as u64, self.related[i]) as usize;
+        let before = self.train.tokens;
+        if kept > 0 || ids.is_empty() {
+            self.train.document(&ids[..kept], self.eos)?;
+        }
+        if kept < ids.len() {
+            let group = self.documents[i].group as usize;
+            self.held[group].document(&ids[kept..], self.eos)?;
+        }
+        if let Some(part) = self.parts.last_mut() {
+            part.tokens += self.train.tokens - before;
+        }
+        Ok(())
     }
 }
 
@@ -694,7 +789,8 @@ impl Stream {
 }
 
 /// Encodes every document but the copies into `out`'s streams, returning what
-/// went in. Those at least `near` like another count as copies.
+/// went in. Those at least `near` like another count as copies. The `chats`,
+/// if there are any, come after them.
 ///
 /// Each stream is written to a temporary file and renamed into place at the
 /// end, and what they hold is written last of all. Packed streams are reused
@@ -706,14 +802,20 @@ pub fn pack(
     encoder: &dyn Encode,
     out: &Streams,
     near: f64,
+    chats: Option<&Chats<'_>>,
     progress: &dyn Fn(String),
 ) -> Result<PackReport> {
     if out.contents.exists() {
         std::fs::remove_file(&out.contents)
             .with_context(|| format!("removing {}", out.contents.display()))?;
     }
-    let width = encoder.id_width();
-    let mut train = Stream::create(out.tokens.with_extension("tmp"), width)?;
+    // A conversation's ids carry a mark two bytes have no room for.
+    let width = if chats.is_some() {
+        4
+    } else {
+        encoder.id_width()
+    };
+    let train = Stream::create(out.tokens.with_extension("tmp"), width)?;
     let mut held = Vec::new();
     for group in Group::ALL {
         let path = out
@@ -723,9 +825,20 @@ pub fn pack(
     }
     let mut report = PackReport::default();
     let chosen = choose(documents, near, &mut report, progress);
-    let mut parts: Vec<Part> = Vec::new();
-    let mut share = Share::default();
-    let eos = encoder.eos();
+    let mut packing = Packing {
+        documents,
+        related: &chosen.related,
+        eos: encoder.eos(),
+        train,
+        held,
+        parts: Vec::new(),
+        share: Share::default(),
+        large: false,
+        waiting: Vec::new(),
+        waiting_tokens: 0,
+        small: Share::default(),
+        pooled: 0,
+    };
 
     let mut done = 0;
     for chunk in chunks(documents, &chosen.kept) {
@@ -735,37 +848,11 @@ pub fn pack(
             .collect();
 
         for (&i, entry) in chunk.iter().zip(encoded) {
-            let Document {
-                path,
-                source,
-                group,
-            } = &documents[i];
+            let path = &documents[i].path;
             let ids = entry.with_context(|| format!("{} cannot be read", path.display()))?;
-            if parts
-                .last()
-                .is_none_or(|p| p.source != *source || p.group != *group)
-            {
-                parts.push(Part {
-                    source: source.clone(),
-                    group: *group,
-                    tokens: 0,
-                });
-                share = Share::default();
-            }
-            let before = train.tokens;
-            let group = *group as usize;
-            let kept = ids.len() - share.take(ids.len() as u64, chosen.related[i]) as usize;
-            if kept > 0 || ids.is_empty() {
-                train.document(&ids[..kept], eos)?;
-            }
-            if kept < ids.len() {
-                held[group].document(&ids[kept..], eos)?;
-            }
-            if let Some(part) = parts.last_mut() {
-                part.tokens += train.tokens - before;
-            }
+            packing.add(i, ids)?;
         }
-        report.tokens = train.tokens;
+        report.tokens = packing.train.tokens;
         done += chunk.len();
         progress(format!(
             "packing {done}/{} files, {} tokens",
@@ -773,6 +860,21 @@ pub fn pack(
             report.tokens
         ));
     }
+
+    packing.end_source()?;
+    let Packing {
+        mut train,
+        mut held,
+        mut parts,
+        pooled,
+        ..
+    } = packing;
+    report.pooled = pooled;
+    if let Some(chats) = chats {
+        let held = &mut held[Group::Chat as usize];
+        report.chat = Some(write_conversations(chats, &mut train, held, &mut parts)?);
+    }
+    report.tokens = train.tokens;
 
     report.held = Group::ALL
         .into_iter()
@@ -817,7 +919,7 @@ pub fn pack(
 }
 
 /// What packing conversations did.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ChatReport {
     pub conversations: usize,
     /// Lines left out, and why the first was.
@@ -835,28 +937,29 @@ pub type Pieces<'a> = dyn Fn(&str) -> Result<Vec<(String, bool)>> + Sync + 'a;
 /// Every twentieth conversation is held back for validation.
 const HELD_EVERY: usize = 20;
 
-/// Packs the conversations of `files`, a line each, into `out`'s streams:
-/// `pieces` splits a line into text and whether it is learned, and the ids of
-/// what is not are marked [`crate::train::UNTRAINED`]. Each conversation ends
-/// with the end of text, unlearned.
-pub fn pack_conversations(
-    files: &[PathBuf],
-    pieces: &Pieces<'_>,
-    encode: &(dyn Fn(&str) -> Vec<u32> + Sync),
-    eos: u32,
-    out: &Streams,
+/// Conversations to pack: JSONL files, how a line of them is split, and how
+/// its text is read. The ids of what is not learned are marked
+/// [`crate::train::UNTRAINED`]. Each conversation ends with the end of text,
+/// unlearned.
+pub struct Chats<'a> {
+    pub files: &'a [PathBuf],
+    pub pieces: &'a Pieces<'a>,
+    pub encode: &'a (dyn Fn(&str) -> Vec<u32> + Sync),
+    pub eos: u32,
+}
+
+/// Adds `chats` to the streams, a part for each file.
+fn write_conversations(
+    chats: &Chats<'_>,
+    train: &mut Stream,
+    held: &mut Stream,
+    parts: &mut Vec<Part>,
 ) -> Result<ChatReport> {
     use crate::train::UNTRAINED;
-    if out.contents.exists() {
-        std::fs::remove_file(&out.contents)
-            .with_context(|| format!("removing {}", out.contents.display()))?;
-    }
-    let mut train = Stream::create(out.tokens.with_extension("tmp"), 4)?;
-    let mut held = Stream::create(out.validation.with_extension("tmp"), 4)?;
     let mut report = ChatReport::default();
-    let mut parts = Vec::new();
+    let first = (train.tokens, held.tokens);
     let mut index = 0usize;
-    for file in files {
+    for file in chats.files {
         let text =
             std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -864,11 +967,11 @@ pub fn pack_conversations(
             .par_iter()
             .map(|line| {
                 let mut ids = Vec::new();
-                for (text, learned) in pieces(line)? {
+                for (text, learned) in (chats.pieces)(line)? {
                     let mark = if learned { 0 } else { UNTRAINED };
-                    ids.extend(encode(&text).into_iter().map(|id| id | mark));
+                    ids.extend((chats.encode)(&text).into_iter().map(|id| id | mark));
                 }
-                ids.push(eos | UNTRAINED);
+                ids.push(chats.eos | UNTRAINED);
                 Ok(ids)
             })
             .collect();
@@ -887,10 +990,10 @@ pub fn pack_conversations(
             report.conversations += 1;
             index += 1;
             let stream = if index.is_multiple_of(HELD_EVERY) {
-                &mut held
+                &mut *held
             } else {
                 report.learned += ids.iter().filter(|&&id| id & UNTRAINED == 0).count() as u64;
-                &mut train
+                &mut *train
             };
             for id in ids {
                 stream.id(id)?;
@@ -910,8 +1013,21 @@ pub fn pack_conversations(
             None => String::new(),
         }
     );
-    report.tokens = train.tokens;
-    report.held = held.tokens;
+    report.tokens = train.tokens - first.0;
+    report.held = held.tokens - first.1;
+    Ok(report)
+}
+
+/// Packs `chats` alone into `out`'s streams.
+pub fn pack_conversations(chats: &Chats<'_>, out: &Streams) -> Result<ChatReport> {
+    if out.contents.exists() {
+        std::fs::remove_file(&out.contents)
+            .with_context(|| format!("removing {}", out.contents.display()))?;
+    }
+    let mut train = Stream::create(out.tokens.with_extension("tmp"), 4)?;
+    let mut held = Stream::create(out.validation.with_extension("tmp"), 4)?;
+    let mut parts = Vec::new();
+    let report = write_conversations(chats, &mut train, &mut held, &mut parts)?;
     let contents = Contents {
         format: FORMAT,
         near_duplicates: 1.0,
@@ -1051,7 +1167,13 @@ mod tests {
         // A token a character: its code.
         let encode = |text: &str| text.chars().map(|c| c as u32).collect::<Vec<u32>>();
         let out = Streams::of(dir.path());
-        let report = pack_conversations(&[file], &pieces, &encode, 7, &out).unwrap();
+        let chats = Chats {
+            files: &[file],
+            pieces: &pieces,
+            encode: &encode,
+            eos: 7,
+        };
+        let report = pack_conversations(&chats, &out).unwrap();
         assert_eq!((report.conversations, report.refused), (40, 1));
         assert!(report.first_refusal.unwrap().contains("line 41"));
         let (tokens, parts, validation) = out.open().unwrap();
@@ -1105,7 +1227,7 @@ mod tests {
 
         for _ in 0..2 {
             assert!(
-                pack(&files, &encoder, &out, NEAR, &|_| {
+                pack(&files, &encoder, &out, NEAR, None, &|_| {
                     // Mid-pack, nothing says the streams can be read: not at the
                     // first pack, nor while an earlier one's are replaced.
                     assert!(out.stale(NEAR).is_some(), "a partial pack could be read");
@@ -1130,7 +1252,7 @@ mod tests {
         let files = one_source(vec![dir.path().join("a.rs")]);
         let vocab = vocabulary("fn main() {}");
         let out = Streams::of(dir.path());
-        let fresh = || pack(&files, &vocab.encoder().unwrap(), &out, NEAR, &|_| {}).unwrap();
+        let fresh = || pack(&files, &vocab.encoder().unwrap(), &out, NEAR, None, &|_| {}).unwrap();
 
         // A stream with nothing beside it, as another version left it.
         std::fs::write(&out.tokens, [0u8; 64]).unwrap();
@@ -1139,7 +1261,7 @@ mod tests {
         let text = std::fs::read_to_string(&out.contents).unwrap();
         std::fs::write(
             &out.contents,
-            text.replace("\"format\": 3", "\"format\": 999"),
+            text.replace(&format!("\"format\": {FORMAT}"), "\"format\": 999"),
         )
         .unwrap();
         assert!(out.stale(NEAR).unwrap().contains("another version"));
@@ -1202,7 +1324,7 @@ mod tests {
         let encoder = vocab.encoder().unwrap();
 
         let out = Streams::of(dir.path());
-        let report = pack(&files, &encoder, &out, NEAR, &|_| {}).unwrap();
+        let report = pack(&files, &encoder, &out, NEAR, None, &|_| {}).unwrap();
         assert_eq!(report.documents, 2, "the identical file is packed once");
         assert_eq!(report.duplicates, 1);
 
@@ -1266,7 +1388,7 @@ mod tests {
         let vocab = vocabulary("0123456789");
         let encoder = vocab.encoder().unwrap();
         let out = Streams::of(dir.path());
-        pack(&documents, &encoder, &out, NEAR, &|_| {}).unwrap();
+        pack(&documents, &encoder, &out, NEAR, None, &|_| {}).unwrap();
 
         let (tokens, parts, validation) = out.open().unwrap();
         let held = validation.tokens.unwrap();
@@ -1316,9 +1438,125 @@ mod tests {
             std::fs::read(&out.tokens).unwrap(),
             std::fs::read(&out.validation).unwrap(),
         );
-        pack(&documents, &encoder, &out, NEAR, &|_| {}).unwrap();
+        pack(&documents, &encoder, &out, NEAR, None, &|_| {}).unwrap();
         assert!(first.0 == std::fs::read(&out.tokens).unwrap());
         assert!(first.1 == std::fs::read(&out.validation).unwrap());
+    }
+
+    /// Sources too small to hold a piece back are held back from as one, a
+    /// large one among them as it is alone, and conversations follow the
+    /// corpus with their marks.
+    #[test]
+    fn small_sources_are_held_back_from_together() {
+        use crate::train::UNTRAINED;
+        let dir = tempfile::tempdir().unwrap();
+        let mut number = 0;
+        let mut source = |name: &str, files: usize| -> Vec<Document> {
+            let home = dir.path().join(name);
+            std::fs::create_dir_all(&home).unwrap();
+            (0..files)
+                .map(|i| {
+                    let path = home.join(format!("{i}.rs"));
+                    let text: String = (0..40)
+                        .map(|_| {
+                            number += 1;
+                            format!("{number} ")
+                        })
+                        .collect();
+                    std::fs::write(&path, text).unwrap();
+                    Document {
+                        path,
+                        source: name.into(),
+                        group: Group::Code,
+                    }
+                })
+                .collect()
+        };
+        let large = source("m-large", 800);
+        let small: Vec<Document> = (0..12)
+            .flat_map(|i| source(&format!("{}-small{i}", if i < 6 { "a" } else { "z" }), 60))
+            .collect();
+        let vocab = vocabulary("0123456789");
+        let encoder = vocab.encoder().unwrap();
+        let packed = |name: &str, documents: &[Document], chats: Option<&Chats<'_>>| {
+            let work = dir.path().join(name);
+            std::fs::create_dir_all(&work).unwrap();
+            let out = Streams::of(&work);
+            let report = pack(documents, &encoder, &out, 1.0, chats, &|_| {}).unwrap();
+            let (tokens, parts, validation) = out.open().unwrap();
+            let held = validation.tokens.unwrap();
+            let held = held.window(0, held.len());
+            (report, tokens, parts, validation.groups, held)
+        };
+
+        // No one of them has enough, and together they give their share.
+        let (report, tokens, parts, _, held) = packed("small", &small, None);
+        assert_eq!((report.pooled, parts.len()), (12, 12));
+        let share = held.len() as f64 / (held.len() + tokens.len()) as f64;
+        assert!((0.005..0.05).contains(&share), "{share}");
+        let of = |parts: &[Part], source: &str| -> (usize, usize) {
+            let at = parts.iter().position(|p| p.source == source).unwrap();
+            let from: u64 = parts[..at].iter().map(|p| p.tokens).sum();
+            (from as usize, parts[at].tokens as usize)
+        };
+
+        let (report, ..) = packed("large", &large, None);
+        assert_eq!(report.pooled, 0);
+        let all: Vec<Document> = large.iter().chain(&small).cloned().collect();
+        let chat = dir.path().join("chat.jsonl");
+        std::fs::write(&chat, (0..40).map(|i| format!("{i}\n")).collect::<String>()).unwrap();
+        let chats = Chats {
+            files: &[chat],
+            pieces: &|line| Ok(vec![("12".into(), false), (line.to_string(), true)]),
+            encode: &|text| encoder.encode(text),
+            eos: encoder.eos(),
+        };
+        let (report, tokens, parts, groups, held) = packed("all", &all, Some(&chats));
+        assert_eq!((report.pooled, parts.len()), (12, 14));
+        // The large one gives its own share, whatever the others do.
+        let words = 800 * 40;
+        let (from, n) = of(&parts, "m-large");
+        let space = encoder.encode(" ")[0];
+        let kept = tokens.window(from, n);
+        let kept = kept.iter().filter(|&&id| id == space).count();
+        let share = 1.0 - kept as f64 / words as f64;
+        assert!((0.005..0.02).contains(&share), "{share}");
+        // The conversations come last, marked, and nothing else is.
+        let chat = parts.last().unwrap();
+        assert_eq!(chat.group, Group::Chat);
+        let ids = tokens.window(0, tokens.len());
+        let (corpus, chat) = ids.split_at(ids.len() - chat.tokens as usize);
+        assert!(corpus.iter().all(|id| id & UNTRAINED == 0));
+        assert_eq!(report.chat.as_ref().unwrap().conversations, 40);
+        assert_eq!(
+            chat.iter()
+                .filter(|&&id| id == encoder.eos() | UNTRAINED)
+                .count(),
+            38
+        );
+        let kinds: Vec<Group> = groups.iter().map(|(g, _)| *g).collect();
+        assert_eq!(kinds, [Group::Code, Group::Chat]);
+        assert!(
+            held[groups[0].1.clone()]
+                .iter()
+                .all(|id| id & UNTRAINED == 0)
+        );
+        assert!(
+            held[groups[1].1.clone()]
+                .iter()
+                .any(|id| id & UNTRAINED != 0)
+        );
+
+        // Four sequences in five are conversations, however few there are.
+        let manifest = Manifest::parse(
+            r#"{"init": "m.gguf", "conversations": ["c"],
+                "repositories": [{"url": "u", "license": "MIT"}],
+                "mixture": {"code": 0.2, "conversations": 0.8}}"#,
+        )
+        .unwrap();
+        let (_, lines) = mix(&parts, &manifest, dir.path()).unwrap();
+        assert!(lines[0].starts_with("code: 20.0%"), "{lines:?}");
+        assert!(lines[1].starts_with("conversations: 80.0%"), "{lines:?}");
     }
 
     /// A file that differs in its version alone is left out, and the run can
@@ -1345,14 +1583,14 @@ mod tests {
         let out = Streams::of(dir.path());
         let copies = || std::fs::read_to_string(&out.copies).unwrap();
 
-        let report = pack(&files, &encoder, &out, NEAR, &|_| {}).unwrap();
+        let report = pack(&files, &encoder, &out, NEAR, None, &|_| {}).unwrap();
         assert_eq!((report.documents, report.near_duplicates), (300, 200));
         assert_eq!(copies().lines().count(), 201);
         assert!(out.open().unwrap().2.tokens.is_some());
         assert_eq!(out.stale(NEAR), None);
         assert!(out.stale(1.0).unwrap().contains("near_duplicates"));
 
-        let report = pack(&files, &encoder, &out, 1.0, &|_| {}).unwrap();
+        let report = pack(&files, &encoder, &out, 1.0, None, &|_| {}).unwrap();
         assert_eq!((report.documents, report.near_duplicates), (500, 0));
         let held = out.open().unwrap().2.tokens.unwrap();
         // Each file starts with its own number, between a w and an x.

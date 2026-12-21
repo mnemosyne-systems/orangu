@@ -194,9 +194,9 @@ outcome than a parse failure.
 
 | Field | Default | Meaning |
 |:---|:---|:---|
-| `init` | *(none)* | A model file to start from instead of random weights; see [Starting from a model](#starting-from-a-model) |
+| `init` | *(none)* | A model file to start from instead of random weights: `qwen4exp` or `qwen35moe`, or with `lora` `llama`, `qwen2`, `qwen3` and `qwen3moe`; see [Starting from a model](#starting-from-a-model) |
 | `lora` | *(none)* | Train low-rank adapters on the `init` model instead of its weights, written as a `peft` directory too: `{"rank": 16, "alpha": 32}`. See [LoRA](#lora) |
-| `conversations` | *(none)* | JSONL files of conversations to train on instead of repositories, learning only what the assistant says; needs `init`. See [Training on conversations](#training-on-conversations) |
+| `conversations` | *(none)* | JSONL files of conversations to train on, alone or beside the repositories, learning only what the assistant says; needs `init`. See [Training on conversations](#training-on-conversations) |
 | `architecture` | `qwen4exp` | `qwen4exp` or `qwen35moe`; see [Sizes](#sizes) |
 | `training_size` | `1b` | `tiny`, `smoke`, `1b`, or any size by its name, such as `35B-A4B`, for either architecture; see [Any size, by its name](#any-size-by-its-name) |
 | `moe` | *(per size)* | The mixture of experts, where it differs from the size's own; see [Mixture of experts](#mixture-of-experts) |
@@ -269,7 +269,9 @@ anything: a new epoch starts, and the run says so.
 **One percent of every source is held back for validation** and never trained
 on: of each repository, of its PDFs, and of the Wikipedia slice. Short files are
 held back whole; a long one, such as a PDF or a Wikipedia shard, gives its
-end. A source of less than about 50,000 tokens gives nothing, and a file
+end. A source of less than about 50,000 tokens is too small to give a piece on
+its own; such sources are taken together, as one source, and give their
+pieces from whichever of them the turn falls on. A file
 that shares much of its text with another is never chosen: having trained on
 the other, the model would be measured on what it remembers. The choice
 does not depend on `seed`, so runs that differ only in it are measured on the
@@ -294,7 +296,7 @@ of the corpus.
 | `wikipedia` | *(absent)* | English (or another language's) Wikipedia, as prose to train on beside the code |
 | `jobs` | `4` | Repositories cloned at once |
 | `near_duplicates` | `0.8` | How alike two files are from which only one is trained on, from `0.7` to `1`; see [Copies](#copies) |
-| `mixture` | *(by size)* | The share of the training that is `code`, `prose` and `pdf`; see [Weights and the mixture](#weights-and-the-mixture) |
+| `mixture` | *(by size)* | The share of the training that is `code`, `prose`, `pdf` and `conversations`; see [Weights and the mixture](#weights-and-the-mixture) |
 | `max_file_size` | `1048576` | Largest corpus file read, in bytes |
 | `tokenizer_sample` | `268435456` | Bytes of corpus text the tokenizer is trained on |
 | `offline` | `false` | Use the corpus already in the work directory; clone nothing |
@@ -324,7 +326,7 @@ one. A shard of Wikipedia is compared as one file, not by its articles.
 
 Without either field, every token of the corpus is trained on equally often.
 `weight` on a repository changes how often its text is read, and `mixture` says
-how much of the training is code, prose and PDFs:
+how much of the training is code, prose, PDFs and conversations:
 
 ```yaml
 mixture:
@@ -748,12 +750,16 @@ Architectures converted:
 | `Mistral3ForConditionalGeneration`, `Ministral3ForCausalLM` | `mistral3` |
 | `GraniteForCausalLM` | `granite` |
 | `Qwen2ForCausalLM` | `qwen2` |
+| `Qwen2VLForConditionalGeneration`, `Qwen2_5_VLForConditionalGeneration` | `qwen2vl` |
 | `Qwen3ForCausalLM` | `qwen3` |
+| `Qwen3VLForConditionalGeneration` | `qwen3vl` |
 | `Qwen3MoeForCausalLM` | `qwen3moe` |
 | `Phi3ForCausalLM` | `phi3` |
-| `Gemma2ForCausalLM` | `gemma2` |
+| `GemmaForCausalLM` | `gemma` |
 | `Gemma3ForConditionalGeneration`, `Gemma3ForCausalLM` | `gemma3` |
+| `Gemma3TextModel` | `gemma-embedding` |
 | `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` | `gemma4` |
+| `EmbeddingGemma2Model` | `gemma-embedding2` |
 | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | `qwen35` |
 | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` | `qwen35moe` |
 | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | `qwen4exp` |
@@ -766,19 +772,36 @@ Architectures converted:
 | `GlmMoeDsaForCausalLM` | `glm-dsa` |
 | `Glm5NextForConditionalGeneration` | `glm5-next` |
 | `MistralLarge4ForConditionalGeneration` | `mistral-large4` |
+| `NemotronHForCausalLM` | `nemotron_h`, `nemotron_h_moe` |
+| `NemoChonk` | `nemochonk` |
+| `FlintForCausalLM` | `flint` |
+| `MuseGlimmerForConditionalGeneration` | `muse-glimmer` |
+| `MuseSparkForConditionalGeneration` | `muse-spark` |
+| `InklingForConditionalGeneration` | `inkling` |
+| `Inkling2ForConditionalGeneration` | `inkling2` |
+| `Inkling2LoopForConditionalGeneration` | `inkling2_loop` |
 | `WhisperForConditionalGeneration` | `whisper` |
 
-Any other is refused by name. So is a checkpoint tensor the
+Any other is refused by name, and Gemma 2 because `orangu-server` does not cap
+attention logits as it needs. So is a checkpoint tensor the
 converter has no place for, rather than being left out of a file that
 would then load and answer wrong.
 
-The exception is a vision tower: it is a file of its own, so the conversion
-leaves it out. The draft heads of DeepSeek V4 and V4.1 and of Qwen3-Next
-(`mtp.*`) and the draft model of Mistral Large 4 (`mtp_dspark.*`) are left out
-as well.
+The exception is a vision or audio tower: it is a file of its own, so the
+conversion leaves it out. The draft heads of DeepSeek V4 and V4.1, of
+Qwen3-Next, of Inkling and Inkling 2 (`mtp.*`) and the draft model of Mistral
+Large 4 (`mtp_dspark.*`) are left out as well.
 
 Mistral Large 4's settings are read from its `params.json`, which goes with the
-names its weights have.
+names its weights have. NemoChonk's checkpoint has only a `params.json`, which
+names no class, and is known by what is in it. Its tokenizer is read from
+`tekken.json`.
+
+EmbeddingGemma's last two projections are in directories of their own,
+`2_Dense` and `3_Dense`, which belong beside its `config.json`.
+
+Inkling 2's `NVFP4` experts are kept as MiniMax-M3's are. Its `MXFP8` ones are
+read and written in the planned format.
 
 DeepSeek V4, V4.1 and Kimi K3 are published without a chat template, so the
 file has none. `--override-kv tokenizer.chat_template=str:TEMPLATE` writes one.
@@ -872,25 +895,34 @@ needs its size in free space. Quantizing the file again leaves the keys out.
 `--kl`, `--perplexity`, `-q auto` and `--calibration` read models on the card
 `orangu-server` would choose, or on the CPU when there is none. Each prints where
 it reads. A
-model is read on the card when its weights fit the card's free memory, and on
-the CPU otherwise. A mixture's routed experts stay in the computer's memory and do
-not count. For `--kl` the candidate is placed first. When the source does not fit
+model is read on the best card when its weights fit the card's free memory. When
+they fit no one card but do fit the cards together, the layers are spread over
+them, the best card filled first, and the next ones after it. Otherwise the model
+is read on the CPU. A mixture's routed experts stay in the computer's memory and do
+not count. The cards are Vulkan's (Metal's on a Mac); a machine without either
+uses CUDA, then ROCm, as `orangu-server` does. For `--kl` the candidate is placed first. When the source does not fit
 beside it, the source is read on the CPU at the same time; the figures then
 include the difference between the two devices. `--device cpu` leaves it out.
 
 | `--device` | Where |
 |:---|:---|
-| `auto` | The best card, else the CPU; the default |
+| `auto` | The best card, or the cards together, else the CPU; the default |
 | `cpu` | The CPU |
-| a number or a part of a name | That card |
+| a number or a part of a name | That card, alone |
+| `cuda`, `cuda:N` or `cuda:NAME` | A CUDA card: the best, or that one |
+| `rocm`, `rocm:N` or `rocm:NAME` | A ROCm card, in a build with the `rocm` feature |
+
+A CUDA or ROCm card runs the matrix products, and the CPU the rest of the model.
+Models are spread over Vulkan's cards only.
 
 **Compare numbers from the same device only.** A card and a CPU multiply the
 same weights with different kernels, which round differently, and by different
 amounts for each weight format. A format can measure closer to its source on
 one than on the other. `cpu` gives the same bits on every machine with the same
 kind of CPU; use it where a result has to be repeated exactly. An importance
-matrix differs little between the two: both count the same rows, and the sums
-differ by the rounding alone.
+matrix differs little between them: every device counts the same rows, and the
+sums differ by the rounding alone. CUDA and ROCm count them on the CPU, from the
+inputs they are sent.
 
 On a channel, every node reads on its own best device, or on its CPU when the
 run asks for `cpu`.
@@ -1162,7 +1194,11 @@ learning_rate: 2e-5
 
 The file has to be `qwen4exp` or `qwen35moe` and hold every tensor its
 metadata says the model has, at the shapes it says; any other file is refused,
-naming what it lacks or what does not fit. Its weights are read at whatever
+naming what it lacks or what does not fit. A `llama`, `qwen2`, `qwen3` or
+`qwen3moe` file is taken too, for a [LoRA](#lora) only: its weights are not
+trained here, and a run from one without `lora` is refused. Mixtures of these
+whose experts are weighed in another way than the softmax of the chosen ones
+are refused as well. Its weights are read at whatever
 type they are stored in. `F32` starts from exactly what was written; `BF16` or a
 quantized type starts from what `orangu-server` would serve of it.
 
@@ -1201,10 +1237,33 @@ after each reply. A conversation without an assistant turn, or one whose
 template renders an earlier turn differently once more follows it, is left out,
 and the run says how many were and why the first was.
 
-Conversations take the place of the corpus, so `repositories` and `wikipedia`
-are left out. One conversation in twenty is held back for validation, and its
-loss too is taken on the assistant's turns only. Changing the files or the
-template packs them again.
+One conversation in twenty is held back for validation, and its loss too is
+taken on the assistant's turns only. Changing the files or the template packs
+them again.
+
+A model trained on conversations alone can forget what it knew. With
+`repositories` or `wikipedia` beside them, that text is read again during the
+run, packed with the `init` file's tokenizer and learned in full, while the
+conversations keep their marks. `mixture` says how much of each:
+
+```yaml
+init: /srv/models/base-tiny-F32.gguf
+conversations:
+  - /srv/data/chat.jsonl
+repositories:
+  - url: https://github.com/owner/repo
+    license: MIT
+mixture:
+  conversations: 0.8
+  code: 0.2
+```
+
+The validation loss is then printed for the conversations and the corpus
+apart:
+
+```
+  validation loss <all> (code <loss>, conversations <loss>)
+```
 
 ### LoRA
 
@@ -1223,8 +1282,8 @@ learning_rate: 2e-3
 
 The pairs are on attention's projections, the delta rule's
 (`in_proj_qkv`, `in_proj_z`, `out_proj`), every expert's, routed and
-shared, and the output head (`lm_head`); the multi-token-prediction block is
-not adapted. The output head is what learns to write tokens the model has not
+shared, or the feed-forward's, and the output head (`lm_head`) where it is not
+the token embedding; the multi-token-prediction block is not adapted. The output head is what learns to write tokens the model has not
 written before, such as a chat template's. Each projection is
 used as `W + (alpha / rank) · B · A`, where `A` starts random and `B` at zero,
 so the model starts as the file has it. Only the pairs are stepped, and
@@ -1236,10 +1295,23 @@ the pairs themselves as a `peft` directory beside it, named after it with
 is what `orangu-server`'s `text_lora` reads onto the `init` model; see the
 server's [own fine-tune](46-server.md#your-own-fine-tune-text_lora).
 
-The optimizer's state is the pairs' alone, so a run takes about half the
-memory per parameter that training the whole model does: the weights and
-their gradient. A LoRA run keeps no checkpoint and cannot be resumed;
-`resume` with `lora` is refused.
+The `init` file can have any type, quantized ones included. Its weights are
+read from the file as they are needed, in the type it has them in, and are
+never written: what a run holds in memory is the pairs with their gradient and
+moments, the small tensors, and what the activation cache keeps. The file's own
+pages are the system's to keep or drop, so a run is fastest when the file fits
+in memory beside the rest.
+
+A checkpoint holds the pairs, their moments and the place in the data.
+`resume` continues from it, beside the same `init` file and with the same
+`lora` settings.
+
+The merged model of a `llama`, `qwen2`, `qwen3` or `qwen3moe` file keeps that
+file's own metadata.
+
+The merged model is written in the format the run asks for, so beside a quantized
+`init` file its weights are rounded once more. The server does the same when it
+merges the pairs itself.
 
 ### Smaller state
 
@@ -1935,9 +2007,12 @@ What travels is coded where both sides can, and arrives with the same bits:
 | `off` or `0` | the values | the values |
 
 With a node that codes, the top keeps a copy of the last step's parameters:
-4 bytes a parameter more memory. Coding the change takes the top's cores
-before the step's own sequences start, so it pays on a slow link, and on a
-fast one `auto` sends the values.
+4 bytes a parameter more memory. The change is coded beside the step, a piece
+at a time and in order: each piece is sent as soon as it is coded, while the
+next is coded, and the top's own sequences start at once. A byte of the change
+costs the slower of coding it and sending and decoding it, and `auto` sends the
+change where that is less than sending the value: on a slow link the change,
+on a fast one the values.
 
 Every step, the top prints `train:` lines on standard error: the time the
 parameters took to reach each node and the rate, each sequence a node ran

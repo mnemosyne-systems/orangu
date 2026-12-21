@@ -363,10 +363,19 @@ fn library() -> bool {
 /// `y[t, n] = x[t, k] . w[n, k]` — the row-major weight layout a GGUF
 /// matrix already has, so no transpose is ever materialized.
 pub fn matmul(y: &mut [f32], x: &[f32], w: &[f32], t: usize, k: usize, n: usize) {
+    matmul_of(y, x, w, t, k, n, true)
+}
+
+/// [`matmul`] with a `w` that is not a lasting weight: no device is given it.
+pub fn matmul_here(y: &mut [f32], x: &[f32], w: &[f32], t: usize, k: usize, n: usize) {
+    matmul_of(y, x, w, t, k, n, false)
+}
+
+fn matmul_of(y: &mut [f32], x: &[f32], w: &[f32], t: usize, k: usize, n: usize, lasting: bool) {
     debug_assert_eq!(y.len(), t * n);
     debug_assert_eq!(x.len(), t * k);
     debug_assert_eq!(w.len(), n * k);
-    if let Some(card) = accel::for_product(t, n, k) {
+    if let Some(card) = accel::for_product(t, n, k).filter(|_| lasting) {
         let x = gemm::View {
             data: x,
             row: k,
@@ -380,8 +389,9 @@ pub fn matmul(y: &mut [f32], x: &[f32], w: &[f32], t: usize, k: usize, n: usize)
         card.gemm(y, x, w, t, n, k, false, true);
         return;
     }
-    let _timer = match npu::for_product(t, n, k) {
-        npu::Choice::Npu(device) => {
+    let _timer = match lasting.then(|| npu::for_product(t, n, k)) {
+        None => None,
+        Some(npu::Choice::Npu(device)) => {
             let x = gemm::View {
                 data: x,
                 row: k,
@@ -397,7 +407,7 @@ pub fn matmul(y: &mut [f32], x: &[f32], w: &[f32], t: usize, k: usize, n: usize)
             }
             None
         }
-        npu::Choice::Cpu(timer) => timer,
+        Some(npu::Choice::Cpu(timer)) => timer,
     };
     if library() {
         let x = gemm::View {
@@ -933,10 +943,35 @@ fn slab_rows(k: usize) -> usize {
 /// kernels have always used the fused form; this is the backward catching
 /// up with them.
 pub(crate) fn matmul_add_dx(dx: &mut [f32], dy: &[f32], w: &[f32], t: usize, k: usize, n: usize) {
+    matmul_add_dx_of(dx, dy, w, t, k, n, true)
+}
+
+/// [`matmul_add_dx`] with a `w` that is not a lasting weight: no device is
+/// given it.
+pub(crate) fn matmul_add_dx_here(
+    dx: &mut [f32],
+    dy: &[f32],
+    w: &[f32],
+    t: usize,
+    k: usize,
+    n: usize,
+) {
+    matmul_add_dx_of(dx, dy, w, t, k, n, false)
+}
+
+fn matmul_add_dx_of(
+    dx: &mut [f32],
+    dy: &[f32],
+    w: &[f32],
+    t: usize,
+    k: usize,
+    n: usize,
+    lasting: bool,
+) {
     debug_assert_eq!(dx.len(), t * k);
     debug_assert_eq!(dy.len(), t * n);
     debug_assert_eq!(w.len(), n * k);
-    if let Some(card) = accel::for_product(t, k, n) {
+    if let Some(card) = accel::for_product(t, k, n).filter(|_| lasting) {
         let dy = gemm::View {
             data: dy,
             row: n,
@@ -950,8 +985,9 @@ pub(crate) fn matmul_add_dx(dx: &mut [f32], dy: &[f32], w: &[f32], t: usize, k: 
         card.gemm(dx, dy, w, t, k, n, true, true);
         return;
     }
-    let _timer = match npu::for_product(t, k, n) {
-        npu::Choice::Npu(device) => {
+    let _timer = match lasting.then(|| npu::for_product(t, k, n)) {
+        None => None,
+        Some(npu::Choice::Npu(device)) => {
             let dy = gemm::View {
                 data: dy,
                 row: n,
@@ -967,7 +1003,7 @@ pub(crate) fn matmul_add_dx(dx: &mut [f32], dy: &[f32], w: &[f32], t: usize, k: 
             }
             None
         }
-        npu::Choice::Cpu(timer) => timer,
+        Some(npu::Choice::Cpu(timer)) => timer,
     };
     if library() {
         let dy = gemm::View {

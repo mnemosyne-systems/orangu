@@ -57,9 +57,10 @@
 //! its own `q`/`k` projections — that scores whole blocks of
 //! `attention.compress_ratios[layer]` (4) consecutive cached positions,
 //! each represented by its members' mean key, and lets the real attention
-//! see only the best `attention.indexer.top_k` of them plus the always
-//! visible incomplete tail. Below `top_k + ratio - 1` cached positions the
-//! result is exactly dense attention, which is what short contexts get.
+//! see only the best blocks, `attention.indexer.top_k` positions of them,
+//! plus the always visible incomplete tail. With no more complete blocks than
+//! that the result is exactly dense attention, which is what short contexts
+//! get.
 //!
 //! ## Per-layer embeddings (PLE)
 //!
@@ -368,43 +369,30 @@ pub(super) fn ple_gate(score: f32) -> f32 {
     tensor::sigmoid(score.signum() * score.abs().max(1e-6).sqrt())
 }
 
-/// Which of a query's `visible` cached positions it attends, ascending.
+/// Which of a query's `visible` cached positions it attends, ascending: every
+/// member of the `budget` best blocks, and the incomplete tail.
 ///
 /// `block_scores[b]` scores the block covering the `ratio` positions
-/// starting at `b * ratio`; the positions past the last complete block are
-/// the incomplete tail, which is always attended. `width` is the budget —
-/// `indexer.top_k + ratio - 1`, a whole budget of blocks plus room for that
-/// tail.
-///
-/// Every member of a block carries its block's score, rather than the
-/// blocks being ranked and then expanded, because the budget is a whole
-/// number of blocks and the members tie — so the cut lands on a block
-/// boundary either way, and this is the arithmetic upstream's graph does.
-/// Ties break towards the earlier position ([`super::top_k_indices`] keeps
-/// input order), which is the one place a deterministic choice is made
-/// where upstream's `ggml_top_k` leaves it open.
+/// starting at `b * ratio`. The positions past the last complete block are
+/// the tail, which is always attended and costs none of the budget. Ties go to
+/// the earlier block ([`super::top_k_indices`] keeps input order).
 fn select_positions(
     block_scores: &[f32],
     visible: usize,
     ratio: usize,
-    width: usize,
+    budget: usize,
 ) -> Vec<usize> {
-    if visible <= width {
+    let complete = visible / ratio;
+    if complete <= budget {
         return (0..visible).collect();
     }
-    let tail_start = visible / ratio * ratio;
-    let scores: Vec<f32> = (0..visible)
-        .map(|j| {
-            if j >= tail_start {
-                f32::INFINITY
-            } else {
-                block_scores[j / ratio]
-            }
-        })
-        .collect();
-    let mut chosen = super::top_k_indices(&scores, width);
-    chosen.sort_unstable();
-    chosen
+    let mut blocks = super::top_k_indices(&block_scores[..complete], budget);
+    blocks.sort_unstable();
+    blocks
+        .into_iter()
+        .flat_map(|b| b * ratio..(b + 1) * ratio)
+        .chain(complete * ratio..visible)
+        .collect()
 }
 
 impl NgramHash {
@@ -955,12 +943,12 @@ impl Qwen4ExpModel {
         }
 
         let n_pos = start_pos + n_tokens;
-        // The widest key set the layer will ever gather. Below it the top-k
-        // is every visible position, and the mask it would produce is the
-        // causal mask the attention applies anyway — so the batch skips the
-        // indexer outright and takes the dense (GPU-capable) path.
-        let width = self.indexer_top_k + ratio - 1;
-        if n_pos <= width {
+        // The budget is a whole number of blocks. Up to that many, the
+        // selection is every visible position, and the mask it would produce
+        // is the causal mask the attention applies anyway — so the batch
+        // skips the indexer outright and takes the dense (GPU-capable) path.
+        let budget = self.indexer_top_k / ratio;
+        if n_pos / ratio <= budget {
             return None;
         }
 
@@ -1001,12 +989,10 @@ impl Qwen4ExpModel {
                 .map(|t| {
                     let pos = start_pos + t;
                     let visible = pos + 1;
-                    if visible <= width {
+                    let scored = visible / ratio;
+                    if scored <= budget {
                         return (0..visible).collect();
                     }
-                    // The incomplete block at the end is always attended,
-                    // which is what lands the cut on a block boundary.
-                    let scored = visible / ratio;
                     let q_t = &queries[t * n_head * dim..(t + 1) * n_head * dim];
                     // Parallel over blocks, not just over tokens: a decode
                     // step is one token and thousands of blocks.
@@ -1019,7 +1005,7 @@ impl Qwen4ExpModel {
                                 .sum()
                         })
                         .collect();
-                    select_positions(&block_scores, visible, ratio, width)
+                    select_positions(&block_scores, visible, ratio, budget)
                 })
                 .collect(),
         )
@@ -1968,22 +1954,24 @@ mod tests {
     /// this is the contract that lets `indexer_selection` return `None`.
     #[test]
     fn a_short_context_selects_every_visible_position() {
-        assert_eq!(select_positions(&[], 5, 4, 8), vec![0, 1, 2, 3, 4]);
+        assert_eq!(select_positions(&[0.0], 5, 4, 2), vec![0, 1, 2, 3, 4]);
         assert_eq!(
-            select_positions(&[1.0, 2.0], 8, 4, 8),
+            select_positions(&[1.0, 2.0], 8, 4, 2),
             (0..8).collect::<Vec<_>>()
         );
     }
 
     /// The incomplete tail is always attended, whatever the blocks score,
-    /// and the rest of the budget goes to whole high-scoring blocks.
+    /// and the budget goes to whole high-scoring blocks, however short the
+    /// tail is.
     #[test]
     fn the_tail_is_always_attended_and_the_budget_buys_whole_blocks() {
         // 14 visible positions, blocks of 4: blocks 0..3 are complete
-        // (positions 0-11), positions 12-13 are the tail. A budget of 6
-        // buys the tail plus one block.
-        let chosen = select_positions(&[0.5, 9.0, 0.25, 1.0], 14, 4, 6);
+        // (positions 0-11), positions 12-13 are the tail.
+        let chosen = select_positions(&[0.5, 9.0, 0.25, 1.0], 14, 4, 1);
         assert_eq!(chosen, vec![4, 5, 6, 7, 12, 13]);
+        let chosen = select_positions(&[0.5, 9.0, 0.25, 1.0], 16, 4, 2);
+        assert_eq!(chosen, vec![4, 5, 6, 7, 12, 13, 14, 15]);
     }
 
     /// Ties between equally-scoring blocks resolve towards the earlier
@@ -1991,7 +1979,7 @@ mod tests {
     /// depending on how a sort happened to order equal keys.
     #[test]
     fn equal_block_scores_break_towards_the_earlier_position() {
-        let chosen = select_positions(&[1.0, 1.0, 1.0], 13, 4, 5);
+        let chosen = select_positions(&[1.0, 1.0, 1.0], 13, 4, 1);
         assert_eq!(chosen, vec![0, 1, 2, 3, 12]);
     }
 

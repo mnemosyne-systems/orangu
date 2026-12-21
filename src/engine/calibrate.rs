@@ -151,12 +151,12 @@ impl Measurer {
     pub fn open(
         model_path: &Path,
         chunk: usize,
-        place: impl FnOnce(&LoadedModel) -> Result<Arc<dyn Backend>>,
+        place: impl FnOnce(&mut LoadedModel) -> Result<Arc<dyn Backend>>,
     ) -> Result<Self> {
-        let loaded = LoadedModel::open(model_path)
+        let mut loaded = LoadedModel::open(model_path)
             .with_context(|| format!("loading {}", model_path.display()))?;
         importance::enable(&loaded);
-        let backend = place(&loaded)?;
+        let backend = place(&mut loaded)?;
         let model = crate::engine::build::model(&loaded, &backend)?;
         // Whatever an earlier model of this process left is not this one's.
         importance::take();
@@ -207,7 +207,7 @@ fn measure(
         let _recording = Recording::start();
         model.forward(&mut cache, part, 0, 0)
     };
-    if let Some(card) = backend.as_wgpu() {
+    for card in backend.cards() {
         card.take_importance();
     }
     let stats = importance::take();

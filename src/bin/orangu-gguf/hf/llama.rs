@@ -14,7 +14,8 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! The dense llama family: `llama` (Llama, Mistral, SmolLM), `granite`,
-//! `mistral3` (Ministral 3), `qwen2` and `qwen3`.
+//! `mistral3` (Ministral 3), `qwen2` and `qwen3`, and the language models of
+//! Qwen2-VL and Qwen2.5-VL (`qwen2vl`) and Qwen3-VL (`qwen3vl`).
 //!
 //! One block shape — RMSNorm, grouped-query attention with rotary
 //! positions, a SwiGLU feed-forward — with four differences that matter
@@ -29,8 +30,12 @@
 //! on its queries that grows with position; it ships with a vision tower,
 //! so its settings are in `text_config` and its tensors under
 //! `language_model.`, and the tower is left to a projector file.
+//!
+//! `qwen2vl` and `qwen3vl` are `qwen2` and `qwen3` whose positions have a part
+//! for time, height and width; for text the three are the same, and the file
+//! carries how a head is divided among them.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use orangu::gguf::GgufValue;
 use orangu::safetensors::SafeTensorsSet;
 use serde_json::Value;
@@ -46,6 +51,8 @@ fn architecture(hf: &str) -> Option<&'static str> {
         "Qwen2ForCausalLM" => "qwen2",
         "Qwen3ForCausalLM" => "qwen3",
         "Qwen3MoeForCausalLM" => "qwen3moe",
+        "Qwen2VLForConditionalGeneration" | "Qwen2_5_VLForConditionalGeneration" => "qwen2vl",
+        "Qwen3VLForConditionalGeneration" => "qwen3vl",
         "GraniteForCausalLM" => "granite",
         "Mistral3ForConditionalGeneration" | "Ministral3ForCausalLM" => "mistral3",
         _ => return None,
@@ -144,10 +151,41 @@ pub fn experts(
     Ok(out)
 }
 
+/// What Llama 3.1 divides each rotation frequency by, for heads of `head_dim`:
+/// `factor` for wavelengths past `original / low`, nothing for those under
+/// `original / high`, and a blend of the two between.
+fn llama3_divisors(
+    theta: f64,
+    head_dim: usize,
+    factor: f64,
+    low: f64,
+    high: f64,
+    original: f64,
+) -> Vec<f32> {
+    (0..head_dim / 2)
+        .map(|i| {
+            let frequency = theta.powf(-2.0 * i as f64 / head_dim as f64);
+            let turns = original * frequency / std::f64::consts::TAU;
+            let divisor = if turns > high {
+                1.0
+            } else if turns < low {
+                factor
+            } else {
+                let share = (turns - low) / (high - low);
+                1.0 / ((1.0 - share) / factor + share)
+            };
+            divisor as f32
+        })
+        .collect()
+}
+
 pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option<Conversion>> {
     let Some(arch) = architecture(hf) else {
         return Ok(None);
     };
+    let deepstack = config["vision_config"]["deepstack_visual_indexes"]
+        .as_array()
+        .map(Vec::len);
     // A checkpoint with vision keeps its language model's settings in
     // `text_config` and its tensors under a prefix of their own.
     let config = config
@@ -206,8 +244,9 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         .unwrap_or("");
     let factor = scaling["factor"].as_f64();
     let f = |v: f64| GgufValue::F32(v as f32);
+    let mut rope_divisors = None;
     match (kind, factor) {
-        ("" | "default", _) => {}
+        ("" | "default" | "mrope", _) => {}
         ("linear", Some(factor)) => {
             metadata.push((key("rope.scaling.type"), GgufValue::String("linear".into())));
             metadata.push((key("rope.scaling.factor"), f(factor)));
@@ -247,6 +286,28 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
                 }
             }
         }
+        // Llama 3.1's: a divisor for each frequency, as a tensor.
+        ("llama3", Some(factor)) if arch == "llama" => {
+            let theta = find(rope, &["rope_theta"]).and_then(Value::as_f64);
+            let get = |k: &str| {
+                scaling[k]
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("rope scaling has no {k}"))
+            };
+            let values = llama3_divisors(
+                theta.unwrap_or(10_000.0),
+                head_dim.unwrap_or(embed / heads),
+                factor,
+                get("low_freq_factor")?,
+                get("high_freq_factor")?,
+                get("original_max_position_embeddings")?,
+            );
+            let shape = vec![values.len()];
+            rope_divisors = Some(Mapped::new(
+                "rope_freqs.weight",
+                Source::Values { values, shape },
+            ));
+        }
         (other, _) => bail!("rope scaling {other:?} is not converted yet"),
     }
     if let Some(theta) = find(rope, &["rope_theta"]).and_then(Value::as_f64) {
@@ -261,6 +322,22 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
     if let Some(dim) = head_dim {
         metadata.push((key("attention.key_length"), GgufValue::U32(dim as u32)));
         metadata.push((key("attention.value_length"), GgufValue::U32(dim as u32)));
+    }
+    // Of each head, how many frequencies turn with time, height and width.
+    if let Some(sections) = scaling["mrope_section"].as_array() {
+        let mut sections: Vec<GgufValue> = sections
+            .iter()
+            .map(|v| GgufValue::I32(v.as_i64().unwrap_or(0) as i32))
+            .collect();
+        sections.resize(4, GgufValue::I32(0));
+        metadata.push((key("rope.dimension_sections"), GgufValue::Array(sections)));
+    } else if matches!(arch, "qwen2vl" | "qwen3vl") {
+        bail!("{hf} without mrope_section is not converted");
+    }
+    // How many early layers the vision tower also feeds.
+    if arch == "qwen3vl" {
+        let layers = deepstack.unwrap_or(0) as u32;
+        metadata.push((key("n_deepstack_layers"), GgufValue::U32(layers)));
     }
     if let Some(experts) = find_usize(config, &["num_experts", "num_local_experts"]) {
         metadata.push((key("expert_count"), GgufValue::U32(experts as u32)));
@@ -291,7 +368,7 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
         }
     }
 
-    let mut tensors = Vec::new();
+    let mut tensors = Vec::from_iter(rope_divisors);
     // Checkpoint tensors read for nothing, on purpose.
     let mut skipped: Vec<String> = Vec::new();
     let take = |tensors: &mut Vec<Mapped>, source: &str, name: String, transform| {
@@ -357,6 +434,8 @@ pub fn plan(hf: &str, config: &Value, weights: &SafeTensorsSet) -> Result<Option
             "multi_modal_projector.",
             "model.vision_tower.",
             "model.multi_modal_projector.",
+            "visual.",
+            "model.visual.",
         ]
         .iter()
         .any(|p| name.starts_with(p))

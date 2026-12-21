@@ -26,6 +26,7 @@
 //! deterministic and spread evenly over the rows, so every expert of a
 //! stacked tensor is in it and the same inputs give the same table.
 
+use anyhow::Result;
 use orangu::quantize::{self as q, block_size};
 use rayon::prelude::*;
 
@@ -114,19 +115,20 @@ fn row_weights(
     })
 }
 
-/// Per row of `rows`: the weighted squared error of encoding it at
-/// `ggml_type`, and its weighted energy.
+/// Per row of `rows`, which `values` holds one after the other: the
+/// weighted squared error of encoding it at `ggml_type`, and its weighted
+/// energy. The tensor has `total_rows`.
 fn row_terms(
     ggml_type: u32,
     values: &[f32],
     ncols: usize,
     importance: Option<&[f32]>,
+    total_rows: usize,
     rows: &[usize],
 ) -> Vec<(f64, f64)> {
-    let total_rows = values.len() / ncols.max(1);
     rows.par_iter()
-        .map(|&r| {
-            let row = &values[r * ncols..(r + 1) * ncols];
+        .zip(values.par_chunks(ncols.max(1)))
+        .map(|(&r, row)| {
             let weights = row_weights(importance, total_rows, ncols, r);
             let bytes = match weights {
                 Some(w) => q::encode_weighted(ggml_type, row, ncols, w),
@@ -161,6 +163,7 @@ fn ratio(error: f64, energy: f64) -> f64 {
 /// measured on every row of `rows`. `importance` holds one weight per
 /// column, per expert for a stacked tensor whose rows split evenly between
 /// its experts; without one every column counts the same.
+#[cfg(test)]
 pub fn relative_error(
     ggml_type: u32,
     values: &[f32],
@@ -169,7 +172,13 @@ pub fn relative_error(
     rows: &[usize],
 ) -> f64 {
     // Summed in row order: the same table whatever the threads did.
-    let (error, energy) = row_terms(ggml_type, values, ncols, importance, rows)
+    let held: Vec<f32> = rows
+        .iter()
+        .flat_map(|&r| &values[r * ncols..(r + 1) * ncols])
+        .copied()
+        .collect();
+    let total = values.len() / ncols.max(1);
+    let (error, energy) = row_terms(ggml_type, &held, ncols, importance, total, rows)
         .iter()
         .fold((0.0, 0.0), |(a, b), &(e, s)| (a + e, b + s));
     ratio(error, energy)
@@ -195,7 +204,64 @@ fn row_proxy(row: &[f32], weights: Option<&[f32]>) -> (f64, f64) {
     (proxy, energy)
 }
 
-/// [`Cost::error`] over a whole tensor, encoding at most `budget` rows.
+/// A tensor's rows, read a run at a time.
+pub trait Rows {
+    /// Rows `first..first + count`, valid until the next read.
+    fn read(&mut self, first: usize, count: usize) -> Result<&[f32]>;
+}
+
+/// A tensor of `rows` rows encoded at `ggml_type`, fitted to `importance`
+/// and read `slab` values at a time: the bytes of encoding it whole.
+pub fn encode(
+    source: &mut dyn Rows,
+    ggml_type: u32,
+    rows: usize,
+    ncols: usize,
+    importance: Option<&[f32]>,
+    slab: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(q::row_bytes(ggml_type, ncols) * rows);
+    let step = (slab / ncols.max(1)).max(1);
+    for first in (0..rows).step_by(step) {
+        let values = source.read(first, step.min(rows - first))?;
+        out.extend(encode_rows(
+            ggml_type, values, ncols, importance, first, rows,
+        ));
+    }
+    Ok(out)
+}
+
+/// The bytes of rows `first..` of a tensor of `rows`, which `values` holds.
+pub fn encode_rows(
+    ggml_type: u32,
+    values: &[f32],
+    ncols: usize,
+    importance: Option<&[f32]>,
+    first: usize,
+    rows: usize,
+) -> Vec<u8> {
+    match importance {
+        Some(w) => q::encode_weighted_rows(ggml_type, values, ncols, w, first, rows),
+        None => q::encode(ggml_type, values, ncols),
+    }
+}
+
+/// Rows already in memory.
+#[cfg(test)]
+pub struct Held<'a> {
+    pub values: &'a [f32],
+    pub ncols: usize,
+}
+
+#[cfg(test)]
+impl Rows for Held<'_> {
+    fn read(&mut self, first: usize, count: usize) -> Result<&[f32]> {
+        Ok(&self.values[first * self.ncols..(first + count) * self.ncols])
+    }
+}
+
+/// The rows of a tensor that every type's error is measured on, and what
+/// stands for the others.
 ///
 /// A tensor's error is carried by a few rows — the ones holding its
 /// outliers — so a plain sample of rows can miss most of it. Every row is
@@ -204,6 +270,136 @@ fn row_proxy(row: &[f32], weights: Option<&[f32]>) -> (f64, f64) {
 /// rest of the budget samples the remaining rows, and their error is scaled
 /// up by how their proxies compare with the remaining rows' — a ratio that
 /// varies far less from row to row than the error does.
+///
+/// Nothing of this depends on the type measured, so the tensor is read once
+/// to rank its rows and only the chosen ones are kept.
+pub struct Sample<'a> {
+    values: Vec<f32>,
+    ncols: usize,
+    /// The tensor's rows, and which of them `values` holds, in order.
+    rows: usize,
+    heavy: Vec<usize>,
+    picked: Vec<usize>,
+    importance: Option<&'a [f32]>,
+    /// Every row's energy, and how far the picked rows' error is scaled;
+    /// `None` when every row is held.
+    estimate: Option<(f64, Option<f64>)>,
+}
+
+impl<'a> Sample<'a> {
+    /// Chooses at most `budget` of `rows` rows, reading `slab` values at a
+    /// time.
+    pub fn of(
+        source: &mut dyn Rows,
+        rows: usize,
+        ncols: usize,
+        importance: Option<&'a [f32]>,
+        budget: usize,
+        slab: usize,
+    ) -> Result<Self> {
+        if rows <= budget {
+            return Ok(Self {
+                values: source.read(0, rows)?.to_vec(),
+                ncols,
+                rows,
+                heavy: Vec::new(),
+                picked: (0..rows).collect(),
+                importance,
+                estimate: None,
+            });
+        }
+        let step = (slab / ncols.max(1)).max(1);
+        let mut proxies: Vec<(f64, f64)> = Vec::with_capacity(rows);
+        for first in (0..rows).step_by(step) {
+            let count = step.min(rows - first);
+            let values = source.read(first, count)?;
+            proxies.par_extend((0..count).into_par_iter().map(|r| {
+                row_proxy(
+                    &values[r * ncols..(r + 1) * ncols],
+                    row_weights(importance, rows, ncols, first + r),
+                )
+            }));
+        }
+        let energy: f64 = proxies.iter().map(|p| p.1).sum();
+        let mut by_proxy: Vec<usize> = (0..rows).collect();
+        by_proxy.sort_by(|&a, &b| proxies[b].0.total_cmp(&proxies[a].0).then(a.cmp(&b)));
+        let heavy = by_proxy[..budget / 4].to_vec();
+        let mut rest = by_proxy[budget / 4..].to_vec();
+        rest.sort_unstable();
+        let picked: Vec<usize> = sample_rows(rest.len(), budget - heavy.len())
+            .into_iter()
+            .map(|i| rest[i])
+            .collect();
+        let picked_proxy: f64 = picked.iter().map(|&r| proxies[r].0).sum();
+        let rest_proxy: f64 = rest.iter().map(|&r| proxies[r].0).sum();
+        // Read in the tensor's order, held in the order they are summed in.
+        let held: Vec<usize> = heavy.iter().chain(&picked).copied().collect();
+        let mut order: Vec<usize> = (0..held.len()).collect();
+        order.sort_unstable_by_key(|&at| held[at]);
+        let mut values = vec![0.0f32; held.len() * ncols];
+        for at in order {
+            values[at * ncols..(at + 1) * ncols].copy_from_slice(source.read(held[at], 1)?);
+        }
+        Ok(Self {
+            values,
+            ncols,
+            rows,
+            heavy,
+            picked,
+            importance,
+            estimate: Some((
+                energy,
+                (picked_proxy > 0.0).then_some(rest_proxy / picked_proxy),
+            )),
+        })
+    }
+
+    /// [`Cost::error`] of the tensor at `ggml_type`.
+    pub fn error(&self, ggml_type: u32) -> f64 {
+        let (heavy, picked) = self.values.split_at(self.heavy.len() * self.ncols);
+        let terms = |values: &[f32], rows: &[usize]| {
+            row_terms(
+                ggml_type,
+                values,
+                self.ncols,
+                self.importance,
+                self.rows,
+                rows,
+            )
+        };
+        let Some((energy, scale)) = self.estimate else {
+            let (error, energy) = terms(picked, &self.picked)
+                .iter()
+                .fold((0.0, 0.0), |(a, b), &(e, s)| (a + e, b + s));
+            return ratio(error, energy);
+        };
+        let error_of = |values: &[f32], rows: &[usize]| -> f64 {
+            terms(values, rows).iter().map(|t| t.0).sum()
+        };
+        let rest = scale.map_or(0.0, |scale| error_of(picked, &self.picked) * scale);
+        ratio(error_of(heavy, &self.heavy) + rest, energy)
+    }
+
+    /// `ggml_type`'s [`Cost`] to the tensor.
+    pub fn cost(&self, ggml_type: u32) -> Cost {
+        Cost {
+            ggml_type,
+            bytes: (q::row_bytes(ggml_type, self.ncols) * self.rows) as u64,
+            error: self.error(ggml_type),
+        }
+    }
+
+    /// Every candidate's [`Cost`]. Smallest type first.
+    pub fn costs(&self) -> Vec<Cost> {
+        candidates(self.ncols)
+            .into_iter()
+            .map(|t| self.cost(t))
+            .collect()
+    }
+}
+
+/// [`Sample::error`] of a tensor in memory.
+#[cfg(test)]
 pub fn estimated_error(
     ggml_type: u32,
     values: &[f32],
@@ -212,58 +408,16 @@ pub fn estimated_error(
     budget: usize,
 ) -> f64 {
     let rows = values.len() / ncols.max(1);
-    if rows <= budget {
-        let all: Vec<usize> = (0..rows).collect();
-        return relative_error(ggml_type, values, ncols, importance, &all);
-    }
-    let proxies: Vec<(f64, f64)> = (0..rows)
-        .into_par_iter()
-        .map(|r| {
-            row_proxy(
-                &values[r * ncols..(r + 1) * ncols],
-                row_weights(importance, rows, ncols, r),
-            )
-        })
-        .collect();
-    let energy: f64 = proxies.iter().map(|p| p.1).sum();
-    let mut by_proxy: Vec<usize> = (0..rows).collect();
-    by_proxy.sort_by(|&a, &b| proxies[b].0.total_cmp(&proxies[a].0).then(a.cmp(&b)));
-    let heavy = budget / 4;
-    let mut rest = by_proxy[heavy..].to_vec();
-    rest.sort_unstable();
-    let picked: Vec<usize> = sample_rows(rest.len(), budget - heavy)
-        .into_iter()
-        .map(|i| rest[i])
-        .collect();
-    let error_of = |rows: &[usize]| -> f64 {
-        row_terms(ggml_type, values, ncols, importance, rows)
-            .iter()
-            .map(|t| t.0)
-            .sum()
-    };
-    let heavy_error = error_of(&by_proxy[..heavy]);
-    let picked_proxy: f64 = picked.iter().map(|&r| proxies[r].0).sum();
-    let rest_proxy: f64 = rest.iter().map(|&r| proxies[r].0).sum();
-    let rest_error = if picked_proxy > 0.0 {
-        error_of(&picked) * rest_proxy / picked_proxy
-    } else {
-        0.0
-    };
-    ratio(heavy_error + rest_error, energy)
-}
-
-/// Every candidate's [`Cost`] to one tensor of `ncols`-long rows, encoding
-/// at most [`SAMPLE_ROWS`] of them. Smallest type first.
-pub fn costs(values: &[f32], ncols: usize, importance: Option<&[f32]>) -> Vec<Cost> {
-    let rows = values.len() / ncols.max(1);
-    candidates(ncols)
-        .into_iter()
-        .map(|ggml_type| Cost {
-            ggml_type,
-            bytes: (q::row_bytes(ggml_type, ncols) * rows) as u64,
-            error: estimated_error(ggml_type, values, ncols, importance, SAMPLE_ROWS),
-        })
-        .collect()
+    Sample::of(
+        &mut Held { values, ncols },
+        rows,
+        ncols,
+        importance,
+        budget,
+        values.len().max(1),
+    )
+    .expect("rows in memory are read")
+    .error(ggml_type)
 }
 
 #[cfg(test)]
@@ -290,7 +444,19 @@ mod tests {
     fn more_bits_lose_less() {
         let ncols = 512;
         let values = weights(64, ncols, 1);
-        let costs = costs(&values, ncols, None);
+        let costs = Sample::of(
+            &mut Held {
+                values: &values,
+                ncols,
+            },
+            64,
+            ncols,
+            None,
+            SAMPLE_ROWS,
+            1,
+        )
+        .unwrap()
+        .costs();
         let order = [
             q::GGML_TYPE_Q2_K,
             q::GGML_TYPE_Q3_K,
@@ -386,6 +552,56 @@ mod tests {
                 "{}: sampled {sampled} vs full {full}",
                 q::type_name(t)
             );
+        }
+    }
+
+    /// The rows chosen and what they measure do not depend on how much of
+    /// the tensor is read at a time.
+    #[test]
+    fn a_tensor_read_in_slabs_measures_the_same() {
+        let (rows, ncols) = (3000, 256);
+        let values = weights(rows, ncols, 6);
+        let importance: Vec<f32> = (0..ncols * 3).map(|i| 0.5 + (i % 7) as f32).collect();
+        let of = |slab: usize| {
+            let mut source = Held {
+                values: &values,
+                ncols,
+            };
+            Sample::of(
+                &mut source,
+                rows,
+                ncols,
+                Some(&importance),
+                SAMPLE_ROWS,
+                slab,
+            )
+            .unwrap()
+            .costs()
+        };
+        let whole = of(rows * ncols);
+        assert_eq!(whole, of(1));
+        assert_eq!(whole, of(700 * ncols + 13));
+        for importance in [None, Some(&importance[..])] {
+            let of = |slab: usize| {
+                let mut source = Held {
+                    values: &values,
+                    ncols,
+                };
+                encode(
+                    &mut source,
+                    q::GGML_TYPE_Q4_K,
+                    rows,
+                    ncols,
+                    importance,
+                    slab,
+                )
+                .unwrap()
+            };
+            let whole = match importance {
+                Some(w) => q::encode_weighted(q::GGML_TYPE_Q4_K, &values, ncols, w),
+                None => q::encode(q::GGML_TYPE_Q4_K, &values, ncols),
+            };
+            assert!(whole == of(1) && whole == of(700 * ncols + 13));
         }
     }
 

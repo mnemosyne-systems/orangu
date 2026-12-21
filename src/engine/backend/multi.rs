@@ -335,6 +335,10 @@ impl Backend for MultiDeviceBackend {
         None
     }
 
+    fn cards(&self) -> Vec<&VulkanBackend> {
+        self.devices.iter().filter_map(|d| d.as_wgpu()).collect()
+    }
+
     /// The streaming card, once the model has reserved a region on it
     /// (`arch::reserve_expert_region`): without one, a split model's routed
     /// experts run on the host.

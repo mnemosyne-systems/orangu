@@ -51,7 +51,7 @@ _orangu_gguf() {
 
     case "$prev" in
         --device)
-            COMPREPLY=( $(compgen -W "auto cpu" -- "$cur") )
+            COMPREPLY=( $(compgen -W "auto cpu cuda rocm" -- "$cur") )
             return 0
             ;;
         -m|--model)
@@ -151,7 +151,7 @@ _orangu_gguf() {
         '--perplexity[Print the perplexity of the -m model over this text]:text:_files' \
         '--kl[Print how far CANDIDATE'"'"'s predictions are from SOURCE'"'"'s over --text]:source:_files -g "*.gguf":candidate:_files -g "*.gguf"' \
         '--text[With --kl, the text both models read]:text:_files' \
-        '--device[Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name]:device:(auto cpu)' \
+        '--device[Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, a card by number or name, cuda[:N], rocm[:N]]:device:(auto cpu cuda rocm)' \
         '--kl-save[With --kl, record the result in CANDIDATE'"'"'s metadata]' \
         '--flamegraph[Record a CPU flamegraph of the run and render it here]:path:_files' \
         '--flamegraph-freq[Sampling frequency in Hz for --flamegraph]:hz:' \
@@ -217,7 +217,7 @@ complete -c orangu-gguf      -l config             -r -d 'Read [workers] from th
 complete -c orangu-gguf      -l perplexity         -r -d 'Print the perplexity of the -m model over this text'
 complete -c orangu-gguf      -l kl                 -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print how far CANDIDATE\'s predictions are from SOURCE\'s over --text'
 complete -c orangu-gguf      -l text               -r -d 'With --kl, the text both models read'
-complete -c orangu-gguf      -l device             -r -a 'auto cpu' -d 'Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name'
+complete -c orangu-gguf      -l device             -r -a 'auto cpu cuda rocm' -d 'Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, a card by number or name, cuda[:N], rocm[:N]'
 complete -c orangu-gguf      -l kl-save               -d 'With --kl, record the result in CANDIDATE\'s metadata'
 complete -c orangu-gguf      -l flamegraph         -r -d 'Record a CPU flamegraph of the run and render it here'
 complete -c orangu-gguf      -l flamegraph-freq    -x -d 'Sampling frequency in Hz for --flamegraph'
@@ -284,7 +284,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('--perplexity', 'Print the perplexity of the -m model over this text'),
         @('--kl', 'Print how far CANDIDATE''s predictions are from SOURCE''s over --text'),
         @('--text', 'With --kl, the text both models read'),
-        @('--device', 'Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, or a card by number or name'),
+        @('--device', 'Where --kl, --perplexity, -q auto and --calibration read: auto, cpu, a card by number or name, cuda[:N], rocm[:N]'),
         @('--kl-save', 'With --kl, record the result in CANDIDATE''s metadata'),
         @('--flamegraph', 'Record a CPU flamegraph of the run and render it here'),
         @('--flamegraph-freq', 'Sampling frequency in Hz for --flamegraph'),

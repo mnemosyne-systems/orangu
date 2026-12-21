@@ -1082,6 +1082,12 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Every card this backend runs layers on, each once: the one of
+    /// [`Self::as_wgpu`], or a split model's several.
+    fn cards(&self) -> Vec<&VulkanBackend> {
+        self.as_wgpu().into_iter().collect()
+    }
+
     /// The card a wide pass's routed experts run on, their rows streamed to
     /// it: this device, or the first card of a split model that reserved a
     /// streaming region there, whichever device the layer is on. `None`
