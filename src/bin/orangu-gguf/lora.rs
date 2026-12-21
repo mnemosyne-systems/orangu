@@ -37,7 +37,11 @@ use crate::model::TensorSpec;
 use crate::model4::{Arch, Config};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::Path;
+
+const WEIGHTS: &str = "adapter_model.safetensors";
+const CONFIG: &str = "adapter_config.json";
 
 /// The manifest's `lora`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -240,7 +244,6 @@ impl Lora {
     /// Writes the pairs as a `peft` directory: `adapter_model.safetensors`
     /// and `adapter_config.json`.
     pub fn save(&self, params: &[f32], dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let rank = self.settings.rank;
         let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         for a in &self.adapters {
@@ -266,7 +269,6 @@ impl Lora {
             tensors.push((format!("{}.lora_A.weight", a.module), vec![rank, i], pa));
             tensors.push((format!("{}.lora_B.weight", a.module), vec![o, rank], pb));
         }
-        write_safetensors(&dir.join("adapter_model.safetensors"), &tensors)?;
         let mut modules: Vec<&str> = self
             .adapters
             .iter()
@@ -283,12 +285,7 @@ impl Lora {
             "bias": "none",
             "target_modules": modules,
         });
-        std::fs::write(
-            dir.join("adapter_config.json"),
-            serde_json::to_string_pretty(&config)?,
-        )
-        .with_context(|| format!("writing {}", dir.display()))?;
-        Ok(())
+        save_adapter(dir, &tensors, &config)
     }
 
     /// The value heads of `values` (`rows` rows of `width`, heads `unit`
@@ -318,6 +315,29 @@ impl Lora {
         }
         out
     }
+}
+
+/// Finish both writes before replacing either destination, like a training
+/// checkpoint. Each rename replaces one complete file; the two renames are
+/// separate operations.
+fn save_adapter(
+    dir: &Path,
+    tensors: &[(String, Vec<usize>, Vec<f32>)],
+    config: &serde_json::Value,
+) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let weights = dir.join(WEIGHTS);
+    let config_path = dir.join(CONFIG);
+    let temporary_weights = weights.with_extension("tmp");
+    let temporary_config = config_path.with_extension("tmp");
+    write_safetensors(&temporary_weights, tensors)?;
+    fs::write(&temporary_config, serde_json::to_string_pretty(config)?)
+        .with_context(|| format!("writing {}", temporary_config.display()))?;
+    fs::rename(&temporary_weights, &weights)
+        .with_context(|| format!("renaming {} into place", temporary_weights.display()))?;
+    fs::rename(&temporary_config, &config_path)
+        .with_context(|| format!("renaming {} into place", temporary_config.display()))?;
+    Ok(())
 }
 
 /// The rows of `values`, `width` long and `per_head` to a head, with the
@@ -621,6 +641,82 @@ mod tests {
                 assert!(crate::train::load::<Model>(&checkpoint, &other, kept).is_err());
             }
         }
+    }
+
+    fn export_fixture(dir: &Path, value: f32, alpha: f32) -> Result<()> {
+        let tensors = vec![
+            ("test.lora_A.weight".into(), vec![1, 2], vec![value; 2]),
+            ("test.lora_B.weight".into(), vec![2, 1], vec![value; 2]),
+        ];
+        save_adapter(
+            dir,
+            &tensors,
+            &serde_json::json!({"r": 1, "lora_alpha": alpha}),
+        )
+    }
+
+    #[test]
+    fn failed_staging_preserves_both_files_and_allows_a_retry() {
+        for temporary in ["adapter_model.tmp", "adapter_config.tmp"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("lora");
+            export_fixture(&dir, 1.0, 2.0).unwrap();
+            let weights = dir.join(WEIGHTS);
+            let config = dir.join(CONFIG);
+            let before_weights = fs::read(&weights).unwrap();
+            let before_config = fs::read(&config).unwrap();
+            let extra = dir.join("README.md");
+            fs::write(&extra, b"keep me").unwrap();
+            // A directory makes either temporary-file write fail on every platform.
+            let blocked = dir.join(temporary);
+            fs::create_dir(&blocked).unwrap();
+            let error = export_fixture(&dir, 5.0, 8.0).unwrap_err();
+            assert!(error.to_string().contains("writing"), "{error:#}");
+            assert_eq!(fs::read(&weights).unwrap(), before_weights);
+            assert_eq!(fs::read(&config).unwrap(), before_config);
+            fs::remove_dir(blocked).unwrap();
+            export_fixture(&dir, 5.0, 8.0).unwrap();
+            assert_ne!(fs::read(&weights).unwrap(), before_weights);
+            let published: serde_json::Value =
+                serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+            assert_eq!(published["lora_alpha"], 8.0);
+            assert_eq!(fs::read(extra).unwrap(), b"keep me");
+            assert!(!dir.join("adapter_model.tmp").exists());
+            assert!(!dir.join("adapter_config.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn failed_first_staging_publishes_neither_file() {
+        for temporary in ["adapter_model.tmp", "adapter_config.tmp"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("lora");
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir(dir.join(temporary)).unwrap();
+            assert!(export_fixture(&dir, 1.0, 2.0).is_err());
+            assert!(!dir.join(WEIGHTS).exists());
+            assert!(!dir.join(CONFIG).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reexport_replaces_a_read_only_config_through_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lora");
+        export_fixture(&dir, 1.0, 2.0).unwrap();
+        let config = dir.join(CONFIG);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+        export_fixture(&dir, 5.0, 8.0).unwrap();
+        let published: serde_json::Value =
+            serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        assert_eq!(published["lora_alpha"], 8.0);
+        let weights = fs::read(dir.join(WEIGHTS)).unwrap();
+        assert_eq!(
+            &weights[weights.len() - 16..],
+            &[5.0_f32.to_le_bytes(); 4].concat()
+        );
     }
 
     /// The pairs, written as `peft` and merged by the server into the model
