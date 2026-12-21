@@ -1292,7 +1292,8 @@ fn parses_auto_review_commands() {
                 Some(LocalCommand::AutoReview(
                     AutoReviewTarget::Branch,
                     false,
-                    false
+                    false,
+                    _
                 ))
             ),
             "expected {input:?} to parse as a whole-branch AutoReview"
@@ -1305,7 +1306,7 @@ fn parses_auto_review_commands() {
         assert!(
             matches!(
                 parse_local_command(input),
-                Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), false, false)) if file == "src/tui.rs"
+                Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), false, false, _)) if file == "src/tui.rs"
             ),
             "expected {input:?} to carry the path"
         );
@@ -1318,7 +1319,8 @@ fn parses_auto_review_commands() {
         Some(LocalCommand::AutoReview(
             AutoReviewTarget::Branch,
             true,
-            false
+            false,
+            _
         ))
     ));
     assert!(matches!(
@@ -1326,16 +1328,17 @@ fn parses_auto_review_commands() {
         Some(LocalCommand::AutoReview(
             AutoReviewTarget::Branch,
             true,
-            false
+            false,
+            _
         ))
     ));
     assert!(matches!(
         parse_local_command("/auto_review src/tui.rs immediate"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), true, false)) if file == "src/tui.rs"
+        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), true, false, _)) if file == "src/tui.rs"
     ));
     assert!(matches!(
         parse_local_command("/auto_review immediate src/tui.rs"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), true, false)) if file == "src/tui.rs"
+        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), true, false, _)) if file == "src/tui.rs"
     ));
 
     // A file argument with a glob metacharacter is a pattern, not a path —
@@ -1348,7 +1351,7 @@ fn parses_auto_review_commands() {
         assert!(
             matches!(
                 parse_local_command(input),
-                Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(pattern), false, false))
+                Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(pattern), false, false, _))
                     if pattern == "src/main/java/**"
             ),
             "expected {input:?} to carry the pattern"
@@ -1358,7 +1361,7 @@ fn parses_auto_review_commands() {
         assert!(
             matches!(
                 parse_local_command(&format!("/auto_review {pattern}")),
-                Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), false, false))
+                Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), false, false, _))
                     if p == pattern
             ),
             "expected {pattern:?} to parse as a pattern"
@@ -1366,22 +1369,22 @@ fn parses_auto_review_commands() {
     }
     assert!(matches!(
         parse_local_command("/auto_review src/main/java/** immediate"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, false))
+        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, false, _))
             if p == "src/main/java/**"
     ));
     assert!(matches!(
         parse_local_command("/auto_review immediate src/main/java/**"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, false))
+        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, false, _))
             if p == "src/main/java/**"
     ));
     assert!(matches!(
         parse_local_command("/auto_review deep src/main/java/** immediate"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, true))
+        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, true, _))
             if p == "src/main/java/**"
     ));
     assert!(matches!(
         parse_local_command("/auto_review src/**/*.java deep immediate"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, true))
+        Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(p), true, true, _))
             if p == "src/**/*.java"
     ));
     // `all` wins over a pattern too.
@@ -1390,7 +1393,8 @@ fn parses_auto_review_commands() {
         Some(LocalCommand::AutoReview(
             AutoReviewTarget::All,
             false,
-            false
+            false,
+            _
         ))
     ));
 
@@ -1403,7 +1407,8 @@ fn parses_auto_review_commands() {
                 Some(LocalCommand::AutoReview(
                     AutoReviewTarget::All,
                     false,
-                    false
+                    false,
+                    _
                 ))
             ),
             "expected {input:?} to parse as an All AutoReview"
@@ -1411,11 +1416,21 @@ fn parses_auto_review_commands() {
     }
     assert!(matches!(
         parse_local_command("/auto_review all immediate"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::All, true, false))
+        Some(LocalCommand::AutoReview(
+            AutoReviewTarget::All,
+            true,
+            false,
+            _
+        ))
     ));
     assert!(matches!(
         parse_local_command("/auto_review immediate all"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::All, true, false))
+        Some(LocalCommand::AutoReview(
+            AutoReviewTarget::All,
+            true,
+            false,
+            _
+        ))
     ));
     // `all` wins over a file argument if both are somehow given.
     assert!(matches!(
@@ -1423,7 +1438,8 @@ fn parses_auto_review_commands() {
         Some(LocalCommand::AutoReview(
             AutoReviewTarget::All,
             false,
-            false
+            false,
+            _
         ))
     ));
 
@@ -1437,7 +1453,8 @@ fn parses_auto_review_commands() {
                 Some(LocalCommand::AutoReview(
                     AutoReviewTarget::Branch,
                     false,
-                    true
+                    true,
+                    _
                 ))
             ),
             "expected {input:?} to parse as a Deep whole-branch AutoReview"
@@ -1445,19 +1462,29 @@ fn parses_auto_review_commands() {
     }
     assert!(matches!(
         parse_local_command("/auto_review deep src/tui.rs"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), false, true)) if file == "src/tui.rs"
+        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), false, true, _)) if file == "src/tui.rs"
     ));
     assert!(matches!(
         parse_local_command("/auto_review src/tui.rs deep"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), false, true)) if file == "src/tui.rs"
+        Some(LocalCommand::AutoReview(AutoReviewTarget::File(file), false, true, _)) if file == "src/tui.rs"
     ));
     assert!(matches!(
         parse_local_command("/auto_review deep all"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::All, false, true))
+        Some(LocalCommand::AutoReview(
+            AutoReviewTarget::All,
+            false,
+            true,
+            _
+        ))
     ));
     assert!(matches!(
         parse_local_command("/auto_review all deep"),
-        Some(LocalCommand::AutoReview(AutoReviewTarget::All, false, true))
+        Some(LocalCommand::AutoReview(
+            AutoReviewTarget::All,
+            false,
+            true,
+            _
+        ))
     ));
     // `deep`, `immediate`, and `all` combine freely in any order — the
     // longest accepted form.
@@ -1470,7 +1497,12 @@ fn parses_auto_review_commands() {
         assert!(
             matches!(
                 parse_local_command(input),
-                Some(LocalCommand::AutoReview(AutoReviewTarget::All, true, true))
+                Some(LocalCommand::AutoReview(
+                    AutoReviewTarget::All,
+                    true,
+                    true,
+                    _
+                ))
             ),
             "expected {input:?} to parse as a Deep, immediate, All AutoReview"
         );
@@ -2830,4 +2862,43 @@ fn strip_ascii_affixes_handle_non_ascii_input() {
     assert_eq!(strip_ascii_suffix("説明 PLEASE", " please"), Some("説明"));
     assert_eq!(strip_ascii_prefix("ab", "abc"), None);
     assert_eq!(strip_ascii_suffix("ab", "abc"), None);
+}
+
+#[test]
+fn parses_auto_review_options() {
+    let Some(LocalCommand::AutoReview(AutoReviewTarget::Pattern(pattern), false, true, options)) =
+        parse_local_command(
+            "/auto_review --base origin/dev src/** deep --json=out.json --comment 42",
+        )
+    else {
+        panic!("expected an AutoReview command");
+    };
+    assert_eq!(pattern, "src/**");
+    assert_eq!(
+        options,
+        AutoReviewOptions {
+            base: Some("origin/dev"),
+            json: Some("out.json"),
+            comment: Some(42),
+            error: None,
+        }
+    );
+}
+
+#[test]
+fn auto_review_reports_bad_options() {
+    for (input, expected) in [
+        ("/auto_review --base", "--base needs a value"),
+        ("/auto_review --json --base main", "--json needs a value"),
+        ("/auto_review --comment abc", "pull request number"),
+        ("/auto_review --comment 0", "pull request number"),
+        ("/auto_review --nope 1", "unknown /auto_review option"),
+        ("/auto_review all --base main", "does not apply to `all`"),
+    ] {
+        let Some(LocalCommand::AutoReview(_, _, _, options)) = parse_local_command(input) else {
+            panic!("expected {input:?} to parse as AutoReview");
+        };
+        let error = options.error.unwrap_or_default();
+        assert!(error.contains(expected), "{input}: {error}");
+    }
 }

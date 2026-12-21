@@ -26,14 +26,27 @@ use std::borrow::Cow;
 /// matches. So `immediate`, `all`, `deep`, `src/main.rs`, `src/main/java/**`,
 /// `src/main.rs immediate`, `src/**/*.java immediate`, and `deep all
 /// immediate` are all accepted, in any order; `all` wins over a file or
-/// pattern argument if both are somehow given.
-pub(crate) fn parse_auto_review_args(args: &str) -> (AutoReviewTarget<'_>, bool, bool) {
+/// pattern argument if both are somehow given. `--base <ref>`, `--json <file>`
+/// and `--comment <number>` are returned as the options.
+pub(crate) fn parse_auto_review_args(
+    args: &str,
+) -> (AutoReviewTarget<'_>, bool, bool, AutoReviewOptions<'_>) {
+    let mut options = AutoReviewOptions::default();
     let mut file = None;
     let mut immediate = false;
     let mut all = false;
     let mut deep = false;
-    for token in args.split_whitespace() {
-        if token.eq_ignore_ascii_case(AUTO_REVIEW_IMMEDIATE) {
+    let mut tokens = args.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token.starts_with("--") {
+            let (name, value) = match token.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (token, tokens.next()),
+            };
+            if let Err(error) = options.set(name, value) {
+                options.error.get_or_insert(error);
+            }
+        } else if token.eq_ignore_ascii_case(AUTO_REVIEW_IMMEDIATE) {
             immediate = true;
         } else if token.eq_ignore_ascii_case(AUTO_REVIEW_ALL) {
             all = true;
@@ -54,7 +67,34 @@ pub(crate) fn parse_auto_review_args(args: &str) -> (AutoReviewTarget<'_>, bool,
     } else {
         AutoReviewTarget::Branch
     };
-    (target, immediate, deep)
+    if options.base.is_some() && matches!(target, AutoReviewTarget::All) {
+        options
+            .error
+            .get_or_insert("--base does not apply to `all`, which reviews whole files".into());
+    }
+    (target, immediate, deep, options)
+}
+
+impl<'a> AutoReviewOptions<'a> {
+    fn set(&mut self, name: &str, value: Option<&'a str>) -> Result<(), String> {
+        if !matches!(name, "--base" | "--json" | "--comment") {
+            return Err(format!("unknown /auto_review option '{name}'"));
+        }
+        let value = value
+            .filter(|value| !value.is_empty() && !value.starts_with("--"))
+            .ok_or_else(|| format!("{name} needs a value"))?;
+        match name {
+            "--base" => self.base = Some(value),
+            "--json" => self.json = Some(value),
+            _ => {
+                let number = value.parse().ok().filter(|number| *number > 0);
+                self.comment = Some(number.ok_or_else(|| {
+                    format!("--comment needs a pull request number, not '{value}'")
+                })?);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn parse_slash_command(input: &str) -> Option<LocalCommand<'_>> {
@@ -114,6 +154,7 @@ pub fn parse_slash_command(input: &str) -> Option<LocalCommand<'_>> {
             AutoReviewTarget::Branch,
             false,
             false,
+            AutoReviewOptions::default(),
         )),
         "/create_patch" => Some(LocalCommand::CreatePatch),
         "/duplicates" => Some(LocalCommand::Duplicates(None)),
@@ -298,8 +339,8 @@ pub fn parse_slash_command(input: &str) -> Option<LocalCommand<'_>> {
                 return Some(LocalCommand::ShowFile(Cow::Borrowed(args.trim())));
             }
             if let Some(args) = input.strip_prefix("/auto_review ") {
-                let (target, immediate, deep) = parse_auto_review_args(args.trim());
-                return Some(LocalCommand::AutoReview(target, immediate, deep));
+                let (target, immediate, deep, options) = parse_auto_review_args(args.trim());
+                return Some(LocalCommand::AutoReview(target, immediate, deep, options));
             }
             if let Some(args) = input.strip_prefix("/copy ") {
                 return parse_copy_target(args).map(LocalCommand::Copy);

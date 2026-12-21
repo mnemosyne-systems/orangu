@@ -35,21 +35,28 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 
 use crate::commands::{
-    AfterTurn, CommandContext, CommandOutcome, CommandState, ExportTarget, LocalCommand,
-    McpSubcommand, ReviewLaunch, current_terminal_width, parse_local_command, system_prompt,
+    AfterTurn, AutoReviewOptions, CommandContext, CommandOutcome, CommandState, ExportTarget,
+    LocalCommand, McpSubcommand, ReviewLaunch, current_terminal_width, parse_local_command,
+    system_prompt,
 };
 use crate::dispatch::{handle_command, run_after_turn, run_duplicates_scan};
 use crate::export;
-use crate::git::{Forge, ReviewReports, fetch_issue_details, fetch_pull_request_details};
+use crate::git::{
+    Forge, ReviewReports, discover_git_root, fetch_issue_details, fetch_pull_request_details,
+    git_commit_id,
+};
 use crate::input::ViewportState;
 use crate::models::{
     coordinator_role_profile, detect_embeddings_server, is_active_connection_a_coordinator,
     review_prompt_profile,
 };
-use crate::review::{ReviewChrome, auto_review_exit_output, run_auto_review_mode};
+use crate::review::{
+    GhCli, ReviewChrome, ReviewReport, ReviewVerdict, auto_review_exit_output, check_pull_request,
+    publish_review, run_auto_review_mode,
+};
 use crate::stats::UsageStats;
 use orangu::{
     config::{ClientAppConfiguration, LlmConfiguration},
@@ -150,9 +157,55 @@ impl Console {
     }
 }
 
+/// `/auto_review` rejected the patch: exit status 1.
+#[derive(Debug)]
+struct PatchRejected;
+
+impl std::fmt::Display for PatchRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("orangu rejects this patch")
+    }
+}
+
+impl std::error::Error for PatchRejected {}
+
+/// `/auto_review` reached no verdict: exit status 2, so CI can tell an outage
+/// from a rejected patch.
+#[derive(Debug)]
+pub(crate) struct ReviewNotCompleted;
+
+impl std::fmt::Display for ReviewNotCompleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the review was not completed")
+    }
+}
+
+pub(crate) async fn run_prompt(
+    prompt: &str,
+    context: OneshotContext,
+    resume: Option<PathBuf>,
+) -> Result<()> {
+    let result = answer_prompt(prompt, context, resume).await;
+    if matches!(
+        parse_local_command(prompt),
+        Some(LocalCommand::AutoReview(..))
+    ) {
+        return result.map_err(mark_not_completed);
+    }
+    result
+}
+
+fn mark_not_completed(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<PatchRejected>() {
+        error
+    } else {
+        error.context(ReviewNotCompleted)
+    }
+}
+
 /// `resume` is a stored session's directory (`-r <UUID>`): the prompt continues
 /// that conversation, and the conversation is saved back when it is answered.
-pub(crate) async fn run_prompt(
+async fn answer_prompt(
     prompt: &str,
     context: OneshotContext,
     resume: Option<PathBuf>,
@@ -541,6 +594,20 @@ async fn run_local_command(input: &str, run: LocalRun<'_>) -> Result<Resolution>
     {
         return Err(anyhow!("'{}' {reason}", input.trim()));
     }
+    let review_options = match parse_local_command(input) {
+        Some(LocalCommand::AutoReview(_, _, _, options)) => {
+            crate::terminal::set_headless();
+            Some(options)
+        }
+        _ => None,
+    };
+    // A report left by an earlier run must not pass for this one's.
+    if let Some(path) = review_options.as_ref().and_then(|options| options.json)
+        && let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err).with_context(|| format!("failed to replace {path}"));
+    }
 
     // `/search` is the one command that needs a resolved embeddings connection,
     // so the probes it costs stay off the path of every other one.
@@ -611,7 +678,14 @@ async fn run_local_command(input: &str, run: LocalRun<'_>) -> Result<Resolution>
     )?;
 
     if let CommandOutcome::AutoReview(launch) = outcome {
-        return run_headless_auto_review(launch, &run).await;
+        return run_headless_auto_review(launch, &review_options.unwrap_or_default(), forge, &run)
+            .await;
+    }
+    if let Some(options) = &review_options
+        && matches!(outcome, CommandOutcome::Output(_))
+    {
+        let report = ReviewReport::nothing_to_review(options.base, head_commit(run.workspace));
+        write_review_json(options, &report)?;
     }
 
     run_outcome(
@@ -628,8 +702,32 @@ async fn run_local_command(input: &str, run: LocalRun<'_>) -> Result<Resolution>
 /// `/auto_review` with no terminal: the unattended run `/schedule` already
 /// uses, drawing nothing, with the report's Markdown on stdout. A rejected
 /// patch fails the run, so a CI job can gate on the exit code.
-async fn run_headless_auto_review(launch: ReviewLaunch, run: &LocalRun<'_>) -> Result<Resolution> {
-    crate::terminal::set_headless();
+async fn run_headless_auto_review(
+    launch: ReviewLaunch,
+    options: &AutoReviewOptions<'_>,
+    forge: Forge,
+    run: &LocalRun<'_>,
+) -> Result<Resolution> {
+    let head = head_commit(run.workspace);
+    let pull_request = match options.comment {
+        None => None,
+        Some(_) if forge != Forge::GitHub => {
+            return Err(anyhow!("--comment supports only GitHub for now"));
+        }
+        Some(number) => {
+            let repo_root = discover_git_root(run.workspace)
+                .ok_or_else(|| anyhow!("--comment needs a Git repository"))?;
+            let head = head.clone().ok_or_else(|| anyhow!("HEAD has no commit"))?;
+            check_pull_request(
+                &mut GhCli {
+                    repo_root: &repo_root,
+                },
+                number,
+                &head,
+            )?;
+            Some((number, repo_root, head))
+        }
+    };
     let endpoint = normalized_openai_endpoint(&run.profile.endpoint);
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
@@ -679,11 +777,44 @@ async fn run_headless_auto_review(launch: ReviewLaunch, run: &LocalRun<'_>) -> R
 
     let (_, markdown) = auto_review_exit_output(&state);
     run.console.block(&markdown);
-    let verdict = state.conclusion_verdict();
-    if verdict.contains("rejects") {
-        return Err(anyhow!("{verdict}"));
+    let report = ReviewReport::new(&state, options.base, head);
+    write_review_json(options, &report)?;
+    // With no file reviewed there is nothing worth a comment.
+    if let Some((number, repo_root, head)) = pull_request
+        && report.not_reviewed() < report.files.len()
+    {
+        publish_review(
+            &mut GhCli {
+                repo_root: &repo_root,
+            },
+            number,
+            &head,
+            &report,
+        )?;
+        run.console
+            .note(&format!("commented on pull request #{number}"));
     }
-    Ok(Resolution::Handled)
+    match report.verdict {
+        ReviewVerdict::Approved => Ok(Resolution::Handled),
+        ReviewVerdict::Rejected => Err(PatchRejected.into()),
+        ReviewVerdict::Incomplete => Err(anyhow!(
+            "{} of {} files not reviewed",
+            report.not_reviewed(),
+            report.files.len()
+        )),
+    }
+}
+
+fn head_commit(workspace: &Path) -> Option<String> {
+    git_commit_id(&discover_git_root(workspace)?, "HEAD")
+}
+
+fn write_review_json(options: &AutoReviewOptions<'_>, report: &ReviewReport) -> Result<()> {
+    let Some(path) = options.json else {
+        return Ok(());
+    };
+    std::fs::write(path, serde_json::to_string_pretty(report)? + "\n")
+        .with_context(|| format!("failed to write {path}"))
 }
 
 /// `-p` keeps no session on disk, so there is no directory for the per-session
@@ -984,6 +1115,15 @@ mod tests {
     /// change in what a line parses to shows up here.
     fn reason_for(input: &str) -> Option<&'static str> {
         session_only_reason(&parse_local_command(input).expect("a local command"))
+    }
+
+    #[test]
+    fn a_review_without_a_verdict_is_told_apart_from_a_rejection() {
+        let rejected = mark_not_completed(PatchRejected.into());
+        assert!(!rejected.is::<ReviewNotCompleted>());
+        let failed = mark_not_completed(anyhow!("server unreachable"));
+        assert!(failed.is::<ReviewNotCompleted>());
+        assert!(format!("{failed:#}").contains("server unreachable"));
     }
 
     #[test]

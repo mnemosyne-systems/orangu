@@ -488,6 +488,8 @@ pub(crate) struct AutoReviewState {
     /// What the sanitizer pass is doing, while it runs; shown in the status
     /// area beside the model requests.
     pub(crate) sanitizer_progress: Option<Arc<Mutex<String>>>,
+    /// The `Overall` lines that record a failed request, not a finding.
+    pub(crate) failures: Vec<String>,
 }
 
 impl AutoReviewState {
@@ -537,6 +539,7 @@ impl AutoReviewState {
             )),
             incomplete: std::collections::HashSet::new(),
             sanitizer_progress: None,
+            failures: Vec::new(),
         }
     }
 
@@ -1360,16 +1363,19 @@ impl AutoReviewState {
     /// `Overall` section.
     pub(crate) fn record_failure(&mut self, index: usize, category: &str, error: &Error) {
         if let Some(file) = self.files.get(index) {
-            self.sections[0].push(format!(
-                "**{}**: {category} review failed: {error:#}",
-                file.path
-            ));
+            let message = format!("**{}**: {category} review failed: {error:#}", file.path);
+            self.push_failure(message);
         }
+    }
+
+    fn push_failure(&mut self, message: String) {
+        self.sections[0].push(message.clone());
+        self.failures.push(message);
     }
 
     /// Record a failed whole-change request in the `Overall` section.
     pub(crate) fn record_overall_failure(&mut self, error: &Error) {
-        self.sections[0].push(format!("Overall review failed: {error:#}"));
+        self.push_failure(format!("Overall review failed: {error:#}"));
     }
 
     /// Append the whole-change pass's findings to the `Overall` category.
@@ -2918,7 +2924,7 @@ pub(crate) async fn run_auto_review_mode(
                     state.apply_sanitizer_outcome(&outcome);
                 }
                 AutoReviewRequestOutcome::Completed(Err(err)) => {
-                    state.sections[0].push(format!("The sanitizer pass failed: {err}"));
+                    state.push_failure(format!("The sanitizer pass failed: {err}"));
                 }
                 AutoReviewRequestOutcome::Cancelled => {
                     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
