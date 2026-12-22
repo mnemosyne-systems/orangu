@@ -76,6 +76,13 @@ theme = classic
 | :-- | :-- | :-- |
 | `system_prompt` | No | Override the base system prompt sent to the model. When empty (the default) orangu uses its built-in coding-assistant prompt. The discovered Agent Skills index is appended to whichever prompt is in effect |
 
+#### Shell commands
+
+| Key | Required | Description |
+| :-- | :-- | :-- |
+| `shell` | No | How a shell command the model writes may run: `auto` runs it at once with your own rights, `prompt` asks you first and refuses where nobody can answer, `sandbox` runs it in bubblewrap with only the workspace writable (Linux; elsewhere it asks), `deny` does not offer the tool. Scheduled jobs always use `auto`. Defaults to `auto`. See [Shell policy](manual/en/30-tools.md#shell-policy) |
+| `shell_network` | No | Whether commands in the sandbox (`shell = sandbox`) reach the network. Defaults to `off`. Options: `on`, `true`, `1`, `yes`, `off`, `false`, `0`, `no` |
+
 #### Interface
 
 | Key | Required | Description |

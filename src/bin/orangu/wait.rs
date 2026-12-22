@@ -216,6 +216,7 @@ async fn drive_handle(
     let mut last_rendered_metrics = StreamMetrics::default();
     let mut last_tool_was_running = false;
     let mut last_approval_view = None;
+    let mut last_shell_panel = None;
     let mut rendered_native_tool_calls = 0usize;
     let mut escape_cancel_state = EscapeCancelState::default();
     let initial_status = Some(render_thinking_status(
@@ -361,6 +362,7 @@ async fn drive_handle(
                 redraw |= current_tool_running_since.is_some() != last_tool_was_running;
                 redraw |= current_approval.as_ref().map(crate::approval::McpApprovalRequest::view)
                     != last_approval_view;
+                redraw |= crate::shell_approval::panel() != last_shell_panel;
 
                 // An SSH login running in this turn has a question.
                 while let Some(request) = crate::ssh_prompt::next_request() {
@@ -412,6 +414,25 @@ async fn drive_handle(
                     if approval_key.is_some() {
                         redraw = true;
                         continue;
+                    }
+                    // Then a shell command, once its panel is the one shown.
+                    let mcp_waits = streamed_state
+                        .lock()
+                        .is_ok_and(|state| state.pending_mcp_approval.is_some());
+                    if last_shell_panel.is_some() && !mcp_waits {
+                        use crate::shell_approval::Pressed;
+                        match crate::shell_approval::key(&event) {
+                            Pressed::Ignored => {}
+                            Pressed::Changed => {
+                                redraw = true;
+                                continue;
+                            }
+                            Pressed::Answered(record) => {
+                                output_state.push_text(&record);
+                                redraw = true;
+                                continue;
+                            }
+                        }
                     }
                     if speech.key(&event, output_state) {
                         redraw = true;
@@ -582,8 +603,11 @@ async fn drive_handle(
                     } else {
                         parsed_state.push_parsed(&last_rendered_output, true);
                     }
+                    last_shell_panel = crate::shell_approval::panel();
                     if let Some(approval) = &approval {
                         parsed_state.push_parsed(&format!("\n\n{}", approval.panel()), false);
+                    } else if let Some(panel) = &last_shell_panel {
+                        parsed_state.push_parsed(&format!("\n\n{panel}"), false);
                     }
                     let pending_lines = parsed_state.lines();
 

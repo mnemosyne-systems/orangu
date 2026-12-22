@@ -168,7 +168,8 @@ pub fn run_init() -> Result<()> {
                 "allow_open (other machines can read the metrics, without a password)",
                 false,
             )?;
-        Some((metrics_host, metrics_port, allow_open))
+        let allowed_hosts = prompt_allowed_hosts(PROMETHEUS_SECTION)?;
+        Some((metrics_host, metrics_port, allow_open, allowed_hosts))
     } else {
         None
     };
@@ -288,7 +289,7 @@ pub fn run_init() -> Result<()> {
         }
         contents.push_str(&render_web_access(access));
     }
-    if let Some((metrics_host, metrics_port, allow_open)) = &metrics {
+    if let Some((metrics_host, metrics_port, allow_open, allowed_hosts)) = &metrics {
         contents.push_str(&format!(
             "\n[{PROMETHEUS_SECTION}]\nhost = {metrics_host}\nport = {}\n",
             metrics_port.trim()
@@ -296,6 +297,7 @@ pub fn run_init() -> Result<()> {
         if *allow_open {
             contents.push_str("allow_open = yes\n");
         }
+        contents.push_str(&render_allowed_hosts(allowed_hosts));
     }
     if let Some(workers) = &workers {
         contents.push_str(&workers.render());
@@ -1913,7 +1915,33 @@ fn prompt_web_access(host: &str, has_api_key: bool) -> Result<WebAccess> {
         .password
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
+    access.allowed_hosts = prompt_allowed_hosts(WEB_SECTION)?;
     Ok(access)
+}
+
+/// Asks which names, besides addresses and this machine's own, `section`'s
+/// port answers to, until they are ones the loader accepts. A proxy in front
+/// of a loopback port needs its name here too, so `host` does not matter.
+fn prompt_allowed_hosts(section: &str) -> Result<Vec<String>> {
+    loop {
+        let names = prompt_line(
+            "allowed_hosts (other names it is reached by, comma-separated)",
+            "",
+        )?;
+        match crate::config::parse_allowed_hosts(section, &names) {
+            Ok(names) => return Ok(names),
+            Err(error) => println!("{error}"),
+        }
+    }
+}
+
+/// The `allowed_hosts` line; none for no names.
+fn render_allowed_hosts(names: &[String]) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("allowed_hosts = {}\n", names.join(", "))
+    }
 }
 
 /// The `[web]` lines `access` comes to; none for the defaults.
@@ -1925,6 +1953,7 @@ fn render_web_access(access: &WebAccess) -> String {
     if access.allow_open {
         lines.push_str("allow_open = yes\n");
     }
+    lines.push_str(&render_allowed_hosts(&access.allowed_hosts));
     lines
 }
 
@@ -2018,7 +2047,7 @@ mod tests {
         let access = WebAccess {
             password: Some("open sesame".to_string()),
             allow_open: true,
-            ..WebAccess::default()
+            allowed_hosts: vec!["a.example.com".to_string(), "box".to_string()],
         };
         let sections = orangu::config::parse_ini_sections(&format!(
             "[{WEB_SECTION}]\n{}",
@@ -2027,6 +2056,14 @@ mod tests {
         .unwrap();
         assert_eq!(sections[WEB_SECTION]["password"], "open sesame");
         assert_eq!(sections[WEB_SECTION]["allow_open"], "yes");
+        assert_eq!(
+            crate::config::parse_allowed_hosts(
+                WEB_SECTION,
+                &sections[WEB_SECTION]["allowed_hosts"]
+            )
+            .unwrap(),
+            access.allowed_hosts
+        );
     }
     use orangu::model_spec::ModelGroup;
 

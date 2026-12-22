@@ -55,6 +55,8 @@ pub(crate) struct TabServerConfig<'a> {
     pub(crate) subagent_background: bool,
     /// `[orangu].ssh`: whether `use_ssh` is offered, and who approves hosts.
     pub(crate) ssh: orangu::config::SshMode,
+    /// `[orangu].shell`: how the model's shell commands may run.
+    pub(crate) shell: orangu::config::ShellConfig,
     /// `[orangu].knowledge`: knowledge bundles besides the usual places.
     pub(crate) knowledge: &'a [PathBuf],
     pub(crate) reply_language: Option<&'a str>,
@@ -166,6 +168,7 @@ impl WorkspaceTab {
             subagent_depth,
             subagent_background,
             ssh,
+            shell,
             knowledge,
             reply_language,
         } = server_config;
@@ -232,6 +235,7 @@ impl WorkspaceTab {
             ssh,
             Some(crate::ssh_prompt::prompter()),
         ))
+        .with_shell(shell, Some(crate::shell_approval::approver()))
         .with_llms(config_llms.clone())
         .with_subagent_depth(subagent_depth)
         .with_background_default(subagent_background)

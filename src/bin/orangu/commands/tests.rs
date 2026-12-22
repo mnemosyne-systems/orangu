@@ -2757,6 +2757,10 @@ fn parses_permissions_forms() {
         Some(LocalCommand::Permissions(PermissionsSubcommand::Revoke(name))) if name == "db"
     ));
     assert!(matches!(
+        parse_local_command("/permissions revoke cargo test"),
+        Some(LocalCommand::Permissions(PermissionsSubcommand::Revoke(name))) if name == "cargo test"
+    ));
+    assert!(matches!(
         parse_local_command("/permissions revoke"),
         Some(LocalCommand::Permissions(PermissionsSubcommand::Usage))
     ));

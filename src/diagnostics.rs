@@ -105,7 +105,10 @@ impl Diagnostics {
 
     /// Checks the workspace if files were edited since the last check, and
     /// returns what the model should be told; `None` when nothing ran.
-    pub async fn check_edits(&self) -> Option<String> {
+    /// With `shell = sandbox` the checkers run in the sandbox as well, or
+    /// not at all where there is none: a build script or a plugin of theirs
+    /// may be what the model just wrote.
+    pub async fn check_edits(&self, shell: &crate::shell_policy::ShellPolicy) -> Option<String> {
         let edited = {
             let mut state = self.state.lock().ok()?;
             std::mem::take(&mut state.edited)
@@ -121,7 +124,7 @@ impl Diagnostics {
         let mut sections = Vec::new();
         let mut any_errors = false;
         for check in &checks {
-            let outcome = run(check, &self.workspace, timeout).await;
+            let outcome = run(check, &self.workspace, timeout, shell).await;
             any_errors |= matches!(&outcome, Outcome::Errors(found) if !found.is_empty())
                 || matches!(outcome, Outcome::Failed(_));
             if let Some(section) = render(check, outcome, &edited, timeout) {
@@ -238,8 +241,13 @@ enum Outcome {
     Unavailable,
 }
 
-async fn run(check: &Check, workspace: &Path, timeout: Duration) -> Outcome {
-    let mut command = match check {
+async fn run(
+    check: &Check,
+    workspace: &Path,
+    timeout: Duration,
+    shell: &crate::shell_policy::ShellPolicy,
+) -> Outcome {
+    let checker = match check {
         Check::Cargo => {
             let mut command = tokio::process::Command::new("cargo");
             command.args(["check", "--all-targets", "--message-format=json", "--quiet"]);
@@ -269,8 +277,21 @@ async fn run(check: &Check, workspace: &Path, timeout: Duration) -> Outcome {
             command
         }
     };
+    let checker = checker.as_std();
+    let admission = match shell.config().mode {
+        crate::config::ShellMode::Sandbox if shell.sandbox().is_err() => {
+            return Outcome::Unavailable;
+        }
+        crate::config::ShellMode::Sandbox => crate::shell_policy::Admission::Sandboxed,
+        _ => crate::shell_policy::Admission::Direct,
+    };
+    let Ok(mut command) = shell.command(admission, checker.get_program(), workspace, workspace)
+    else {
+        return Outcome::Unavailable;
+    };
     command
-        .current_dir(workspace)
+        .args(checker.get_args())
+        .envs(checker.get_envs().filter_map(|(k, v)| Some((k, v?))))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -643,18 +664,19 @@ mod tests {
             ..DiagnosticsConfig::default()
         };
         let diagnostics = Diagnostics::new(config, workspace.path());
+        let shell = crate::shell_policy::ShellPolicy::default();
         let mut arguments = Map::new();
         arguments.insert("path".into(), json!("src/x.rs"));
 
-        assert_eq!(diagnostics.check_edits().await, None);
+        assert_eq!(diagnostics.check_edits(&shell).await, None);
 
         diagnostics.record("modify_file", &arguments);
-        let first = diagnostics.check_edits().await.unwrap();
+        let first = diagnostics.check_edits(&shell).await.unwrap();
         assert!(first.contains("1 error"), "{first}");
         assert!(first.contains("src/x.rs:1:2: error: boom"), "{first}");
 
         diagnostics.record("modify_file", &arguments);
-        let second = diagnostics.check_edits().await.unwrap();
+        let second = diagnostics.check_edits(&shell).await.unwrap();
         assert!(second.contains("Unchanged"), "{second}");
     }
 }

@@ -193,17 +193,17 @@ pub fn parse_slash_command(input: &str) -> Option<LocalCommand<'_>> {
                 ));
             }
             if let Some(args) = input.strip_prefix("/permissions ") {
-                let mut words = args.split_whitespace();
-                return Some(LocalCommand::Permissions(
-                    match (words.next(), words.next(), words.next()) {
-                        (None, ..) => PermissionsSubcommand::List,
-                        (Some("clear"), None, _) => PermissionsSubcommand::Clear,
-                        (Some("revoke"), Some(name), None) => {
-                            PermissionsSubcommand::Revoke(Cow::Borrowed(name))
-                        }
-                        _ => PermissionsSubcommand::Usage,
-                    },
-                ));
+                // The name may be a command, words and all.
+                let args = args.trim();
+                let (verb, name) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+                return Some(LocalCommand::Permissions(match (verb, name.trim()) {
+                    ("", _) => PermissionsSubcommand::List,
+                    ("clear", "") => PermissionsSubcommand::Clear,
+                    ("revoke", name) if !name.is_empty() => {
+                        PermissionsSubcommand::Revoke(Cow::Borrowed(name))
+                    }
+                    _ => PermissionsSubcommand::Usage,
+                }));
             }
             if let Some(args) = input.strip_prefix("/mcp ") {
                 let args = args.trim();

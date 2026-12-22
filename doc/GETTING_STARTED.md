@@ -58,13 +58,14 @@ asked for a picture model, which is asked its own keys instead:
 | `read_size` | `8192` | KiB per model-file read. |
 | `log_type` | `console` | `console` or `file`; `file` asks for `log_path`. |
 | `Add web console` | `Y` | Answering `n` writes no `[web]` section, and no console is served. |
-| `Add Prometheus metrics` | `Y` | `n` writes no `[prometheus]` section. Accepting asks for its `host` (`127.0.0.1`, this machine only), `port` (`8300`) and, for a `host` other machines can reach, `allow_open` (`N`). |
+| `Add Prometheus metrics` | `Y` | `n` writes no `[prometheus]` section. Accepting asks for its `host` (`127.0.0.1`, this machine only), `port` (`8300`), for a `host` other machines can reach `allow_open` (`N`), and `allowed_hosts` (*none*), further names the port answers to. |
 | `Add workers` | `Y` | `n` writes no `[workers]` section. Accepting asks for its `host`, `port` (`8400`), `workers`, `standby`, `secret` (`none`, the default, `generate` — shown, to give every node the same — or `type`) and `activations`; with no workers listed the server is a node another can use as a worker. |
 
-Accepting the web console asks six more: its `host` (`127.0.0.1`, this machine
+Accepting the web console asks seven more: its `host` (`127.0.0.1`, this machine
 only), `port` (`8200`), `reexec` (`Y` — may the console load a different
 model), `delete` (`Y` — may the console delete models), `download` (`Y` — may
-the console download models), and `password`. A `host` other machines can reach
+the console download models), `password`, and `allowed_hosts` (further names it
+answers to, such as a proxy's). A `host` other machines can reach
 offers to `generate` a password, the default, and shows it; `type` takes your
 own, and `none` leaves the console open to anyone on the network.
 
@@ -190,8 +191,8 @@ no default and you type the model name yourself.
 From there it walks every remaining option showing its default — `timeout`,
 `max_tool_rounds`, `review_max_tokens`, `code_max_tokens`, `compile_workers`,
 `quotes`, `width`, `banner`, `theme`, `workspaces`, `drop_down`, `word_wrap`,
-`feedback`, `auto_rebase`, `auto_squash`, `terminal`, `platform`, and
-`api_key` — so a full run is a row of Enters. Options left at their default are
+`feedback`, `auto_rebase`, `auto_squash`, `merge_commit`, `terminal`,
+`platform`, `shell` (and, for `sandbox`, `shell_network`), and `api_key` — so a full run is a row of Enters. Options left at their default are
 omitted from the file rather than written out.
 
 It then reports which optional tools it found (`git lg`, `delta`, `bat`, `gh`,

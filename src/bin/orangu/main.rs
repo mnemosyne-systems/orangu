@@ -42,6 +42,7 @@ mod schedule;
 mod session_picker;
 mod session_store;
 mod shell;
+mod shell_approval;
 mod shell_command;
 mod slash_command;
 mod speech;
@@ -696,6 +697,7 @@ async fn run() -> Result<()> {
             subagent_depth: config.subagent_depth,
             subagent_background: config.subagent_background,
             ssh: config.ssh,
+            shell: config.shell,
             knowledge: &config.knowledge,
             reply_language: config.reply_language.as_deref(),
             slots: slot_registry.clone(),
@@ -758,6 +760,7 @@ async fn run() -> Result<()> {
                         subagent_depth: config.subagent_depth,
                         subagent_background: config.subagent_background,
                         ssh: config.ssh,
+                        shell: config.shell,
                         knowledge: &config.knowledge,
                         reply_language: config.reply_language.as_deref(),
                         slots: slot_registry.clone(),
@@ -1115,6 +1118,7 @@ async fn run() -> Result<()> {
                             subagent_depth: config.subagent_depth,
                             subagent_background: config.subagent_background,
                             ssh: config.ssh,
+                            shell: config.shell,
                             knowledge: &config.knowledge,
                             reply_language: config.reply_language.as_deref(),
                             slots: slot_registry.clone(),
@@ -1620,6 +1624,31 @@ async fn run() -> Result<()> {
             request.answer(answer);
         }
 
+        // A background subagent's shell command needs approval.
+        let answers = shell_approval::answer(|panel| {
+            let mut panel_lines = input::OutputState::default();
+            panel_lines.push_parsed(panel, false);
+            _terminal_ui_guard.print_prompt_screen(
+                render,
+                ScreenState {
+                    transcript: output_state.lines(),
+                    transcript_epoch: output_state.render_epoch(),
+                    scroll_offset: output_state.scroll_offset(),
+                    left_status: None,
+                    pending_count: pending_commands.len(),
+                    pending_lines: panel_lines.lines(),
+                    input: "",
+                    cursor: 0,
+                    ghost_index: 0,
+                    dropdown: None,
+                    reverse_search: None,
+                },
+            );
+        })?;
+        for record in answers {
+            output_state.push_text(&record);
+        }
+
         let resume_left_status = startup_notice_until
             .filter(|&deadline| std::time::Instant::now() < deadline)
             .map(|_| StatusFragment::plain(format!("Resuming session {session_id}")));
@@ -1957,6 +1986,7 @@ async fn run() -> Result<()> {
                         subagent_depth: config.subagent_depth,
                         subagent_background: config.subagent_background,
                         ssh: config.ssh,
+                        shell: config.shell,
                         knowledge: &config.knowledge,
                         reply_language: config.reply_language.as_deref(),
                         slots: slot_registry.clone(),
@@ -2028,6 +2058,7 @@ async fn run() -> Result<()> {
                             subagent_depth: config.subagent_depth,
                             subagent_background: config.subagent_background,
                             ssh: config.ssh,
+                            shell: config.shell,
                             knowledge: &config.knowledge,
                             reply_language: config.reply_language.as_deref(),
                             slots: slot_registry.clone(),
@@ -2945,11 +2976,18 @@ async fn run() -> Result<()> {
             .as_secs();
         let thinking_quote = quote_module.pick(seed);
         let mut deferred_tab_during_wait: Option<TabAction> = None;
+        // A scheduled job always runs its shell commands as `shell = auto`
+        // does: nobody may be there to answer for them.
+        let scheduled = current_chain.is_some().then(|| {
+            tools
+                .clone()
+                .with_shell(orangu::config::ShellConfig::default(), None)
+        });
         match wait_for_response(
             &mut session,
             &prompt_input,
             &prompt_profile,
-            &tools,
+            scheduled.as_ref().unwrap_or(&tools),
             llm_start,
             tool_time_before,
             prompt_after_turn,

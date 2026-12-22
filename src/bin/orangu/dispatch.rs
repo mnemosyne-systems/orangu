@@ -271,15 +271,41 @@ fn age(seconds: u64) -> String {
 }
 
 fn permissions_list(tools: &ToolExecutor) -> String {
+    use orangu::config::ShellMode;
+
     let (granted_tools, servers) = tools.mcp_grants();
-    if granted_tools.is_empty() && servers.is_empty() {
-        return "No MCP tools or servers are allowed for this session; calls that need \
-                approval ask each time."
-            .to_string();
+    let commands = tools.shell().grants();
+    let config = tools.shell().config();
+    let network = if config.network { "on" } else { "off" };
+    let shell = match config.mode {
+        ShellMode::Auto => "Shell commands run without asking (shell = auto).".to_string(),
+        ShellMode::Prompt => "Shell commands ask first (shell = prompt).".to_string(),
+        ShellMode::Deny => "Shell commands are off (shell = deny).".to_string(),
+        ShellMode::Sandbox => match tools.shell().sandbox() {
+            Ok(()) => {
+                format!("Shell commands run in a sandbox, network {network} (shell = sandbox).")
+            }
+            Err(reason) => format!(
+                "Shell commands ask first: shell = sandbox, but there is none here ({reason})."
+            ),
+        },
+    };
+    if granted_tools.is_empty() && servers.is_empty() && commands.is_empty() {
+        return format!(
+            "{shell}\nNothing is allowed for this session; calls that need approval ask each time."
+        );
     }
-    let mut lines = vec!["Allowed for this session without asking:".to_string()];
+    let mut lines = vec![
+        shell,
+        "Allowed for this session without asking:".to_string(),
+    ];
     lines.extend(granted_tools.iter().map(|tool| format!("  tool    {tool}")));
     lines.extend(servers.iter().map(|server| format!("  server  {server}")));
+    lines.extend(
+        commands
+            .iter()
+            .map(|command| format!("  shell   {}", crate::shell_approval::visible(command))),
+    );
     lines.push(
         "Revoke one with /permissions revoke <name>, all with /permissions clear.".to_string(),
     );
@@ -2885,22 +2911,22 @@ pub(crate) fn handle_command(
         LocalCommand::Permissions(command) => Ok(match command {
             PermissionsSubcommand::List => CommandOutcome::Output(permissions_list(tools)),
             PermissionsSubcommand::Revoke(name) => {
-                CommandOutcome::Output(if tools.revoke_mcp_grant(&name) {
+                CommandOutcome::Output(if tools.revoke_mcp_grant(&name) || tools.shell().revoke(&name) {
                     format!("Revoked '{name}': its calls ask for approval again.")
                 } else {
                     format!("Nothing allowed under '{name}'. /permissions lists what is.")
                 })
             }
             PermissionsSubcommand::Clear => {
-                CommandOutcome::Output(match tools.clear_mcp_grants() {
-                    0 => "No MCP tools or servers were allowed for this session.".to_string(),
-                    count => format!(
-                        "Revoked {count}: every MCP call that asks for approval asks again."
-                    ),
+                CommandOutcome::Output(match tools.clear_mcp_grants() + tools.shell().clear() {
+                    0 => "Nothing was allowed for this session.".to_string(),
+                    count => {
+                        format!("Revoked {count}: every call that asks for approval asks again.")
+                    }
                 })
             }
             PermissionsSubcommand::Usage => CommandOutcome::OutputError(
-                "Usage: /permissions, /permissions revoke <tool|server>, /permissions clear"
+                "Usage: /permissions, /permissions revoke <tool|server|command>, /permissions clear"
                     .to_string(),
             ),
         }),

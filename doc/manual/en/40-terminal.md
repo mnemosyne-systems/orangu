@@ -56,7 +56,8 @@ The sync runs in the background so it never delays startup. Its progress and res
   for the whole run, the tools are the same as in the full-screen interface,
   and an MCP call that needs approval asks on the terminal: `y` once, `t` for
   that tool from then on, `n` to refuse, with any words after it given to the
-  model as the reason. Commands that need the full-screen interface are not
+  model as the reason. A shell command that needs approval asks the same way.
+  Commands that need the full-screen interface are not
   available, as in one-shot mode
 
 ### One-shot mode
@@ -328,9 +329,25 @@ y allow once · t always this tool · s always this server · n deny · r deny w
 - `r` asks for a reason: type it and press `Enter` to refuse the call with it, so the model reads why; `Esc` goes back to the choices
 - The choice is recorded in the output window, for example `[MCP mcp__fs__write_file: allowed for this session]`
 
+With `[orangu].shell = prompt`, and with `sandbox` where there is no sandbox, a
+shell command asks the same way (see **Shell policy** in the Tools chapter):
+
+```text
+Shell command needs approval for write_tests in /home/me/project
+$ cargo test --lib 2>&1 | tail -20
+y allow once · t always cargo test, tail · n deny · r deny with a reason
+```
+
+- The panel names the subagent that asks, if it is one, and the directory. Requests that wait at the same time are shown one after another; a background subagent's also comes up between turns
+- `t` allows the programs the panel names, whatever their arguments, for the rest of the session. For a program with subcommands that is the one subcommand: `cargo test` does not cover `cargo publish`
+- A line made of several commands (`&&`, `||`, `;`, `|`) needs every one of them allowed
+- For anything more, such as an expansion, a redirection to a file or a background job, and for programs that run whatever they are given, such as `bash`, `python3`, `find` or `sudo`, `t` allows exactly that command line and nothing else. On Windows it always does
+- Control characters and other text that would not show as itself is spelled out, for example `\u{1b}`
+- The panel takes a key only after the keyboard has been still for half a second, so what you were typing does not answer it
+
 What `t` and `s` allowed lasts until the client exits; `/permissions` lists it
-and takes it back. Subagents never run a tool that asks for approval, whatever
-was allowed. Other keys keep going to the input line, where commands can be
+and takes it back. Subagents never run an MCP tool that asks for approval,
+whatever was allowed; their shell commands ask you. Other keys keep going to the input line, where commands can be
 queued as usual.
 
 ## History and navigation

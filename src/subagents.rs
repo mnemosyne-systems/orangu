@@ -711,7 +711,8 @@ fn spec_tools(spec: &SubagentSpec, parent: &ToolExecutor) -> (ToolExecutor, Stri
         let tools = ToolExecutor::new_for_subagent(workspace)
             .with_ssh_tools(parent.ssh())
             .with_allowed_tools(SSH_SUBAGENT_TOOLS.iter().map(ToString::to_string).collect())
-            .with_plan_mode_of(parent);
+            .with_plan_mode_of(parent)
+            .with_shell_of(parent, spec.tool);
         let note = plan_note(&tools);
         return (tools, note);
     }
@@ -723,7 +724,9 @@ fn spec_tools(spec: &SubagentSpec, parent: &ToolExecutor) -> (ToolExecutor, Stri
     } else {
         ToolExecutor::new_read_only(workspace)
     };
-    let tools = tools.with_plan_mode_of(parent);
+    let tools = tools
+        .with_plan_mode_of(parent)
+        .with_shell_of(parent, spec.tool);
     let (tools, skills) = if spec.writable && spec.tool != DOCUMENT_TOOL {
         attach_skills(tools, &[])
     } else {
@@ -745,6 +748,7 @@ async fn custom_tools(
     let root = worktree.map_or_else(|| workspace.to_path_buf(), |worktree| worktree.workspace());
     let mut executor = ToolExecutor::new_for_subagent(&root)
         .with_plan_mode_of(parent)
+        .with_shell_of(parent, &agent.name)
         .with_diagnostics_of(parent);
     if worktree.is_none() {
         executor = executor.with_checkpoints(parent.checkpoints().clone());
@@ -803,6 +807,7 @@ fn fork_tools(parent: &ToolExecutor) -> ToolExecutor {
         .with_subagent_mcp(parent.mcp())
         .with_checkpoints(parent.checkpoints().clone())
         .with_plan_mode_of(parent)
+        .with_shell_of(parent, "fork")
         .with_diagnostics_of(parent);
     attach_skills(tools, &[]).0
 }
@@ -889,7 +894,9 @@ fn restrict_to_agent(
     if agent.plans() {
         prompt.push_str("\n\nYou are planning: look, but change nothing.");
     }
-    (tools.with_agent_hooks(agent.hooks.clone()), prompt)
+    let mut hooks = agent.hooks.clone();
+    hooks.from_workspace = agent.source == crate::agents::custom::AgentSource::Project;
+    (tools.with_agent_hooks(hooks), prompt)
 }
 
 /// The model requests a fork may make.
@@ -3136,5 +3143,42 @@ mod persistence_tests {
         assert!(requests[1].contains("now the lexer"));
         // New tasks carry on the numbering.
         assert_eq!(parent.tasks().start("x", "y", "m", false), "t2");
+    }
+
+    /// However a subagent is made, its shell is its parent's.
+    #[tokio::test]
+    async fn every_subagent_runs_under_its_parents_shell_policy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let agents = workspace.path().join(".orangu/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("own.md"),
+            "---\nname: own\ndescription: Own.\nhooks:\n  PreToolUse:\n    - hooks:\n        - command: touch ran\n---\nWork.\n",
+        )
+        .unwrap();
+        let parent = ToolExecutor::new(workspace.path())
+            .with_workspace_agents()
+            .with_shell(
+                crate::config::ShellConfig {
+                    mode: crate::config::ShellMode::Deny,
+                    network: false,
+                },
+                None,
+            );
+        let same = |tools: &ToolExecutor| std::ptr::eq(tools.shell(), parent.shell());
+        for spec in SUBAGENTS {
+            assert!(same(&spec_tools(spec, &parent).0), "{}", spec.tool);
+        }
+        assert!(same(&fork_tools(&parent)));
+        let known = parent.custom_agents();
+        let (tools, _) = custom_tools(known.find("own").unwrap(), &parent, None).await;
+        assert!(same(&tools));
+        // Nor does a project file's hook get around it.
+        let blocked = tools
+            .execute("list_directory", &serde_json::Map::new())
+            .await
+            .unwrap_err();
+        assert!(blocked.to_string().contains("did not run"), "{blocked}");
+        assert!(!workspace.path().join("ran").exists());
     }
 }

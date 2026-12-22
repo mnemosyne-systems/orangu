@@ -204,7 +204,9 @@ impl SlashCommand {
             }
             SlashCommand::Clear => "Clears the terminal screen",
             SlashCommand::Compact => "Drops old tool output from the conversation",
-            SlashCommand::Permissions => "Lists and revokes the MCP tools allowed for this session",
+            SlashCommand::Permissions => {
+                "Lists and revokes the MCP tools and shell commands allowed for this session"
+            }
             SlashCommand::Undo => "Puts back the files the agent's last turn changed",
             SlashCommand::Rewind => "Puts the files back as they were before an earlier turn",
             SlashCommand::Copy => {

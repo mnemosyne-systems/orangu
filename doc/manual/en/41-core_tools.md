@@ -307,12 +307,13 @@ show local tools
 
 ## /permissions
 
-Lists the MCP tools and servers allowed for this session at an approval prompt
-(`t` and `s`; see **Tool approvals** in the Terminal chapter), whose calls run
+Says how the model's shell commands run (`[orangu].shell`), and lists the MCP
+tools and servers and the shell commands allowed for this session at an approval
+prompt (`t` and `s`; see **Tool approvals** in the Terminal chapter), which run
 without asking.
 
-`/permissions revoke <name>` takes back the grant for one tool or server, so its
-calls ask again; `/permissions clear` takes back all of them.
+`/permissions revoke <name>` takes back the grant for one tool, server or
+command, so its calls ask again; `/permissions clear` takes back all of them.
 
 **Examples**
 
@@ -320,6 +321,7 @@ calls ask again; `/permissions clear` takes back all of them.
 /permissions
 /permissions revoke mcp__fs__write_file
 /permissions revoke fs
+/permissions revoke cargo test
 /permissions clear
 ```
 
@@ -768,7 +770,7 @@ The command is anything you could type at the prompt — a slash command, a natu
 0 6 * * * auto review immediate && export auto review
 ```
 
-Scheduled commands run **unattended**. `/auto_review` normally opens interactive phases — a pre-start screen waiting for Alt+s, and the finished report kept on screen until Alt+x — but when launched by the scheduler it starts at once and returns as soon as the run completes, so a chained `export auto review` can pick up the report with nobody at the keyboard. The report still lands in the output window (and the clipboard) exactly as if the run had been watched.
+Scheduled commands run **unattended**. `/auto_review` normally opens interactive phases — a pre-start screen waiting for Alt+s, and the finished report kept on screen until Alt+x — but when launched by the scheduler it always starts at once, with or without `immediate`, and leaves by itself as soon as the run completes, as `Alt+x` would, so a chained `export auto review` can pick up the report with nobody at the keyboard. The report still lands in the output window (and the clipboard) exactly as if the run had been watched. The model's shell commands in a scheduled prompt always run as with `shell = auto`: see **Shell policy** in the Tools chapter.
 
 The five fields are minute (0-59), hour (0-23), day of month (1-31), month (1-12), and day of week (0-7, both 0 and 7 meaning Sunday), each supporting `*`, lists (`1,15`), ranges (`1-5`), and steps (`*/10`, `8-18/2`). Fields are numeric — no `JAN`/`MON` names. When both day-of-month and day-of-week are restricted the job runs when either matches, like classic cron. **Times are UTC**, since orangu carries no timezone database. Blank lines and `#` comments are skipped. The file is re-read every minute, so edits apply without a restart.
 

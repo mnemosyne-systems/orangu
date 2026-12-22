@@ -767,8 +767,8 @@ pub enum McpSubcommand<'a> {
     Usage,
 }
 
-/// `/permissions`: the MCP tools and servers allowed for this session at an
-/// approval prompt.
+/// `/permissions`: the MCP tools and servers and the shell commands allowed
+/// for this session at an approval prompt.
 pub enum PermissionsSubcommand<'a> {
     List,
     Revoke(Cow<'a, str>),

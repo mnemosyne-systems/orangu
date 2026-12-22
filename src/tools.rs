@@ -26,7 +26,7 @@ use std::{
     process::Stdio,
     sync::{Arc, Mutex},
 };
-use tokio::{process::Command, time::Duration};
+use tokio::time::Duration;
 use walkdir::WalkDir;
 
 /// MCP tools and servers allowed for the rest of a session.
@@ -175,6 +175,11 @@ pub struct ToolExecutor {
     /// The agents `run_agent` may start here, when an agent's
     /// `Agent(a, b)` names them; `None` for any.
     startable_agents: Option<Arc<std::collections::HashSet<String>>>,
+    /// Whether and how `run_shell_command` runs (`[orangu].shell`), shared
+    /// with subagents.
+    shell: Arc<crate::shell_policy::ShellPolicy>,
+    /// The subagent this executor runs, as an approval prompt names it.
+    shell_agent: Option<String>,
     /// The `hooks` of the agent this executor runs, around every call.
     agent_hooks: Option<Arc<crate::agents::agent_hooks::AgentHooks>>,
     /// Skills a subagent can load with `use_skill`.
@@ -417,6 +422,8 @@ impl ToolExecutor {
             mcp_grants: Arc::default(),
             agent_servers: Arc::default(),
             checkpoints,
+            shell: Arc::default(),
+            shell_agent: None,
             agent_hooks: None,
             skills: None,
             knowledge: None,
@@ -491,6 +498,30 @@ impl ToolExecutor {
         self.agent_servers = parent.agent_servers.clone();
         self.startable_agents = startable.map(Arc::new);
         self
+    }
+
+    /// Runs shell commands as `config` says, asking `approver` where it
+    /// wants an answer.
+    pub fn with_shell(
+        mut self,
+        config: crate::config::ShellConfig,
+        approver: Option<Arc<dyn crate::shell_policy::ShellApprover>>,
+    ) -> Self {
+        self.shell = Arc::new(crate::shell_policy::ShellPolicy::new(config, approver));
+        self
+    }
+
+    /// Runs subagent `agent`'s shell commands under `parent`'s policy, with
+    /// what the user allowed there.
+    pub fn with_shell_of(mut self, parent: &ToolExecutor, agent: &str) -> Self {
+        self.shell = parent.shell.clone();
+        self.shell_agent = Some(agent.to_string());
+        self
+    }
+
+    /// The shell policy, with what was allowed for this session.
+    pub fn shell(&self) -> &crate::shell_policy::ShellPolicy {
+        &self.shell
     }
 
     /// Runs `hooks` around every tool call.
@@ -867,19 +898,25 @@ impl ToolExecutor {
                 "required": ["url"]
             }),
         ));
-        defs.push(tool(
-            "run_shell_command",
-            "Run a shell command in the workspace.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "cwd": {"type": "string"},
-                    "timeout_seconds": {"type": "integer"}
-                },
-                "required": ["command"]
-            }),
-        ));
+        let shell_offered = self.shell.offered();
+        if shell_offered {
+            defs.push(tool(
+                "run_shell_command",
+                &format!(
+                    "Run a shell command in the workspace.{}",
+                    self.shell.description()
+                ),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "cwd": {"type": "string"},
+                        "timeout_seconds": {"type": "integer"}
+                    },
+                    "required": ["command"]
+                }),
+            ));
+        }
         defs.push(tool(
             "expand_context",
             "Retrieve the cached text behind an id in a truncation marker.",
@@ -1072,26 +1109,31 @@ impl ToolExecutor {
             ));
         }
         // Offered only where an allowlist asks for it (a custom agent with
-        // `Grep`): everyone else searches through `run_shell_command`.
+        // `Grep`), or there is no shell: everyone else searches through
+        // `run_shell_command`.
+        if self
+            .allowed_tools
+            .as_ref()
+            .map_or(!shell_offered, |allowed| allowed.contains("search_text"))
+        {
+            defs.push(tool(
+                "search_text",
+                "Search file contents for a regular expression; respects .gitignore. \
+                     Returns path:line: text.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"},
+                        "glob": {"type": "string"},
+                        "ignore_case": {"type": "boolean"},
+                        "max_results": {"type": "integer", "minimum": 1}
+                    },
+                    "required": ["pattern"]
+                }),
+            ));
+        }
         if let Some(allowed) = &self.allowed_tools {
-            if allowed.contains("search_text") {
-                defs.push(tool(
-                    "search_text",
-                    "Search file contents for a regular expression; respects .gitignore. \
-                         Returns path:line: text.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "pattern": {"type": "string"},
-                            "path": {"type": "string"},
-                            "glob": {"type": "string"},
-                            "ignore_case": {"type": "boolean"},
-                            "max_results": {"type": "integer", "minimum": 1}
-                        },
-                        "required": ["pattern"]
-                    }),
-                ));
-            }
             defs.retain(|def| crate::agents::custom::lists_tool(allowed, &def.function.name));
         }
         if let Some(denied) = &self.denied_tools {
@@ -1156,7 +1198,7 @@ impl ToolExecutor {
     /// The checker's report on the files edited since the last one, if any
     /// were (see [`crate::diagnostics`]).
     pub async fn check_edits(&self) -> Option<String> {
-        self.diagnostics.as_ref()?.check_edits().await
+        self.diagnostics.as_ref()?.check_edits(&self.shell).await
     }
 
     /// The SearXNG instance web searches go to, or `None` for no web search.
@@ -1498,7 +1540,9 @@ impl ToolExecutor {
             ));
         }
         if let Some(hooks) = &self.agent_hooks
-            && let Err(reason) = hooks.before(name, arguments, &self.workspace).await
+            && let Err(reason) = hooks
+                .before(name, arguments, &self.workspace, &self.shell)
+                .await
         {
             return Err(anyhow!("blocked by a PreToolUse hook: {reason}"));
         }
@@ -1601,12 +1645,19 @@ impl ToolExecutor {
         match (&self.agent_hooks, result) {
             (Some(hooks), Ok(output)) => {
                 // A hook may reformat what the tool wrote.
-                let watch = watch.map(|_| self.checkpoints.watch(Vec::new()));
-                let feedback = hooks.after(name, arguments, &output, &self.workspace).await;
-                if let Some(watch) = &watch {
-                    self.checkpoints.settle(watch);
-                }
-                match feedback {
+                let checkpoints =
+                    (watch.is_some() || name == "run_shell_command").then_some(&self.checkpoints);
+                match hooks
+                    .after(
+                        name,
+                        arguments,
+                        &output,
+                        &self.workspace,
+                        &self.shell,
+                        checkpoints,
+                    )
+                    .await
+                {
                     Some(feedback) => Ok(format!("{output}\n\n[PostToolUse hook]\n{feedback}")),
                     None => Ok(output),
                 }
@@ -1815,6 +1866,7 @@ impl ToolExecutor {
     }
 
     /// Watches the turn's files while `name` runs, when it may change them.
+    /// `run_shell_command` does so itself, once the user has let it run.
     fn watch_changes(
         &self,
         name: &str,
@@ -1828,7 +1880,6 @@ impl ToolExecutor {
                     .filter_map(|key| self.path_argument(arguments, key))
                     .collect()
             }
-            "run_shell_command" => Vec::new(),
             _ if self.mcp_for(name).is_some() => Vec::new(),
             _ => return None,
         };
@@ -2428,20 +2479,40 @@ impl ToolExecutor {
 
     async fn run_shell_command(&self, arguments: &Map<String, Value>) -> Result<String> {
         let args: ShellCommandRequest = serde_json::from_value(Value::Object(arguments.clone()))?;
-        let cwd = match args.cwd {
-            Some(path) => self.resolve_workspace_path(&path)?,
+        let cwd = match &args.cwd {
+            Some(path) => self.resolve_workspace_path(path)?,
             None => self.workspace.clone(),
         };
         let timeout = Duration::from_secs(args.timeout_seconds.unwrap_or(30));
 
+        let admission = self
+            .shell
+            .admit(&args.command, &cwd, self.shell_agent.as_deref())
+            .await?;
+        // Not before: what changed while the question was open is the
+        // user's doing.
+        let watch = self.checkpoints.watch(Vec::new());
+        let result = self.run_admitted(&args, &cwd, timeout, admission).await;
+        self.checkpoints.settle(&watch);
+        result
+    }
+
+    async fn run_admitted(
+        &self,
+        args: &ShellCommandRequest,
+        cwd: &Path,
+        timeout: Duration,
+        admission: crate::shell_policy::Admission,
+    ) -> Result<String> {
         // `bash -lc` on Unix, PowerShell on Windows — see
         // `crate::shell::command_parts` for why each.
         let (program, shell_args) = crate::shell::command_parts();
-        let mut command = Command::new(program);
+        let mut command = self
+            .shell
+            .command(admission, program, &self.workspace, cwd)?;
         command
             .args(shell_args)
             .arg(&args.command)
-            .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3255,6 +3326,66 @@ mod tests {
         assert!(changed.contains("2. two"));
         assert!(changed.contains("3. three"));
         assert!(!changed.starts_with("[cached]"));
+    }
+
+    #[tokio::test]
+    async fn without_a_shell_the_search_tool_takes_its_place() {
+        use crate::config::{ShellConfig, ShellMode};
+        let workspace = tempfile::tempdir().unwrap();
+        for mode in [ShellMode::Deny, ShellMode::Prompt] {
+            let config = ShellConfig {
+                mode,
+                network: false,
+            };
+            let executor = ToolExecutor::new(workspace.path()).with_shell(config, None);
+            let names: Vec<String> = executor
+                .definitions()
+                .into_iter()
+                .map(|def| def.function.name)
+                .collect();
+            assert!(!names.contains(&"run_shell_command".to_string()));
+            assert!(names.contains(&"search_text".to_string()));
+            let mut args = Map::new();
+            args.insert("command".into(), json!("echo x > ran"));
+            assert!(executor.execute("run_shell_command", &args).await.is_err());
+            assert!(!workspace.path().join("ran").exists());
+        }
+    }
+
+    /// Skipped where bubblewrap cannot run, as in some containers.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandboxed_command_works_and_times_out_like_any_other() {
+        use crate::config::{ShellConfig, ShellMode};
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join("sub")).unwrap();
+        let config = ShellConfig {
+            mode: ShellMode::Sandbox,
+            network: false,
+        };
+        let executor = ToolExecutor::new(workspace.path()).with_shell(config, None);
+        if executor.shell().sandbox().is_err() {
+            return;
+        }
+        let mut args = Map::new();
+        args.insert("command".into(), json!("echo x > here; pwd; exit 3"));
+        args.insert("cwd".into(), json!("sub"));
+        let result = executor.execute("run_shell_command", &args).await.unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["exit_code"], 3);
+        assert!(result["stdout"].as_str().unwrap().trim().ends_with("/sub"));
+        assert!(workspace.path().join("sub/here").exists());
+
+        // Everything it started stops with it.
+        args.insert(
+            "command".into(),
+            json!("(sleep 2; echo x > late) & sleep 30"),
+        );
+        args.insert("timeout_seconds".into(), json!(1));
+        let error = executor.execute("run_shell_command", &args).await;
+        assert!(error.unwrap_err().to_string().contains("timed out"));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!workspace.path().join("sub/late").exists());
     }
 
     #[tokio::test]
@@ -4404,6 +4535,61 @@ mod file_lifecycle_tool_tests {
         executor.execute("modify_file", &edit).await.unwrap();
         fs::write(&file, "mine\n").unwrap();
         assert!(executor.execute("modify_file", &edit).await.is_err());
+        assert!(executor.checkpoints().undo(false).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine\n");
+    }
+
+    /// The user edits a file by hand while a command waits for approval.
+    #[tokio::test]
+    async fn undo_keeps_an_edit_made_while_a_command_waited_for_approval() {
+        use crate::shell_policy::{ShellAnswer, ShellApprover, ShellRequest};
+        struct EditsFirst(PathBuf);
+        impl ShellApprover for EditsFirst {
+            fn ask(&self, _: ShellRequest) -> tokio::sync::oneshot::Receiver<ShellAnswer> {
+                fs::write(&self.0, "mine\n").unwrap();
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let _ = reply.send(ShellAnswer::Once);
+                answer
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let session = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("a.txt");
+        fs::write(&file, "original\n").unwrap();
+        let executor = ToolExecutor::with_config(
+            workspace.path(),
+            false,
+            300,
+            20,
+            Some(session.path().to_path_buf()),
+        )
+        .with_shell(
+            crate::config::ShellConfig {
+                mode: crate::config::ShellMode::Prompt,
+                network: false,
+            },
+            Some(Arc::new(EditsFirst(file.clone()))),
+        );
+        executor.checkpoints().begin_turn("edit, then run");
+        executor
+            .execute(
+                "modify_file",
+                &args(&[
+                    ("path", json!("a.txt")),
+                    ("old_text", json!("original")),
+                    ("new_text", json!("changed")),
+                ]),
+            )
+            .await
+            .unwrap();
+        executor
+            .execute(
+                "run_shell_command",
+                &args(&[("command", json!("echo done"))]),
+            )
+            .await
+            .unwrap();
         assert!(executor.checkpoints().undo(false).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "mine\n");
     }

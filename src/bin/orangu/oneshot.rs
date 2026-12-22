@@ -184,6 +184,10 @@ pub(crate) async fn run_prompt(
 pub(crate) async fn run_plain(context: OneshotContext) -> Result<()> {
     let mut session = OneshotSession::new(context).await?;
     session.ask_approval = true;
+    let shell = session.tools.shell().config();
+    session.tools = session
+        .tools
+        .with_shell(shell, Some(Arc::new(PlainApprover)));
     eprintln!(
         "orangu, plain mode. Type a prompt and press Enter; end a line with \\ to go on to \
          the next. /quit or Ctrl+D leaves."
@@ -238,6 +242,61 @@ async fn read_plain_prompt() -> Result<Option<String>> {
     .await?
 }
 
+/// `--plain`'s question before a shell command that needs approval.
+struct PlainApprover;
+
+impl orangu::shell_policy::ShellApprover for PlainApprover {
+    fn ask(
+        &self,
+        request: orangu::shell_policy::ShellRequest,
+    ) -> tokio::sync::oneshot::Receiver<orangu::shell_policy::ShellAnswer> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = reply.send(ask_shell_approval(&request));
+        });
+        answer
+    }
+}
+
+fn ask_shell_approval(
+    request: &orangu::shell_policy::ShellRequest,
+) -> orangu::shell_policy::ShellAnswer {
+    use orangu::shell_policy::ShellAnswer;
+    let who = request.agent.as_deref().unwrap_or("The model");
+    eprintln!(
+        "\n{who} asks to run this shell command in {}:",
+        request.cwd.display()
+    );
+    eprintln!("{}", crate::shell_approval::visible(&request.command));
+    if let Some(why) = &request.unsandboxed {
+        eprintln!("There is no sandbox here ({why}): it would run with your own rights.");
+    }
+    eprint!(
+        "Allow it? y = yes, t = always {}, n [reason] = no: ",
+        crate::shell_approval::covered(&request.grant)
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return ShellAnswer::Deny(None);
+    }
+    let answer = answer.trim();
+    match answer.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some('y') => ShellAnswer::Once,
+        Some('t') => ShellAnswer::Session,
+        _ => ShellAnswer::Deny(refusal_reason(answer)),
+    }
+}
+
+/// The reason after the `n` of a refusal, if any was given.
+fn refusal_reason(answer: &str) -> Option<String> {
+    answer
+        .strip_prefix(['n', 'N'])
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string)
+}
+
 /// `--plain`'s question before an MCP call that needs approval: the tool,
 /// its server and arguments, then y (once), t (this tool from now on), or
 /// n (no; anything after it is the reason the model is given).
@@ -287,14 +346,7 @@ fn ask_tool_approval(
             tools.grant_mcp_tool(name);
             ToolApproval::Allow
         }
-        _ => {
-            let reason = answer
-                .strip_prefix(['n', 'N'])
-                .map(str::trim)
-                .filter(|reason| !reason.is_empty())
-                .map(str::to_string);
-            ToolApproval::Deny(reason)
-        }
+        _ => ToolApproval::Deny(refusal_reason(answer)),
     }
 }
 
@@ -357,6 +409,7 @@ impl OneshotSession {
         .with_web_search(config.web_search.clone())
         .with_diagnostics(config.diagnostics.clone())
         .with_ssh(orangu::ssh::SshSessions::for_mode(config.ssh, None))
+        .with_shell(config.shell, None)
         .with_llms(config.llms.clone())
         .with_subagent_depth(config.subagent_depth);
         let (tools, agent_prompt) = match orangu::agents::custom::main_agent() {

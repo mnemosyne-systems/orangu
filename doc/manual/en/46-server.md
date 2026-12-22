@@ -2756,8 +2756,8 @@ a model that reads none is refused with a `400`.
 The built-in web console (see **Web UI** below) is configured in its own
 section, and **having that section at all is what enables it**. A config
 with no `[web]` binds no second listener; `-i`/`--init` asks
-`Add web console` and then `host`, `port`, `reexec`, `delete`, `download`
-and `password`, or writes no section at all.
+`Add web console` and then `host`, `port`, `reexec`, `delete`, `download`,
+`password` and `allowed_hosts`, or writes no section at all.
 
 ```ini
 [web]
@@ -2876,8 +2876,8 @@ to the name …*, add that name to `allowed_hosts`.
 A second, dedicated Prometheus listener, configured the same way as `[web]`
 above — **having this section at all is what enables it**. A config with no
 `[prometheus]` binds no third listener; `-i`/`--init` asks `Add Prometheus
-metrics` and then `host`, `port` and, for a `host` other machines can reach,
-`allow_open`, or writes no section at all. See **Monitoring: `/metrics` and `/ready`** above for what it serves
+metrics` and then `host`, `port`, for a `host` other machines can reach
+`allow_open`, and `allowed_hosts`, or writes no section at all. See **Monitoring: `/metrics` and `/ready`** above for what it serves
 and why it carries no `api_key` check.
 
 ```ini
@@ -3292,8 +3292,9 @@ answer leaves the server reachable off this machine**; blank writes no key.
 It also asks `Add Prometheus
 metrics` (default yes) — declining
 writes no `[prometheus]` section at all; accepting prompts for a `host`
-(suggesting `127.0.0.1`), a `port` (suggesting `8300`) and, for a `host` other
-machines can reach, `allow_open` (default no), and writes a `[prometheus]`
+(suggesting `127.0.0.1`), a `port` (suggesting `8300`), for a `host` other
+machines can reach `allow_open` (default no), and `allowed_hosts` (blank for
+none), and writes a `[prometheus]`
 section.
 Then `Add workers` (default yes) — declining writes no `[workers]` section;
 accepting prompts for a `host` (defaulting to the API's), a `port`

@@ -688,7 +688,7 @@ fn web_password(configured: Option<&String>) -> Option<String> {
 /// Parses an `allowed_hosts` key: names separated by commas, without scheme
 /// or port. Written with either, a name would never match and the listener
 /// would refuse the very address it was added for, so that is an error here.
-fn parse_allowed_hosts(section: &str, value: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_allowed_hosts(section: &str, value: &str) -> Result<Vec<String>> {
     value
         .split(',')
         .map(str::trim)

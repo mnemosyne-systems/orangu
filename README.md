@@ -152,6 +152,7 @@ A high-performance inference engine built entirely in Rust:
 ### Extensibility: MCP, Agents, Skills & Knowledge
 
 - **Model Context Protocol (MCP)**: Native client for Streamable HTTP and stdio MCP servers, dynamically exposing remote tools to the model with configurable user approval policies (`prompt`, `writes`, `auto`, `deny`).
+- **Shell Policy**: `[orangu].shell` decides how the model's shell commands run: at once (`auto`, the default), after you approve them (`prompt`), inside a bubblewrap sandbox on Linux (`sandbox`), or not at all (`deny`).
 - **Agent Skills (`SKILL.md`)**: Automatically discovers and registers modular domain skills from `~/.orangu/skills/`, `~/.agents/skills/`, and workspace folders.
 - **Cross-Session Memory (`AGENTS.md`)**: Persistent project rules and instructions automatically loaded from `AGENTS.md` in the workspace or home directory.
 - **Subagents**: Exploration, test and doc writing, document writing, web research and SSH transfers each run in a fresh subagent that returns only its answer; `/fork` starts a background one and `/tasks` follows them. Custom agents and hooks in Claude Code's format load as they are (`/agents`).

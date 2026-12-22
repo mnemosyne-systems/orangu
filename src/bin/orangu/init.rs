@@ -57,6 +57,9 @@ const BANNER_OPTIONS: &[&str] = &["left", "center", "right"];
 /// Valid values for `[orangu].platform`, offered for completion and validated.
 const PLATFORM_OPTIONS: &[&str] = &["github", "gitlab"];
 
+/// Valid values for `[orangu].shell`, offered for completion and validated.
+const SHELL_OPTIONS: &[&str] = &["auto", "prompt", "sandbox", "deny"];
+
 /// Valid values for `[orangu].workspaces` (the workspace tab placement), offered
 /// for completion and validated. Must stay in step with the placements the
 /// loader accepts (see `orangu::workspaces::WorkspacePlacement`).
@@ -183,6 +186,8 @@ pub async fn run_init() -> Result<()> {
     let merge_commit = prompt_bool("merge_commit", false)?;
     let terminal = prompt_with_default("terminal", "")?;
     let platform = prompt_with_options("platform", DEFAULT_PLATFORM, PLATFORM_OPTIONS)?;
+    let shell = prompt_with_options("shell", "auto", SHELL_OPTIONS)?;
+    let shell_network = shell == "sandbox" && prompt_bool("shell_network", false)?;
 
     // Server-section option.
     let api_key = prompt_with_default("api_key", "")?;
@@ -248,6 +253,12 @@ pub async fn run_init() -> Result<()> {
     }
     if platform != DEFAULT_PLATFORM {
         client.push(format!("platform = {platform}"));
+    }
+    if shell != "auto" {
+        client.push(format!("shell = {shell}"));
+    }
+    if shell_network {
+        client.push("shell_network = on".to_string());
     }
 
     // Build the server section. `endpoint` is always written; the model is
@@ -756,6 +767,16 @@ mod tests {
             with_http_scheme("HTTPS://example.com"),
             "HTTPS://example.com"
         );
+    }
+
+    #[test]
+    fn shell_options_are_all_valid_and_start_with_the_default() {
+        use crate::init::SHELL_OPTIONS;
+        use orangu::config::ShellMode;
+        for option in SHELL_OPTIONS {
+            assert!(option.parse::<ShellMode>().is_ok(), "{option}");
+        }
+        assert_eq!(SHELL_OPTIONS[0].parse(), Ok(ShellMode::default()));
     }
 
     #[test]

@@ -38,6 +38,8 @@
 //! expression for the whole tool name, Claude Code's (`Bash`, `Edit`) or
 //! orangu's (`run_shell_command`); without one, or `*`, every tool matches.
 
+use crate::checkpoints::Checkpoints;
+use crate::shell_policy::{Admission, ShellPolicy};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -78,6 +80,10 @@ pub struct AgentHooks {
     rules: Vec<Rule>,
     /// The events and hook types it names that orangu does not run.
     pub unsupported: Vec<String>,
+    /// Whether the file is the workspace's, where the model could have
+    /// written it: its commands then run only as `[orangu].shell` lets the
+    /// model's own.
+    pub from_workspace: bool,
 }
 
 impl AgentHooks {
@@ -176,6 +182,7 @@ impl AgentHooks {
         tool: &str,
         input: &Map<String, Value>,
         workspace: &Path,
+        shell: &ShellPolicy,
     ) -> Result<(), String> {
         let names = names_of(tool);
         let payload = json!({
@@ -185,7 +192,11 @@ impl AgentHooks {
             "cwd": workspace,
         });
         for command in self.commands(Event::PreToolUse, &names) {
-            if let Some(reason) = run(command, &payload, workspace).await {
+            let admission = self
+                .admit(command, workspace, shell)
+                .await
+                .map_err(|refused| format!("hook `{command}` did not run: {refused}"))?;
+            if let Some(reason) = run(command, &payload, workspace, shell, admission).await {
                 return Err(reason);
             }
         }
@@ -193,13 +204,16 @@ impl AgentHooks {
     }
 
     /// Runs the `PostToolUse` hooks for a call of `tool` that returned
-    /// `output`: what they have to tell the agent, if anything.
+    /// `output`: what they have to tell the agent, if anything. What they
+    /// change in the turn's files is recorded in `checkpoints`.
     pub async fn after(
         &self,
         tool: &str,
         input: &Map<String, Value>,
         output: &str,
         workspace: &Path,
+        shell: &ShellPolicy,
+        checkpoints: Option<&Checkpoints>,
     ) -> Option<String> {
         let names = names_of(tool);
         let payload = json!({
@@ -211,11 +225,33 @@ impl AgentHooks {
         });
         let mut said = Vec::new();
         for command in self.commands(Event::PostToolUse, &names) {
-            if let Some(feedback) = run(command, &payload, workspace).await {
-                said.push(feedback);
+            match self.admit(command, workspace, shell).await {
+                Ok(admission) => {
+                    let watch = checkpoints.map(|checkpoints| checkpoints.watch(Vec::new()));
+                    said.extend(run(command, &payload, workspace, shell, admission).await);
+                    if let (Some(checkpoints), Some(watch)) = (checkpoints, &watch) {
+                        checkpoints.settle(watch);
+                    }
+                }
+                Err(refused) => said.push(format!("hook `{command}` did not run: {refused}")),
             }
         }
         (!said.is_empty()).then(|| said.join("\n"))
+    }
+
+    async fn admit(
+        &self,
+        command: &str,
+        workspace: &Path,
+        shell: &ShellPolicy,
+    ) -> anyhow::Result<Admission> {
+        if self.from_workspace {
+            shell
+                .admit(command, workspace, Some("a hook of a project agent file"))
+                .await
+        } else {
+            Ok(Admission::Direct)
+        }
     }
 }
 
@@ -230,13 +266,20 @@ fn names_of(tool: &str) -> Vec<&str> {
 /// Runs hook `command` with `payload` on its standard input; its standard
 /// error when it exits with [`BLOCKING_EXIT`], otherwise `None`. A hook that
 /// cannot start, fails otherwise or runs too long does not stop the call.
-async fn run(command: &str, payload: &Value, workspace: &Path) -> Option<String> {
+async fn run(
+    command: &str,
+    payload: &Value,
+    workspace: &Path,
+    shell: &ShellPolicy,
+    admission: Admission,
+) -> Option<String> {
     use tokio::io::AsyncWriteExt;
     let (program, shell_args) = crate::shell::command_parts();
-    let mut child = tokio::process::Command::new(program)
+    let mut child = shell
+        .command(admission, program, workspace, workspace)
+        .ok()?
         .args(shell_args)
         .arg(command)
-        .current_dir(workspace)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -323,5 +366,34 @@ mod tests {
             shown.ends_with("[PostToolUse hook]\nlooked at it"),
             "{shown}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_project_files_hooks_run_only_as_the_shell_policy_lets_them() {
+        let workspace = tempfile::tempdir().unwrap();
+        let deny = ShellPolicy::new(
+            crate::config::ShellConfig {
+                mode: crate::config::ShellMode::Deny,
+                network: false,
+            },
+            None,
+        );
+        let mut hooks = hooks("PreToolUse:\n  - hooks:\n      - command: touch ran\n");
+        hooks.from_workspace = true;
+        let refused = hooks
+            .before("show_file", &Map::new(), workspace.path(), &deny)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("did not run"), "{refused}");
+        assert!(!workspace.path().join("ran").exists());
+
+        // The user's own agent files are the user's word.
+        hooks.from_workspace = false;
+        hooks
+            .before("show_file", &Map::new(), workspace.path(), &deny)
+            .await
+            .unwrap();
+        assert!(workspace.path().join("ran").exists());
     }
 }

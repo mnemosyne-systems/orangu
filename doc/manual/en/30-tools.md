@@ -403,6 +403,66 @@ Behavior:
 - Output is intercepted and compressed before being sent to the LLM to prevent flooding the context window. Native slash commands (like `/diff`, `/log`, `/build`) execute locally and display their full output to the user, but when this output is injected into the model's context, it is compressed and tracked via a cache identifier to ensure it is only transmitted once if unchanged.
 - Output is returned as pretty-printed JSON with `exit_code`, `stdout`, and `stderr`
 - `stdout` and `stderr` are each truncated to at most 20,000 characters
+- Whether it runs at once, asks first or runs in a sandbox is up to the shell policy below
+
+### Shell policy
+
+`[orangu].shell` says how a shell command the model writes may run:
+
+| `shell` | What happens |
+| :-- | :-- |
+| `auto` | It runs at once, with your own rights. The default |
+| `prompt` | You are shown the command and decide (see **Tool approvals** in the Terminal chapter). Where nobody can be asked, the tool is not offered |
+| `sandbox` | It runs at once in a sandbox. Where there is none, it asks as `prompt` does, and says why; it never runs unconfined without your answer |
+| `deny` | The tool is not offered |
+
+```ini
+[orangu]
+shell = sandbox
+shell_network = off
+```
+
+The policy holds for the main conversation and for every subagent, background
+ones included: they ask through the same panel, which names the subagent, and
+share what you allowed. When the tool is not offered, the model gets
+`search_text` instead, so it can still search the workspace. Commands you type
+yourself (`/shell`, `/build`, `/test`) are not affected.
+
+**Scheduled jobs** always use `auto`, whatever `shell` says, `deny` included: a
+prompt in `~/.orangu/schedule` runs its shell commands at once, with your own
+rights, and so do the subagents it starts.
+
+**Where nobody can be asked.** `orangu -p`, a workflow's loops and questions
+asked from the review screen have nobody to answer, and nothing allowed in the
+session carries over to them. With `prompt`
+they work without the shell tool; with `sandbox` they keep it as long as the
+sandbox works. `orangu --plain` asks on the terminal.
+
+**The sandbox** needs Linux and bubblewrap (`bwrap`). In it a command:
+
+- can write to the workspace, except its `.git`, and to a `/tmp` of its own that is gone when the command ends. Everything else is read-only
+- has no network, `localhost` included, unless `shell_network = on`
+- cannot see other processes or devices, nor the sockets under `/run` and `/tmp`: the session bus, the SSH agent, the display and container engines
+
+`.git` is read-only because Git runs programs its configuration and hooks
+name, and orangu itself runs Git outside the sandbox. A command can look at
+the history but not commit; `/commit` can. A tool that keeps its cache in your
+home directory finds it read-only: point the cache into the workspace or `/tmp`
+through the tool's own setting, or use `prompt`.
+
+What the sandbox does not do:
+
+- Hide files. A command can read whatever you can, and with `shell_network = on` it could send it somewhere
+- Vet the workspace. What the model wrote there runs with your rights once you build or test it yourself
+- Keep a directory without a `.git` from being made a Git repository, configuration and all. Open the top directory of a repository as the workspace
+
+**Other commands that run on their own.** The hooks of a project agent file
+follow the policy, since the model could have written the file; those of your
+own agent files run as they are. The checkers run after edits
+(`[orangu].diagnostics`) run in the sandbox with `sandbox`, and not at all
+where there is none. With `prompt` and `deny` they still run, and a checker
+such as `cargo check` runs the project's build scripts: set `diagnostics = off`
+to rule that out.
 
 ## Subagents
 
@@ -817,7 +877,9 @@ exits with 2 adds its standard error to the tool's result. Any other exit
 status lets the call go on, and a hook runs for at most 60 seconds. orangu
 runs `PreToolUse` and `PostToolUse` command hooks; other events and hook
 types are listed by `/agents` as not run. The hooks also apply with
-`--agent`.
+`--agent`. Those of a project agent file run only as `[orangu].shell` lets the
+model's own commands: a `PreToolUse` hook that may not run blocks the call. See
+**Shell policy** above.
 
 **`permissionMode: plan`** makes the agent read-only: every tool that
 changes the workspace is taken away. orangu's subagents never ask for

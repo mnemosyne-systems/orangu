@@ -66,6 +66,7 @@ pub mod safetensors;
 pub mod session;
 pub mod shell;
 pub mod shell_completions;
+pub mod shell_policy;
 pub mod skills;
 pub mod speech;
 pub mod ssh;

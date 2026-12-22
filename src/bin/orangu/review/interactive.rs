@@ -1202,6 +1202,8 @@ pub(crate) async fn run_review_request(
     print_screen_fn: &mut impl FnMut(ReviewScreenArgs<'_>),
 ) -> Result<ReviewRequestOutcome> {
     let checkpoint = session.checkpoint();
+    // The review screen has no place for an approval panel.
+    let tools = &tools.clone().with_shell(tools.shell().config(), None);
     let mut future = Box::pin(session.prompt(
         prompt,
         profile,

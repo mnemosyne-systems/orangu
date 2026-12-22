@@ -59,6 +59,45 @@ impl FromStr for SshMode {
     }
 }
 
+/// `[orangu].shell`: how a shell command the model writes may run (see
+/// [`crate::shell_policy`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum ShellMode {
+    /// At once, with the user's own rights.
+    #[default]
+    Auto,
+    /// Once the user agreed; refused where nobody can be asked.
+    Prompt,
+    /// Inside bubblewrap; where that does not work, as `Prompt`.
+    Sandbox,
+    /// Not at all: the tool is not offered.
+    Deny,
+}
+
+impl FromStr for ShellMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "prompt" => Ok(Self::Prompt),
+            "sandbox" => Ok(Self::Sandbox),
+            "deny" => Ok(Self::Deny),
+            other => Err(format!(
+                "expected auto, prompt, sandbox or deny, not '{other}'"
+            )),
+        }
+    }
+}
+
+/// `[orangu].shell` and `shell_network`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ShellConfig {
+    pub mode: ShellMode,
+    /// Whether the sandbox leaves the network on.
+    pub network: bool,
+}
+
 /// `[orangu].output`: how an answer is given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum OutputMode {
@@ -141,6 +180,7 @@ pub struct ClientAppConfiguration {
     pub web_search: Vec<crate::web_search::Engine>,
     /// `[orangu].ssh`: whether `use_ssh` is offered, and who approves hosts.
     pub ssh: SshMode,
+    pub shell: ShellConfig,
     /// `[orangu].diagnostics`, `diagnostics_command`, `diagnostics_timeout`.
     pub diagnostics: crate::diagnostics::DiagnosticsConfig,
     /// `[orangu].knowledge`: knowledge bundles to read besides the ones in
@@ -527,6 +567,22 @@ pub fn load_client_configuration(path: &Path) -> Result<ClientAppConfiguration> 
     let subagent_depth = parse_client_field(&client, "subagent_depth", default_subagent_depth)?;
     let subagent_background = parse_client_field(&client, "subagent_background", || false)?;
     let ssh = parse_client_field(&client, "ssh", SshMode::default)?;
+    let shell = ShellConfig {
+        mode: parse_client_field(&client, "shell", ShellMode::default)?,
+        network: match client
+            .get("shell_network")
+            .map(|v| v.to_lowercase())
+            .as_deref()
+        {
+            None | Some("off" | "false" | "0" | "no") => false,
+            Some("on" | "true" | "1" | "yes") => true,
+            Some(other) => {
+                return Err(anyhow!(
+                    "invalid value for [{CLIENT_SECTION}].shell_network: expected on or off, not '{other}'"
+                ));
+            }
+        },
+    };
     let compact_at = parse_client_field(&client, "compact_at", || DEFAULT_COMPACT_AT)?;
     let knowledge = client
         .get("knowledge")
@@ -654,6 +710,7 @@ pub fn load_client_configuration(path: &Path) -> Result<ClientAppConfiguration> 
         theme,
         web_search,
         ssh,
+        shell,
         diagnostics,
         knowledge,
         speech_language,
@@ -1694,6 +1751,37 @@ mod tests {
         assert_eq!(parse("ssh = auto").unwrap(), SshMode::Auto);
         assert_eq!(parse("ssh = deny").unwrap(), SshMode::Deny);
         assert!(parse("ssh = maybe").is_err());
+    }
+
+    #[test]
+    fn parses_the_shell_policy_with_auto_by_default() {
+        let parse = |lines: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                file,
+                "[orangu]\nserver = main\n{lines}\n\n[main]\nendpoint = http://localhost:8100/v1\nmodel = model\n"
+            )
+            .unwrap();
+            load_client_configuration(file.path()).map(|conf| conf.shell)
+        };
+        assert_eq!(
+            parse("").unwrap(),
+            ShellConfig {
+                mode: ShellMode::Auto,
+                network: false
+            }
+        );
+        for (word, mode) in [
+            ("auto", ShellMode::Auto),
+            ("prompt", ShellMode::Prompt),
+            ("sandbox", ShellMode::Sandbox),
+            ("deny", ShellMode::Deny),
+        ] {
+            assert_eq!(parse(&format!("shell = {word}")).unwrap().mode, mode);
+        }
+        assert!(parse("shell_network = on").unwrap().network);
+        assert!(parse("shell = maybe").is_err());
+        assert!(parse("shell_network = maybe").is_err());
     }
 
     #[test]

@@ -255,27 +255,10 @@ impl McpApprovalRequest {
                 _ => ApprovalKey::Ignored,
             };
         }
-        if let Some(reason) = &mut self.reason {
-            return match code {
-                KeyCode::Enter => {
-                    let reason = reason.trim().to_string();
-                    ApprovalKey::Decided(ApprovalChoice::Deny(
-                        (!reason.is_empty()).then_some(reason),
-                    ))
-                }
-                KeyCode::Esc => {
-                    self.reason = None;
-                    ApprovalKey::Changed
-                }
-                KeyCode::Backspace => {
-                    reason.pop();
-                    ApprovalKey::Changed
-                }
-                KeyCode::Char(ch) => {
-                    reason.push(*ch);
-                    ApprovalKey::Changed
-                }
-                _ => ApprovalKey::Changed,
+        if self.reason.is_some() {
+            return match typed_reason(&mut self.reason, *code) {
+                Some(reason) => ApprovalKey::Decided(ApprovalChoice::Deny(reason)),
+                None => ApprovalKey::Changed,
             };
         }
         match code {
@@ -298,6 +281,26 @@ impl McpApprovalRequest {
             _ => ApprovalKey::Ignored,
         }
     }
+}
+
+/// One key while the reason for a refusal is typed: `Some` once `Enter` ends
+/// it, with the reason if there is one. `Esc` leaves the reason `None`, back
+/// at the choices.
+pub fn typed_reason(reason: &mut Option<String>, code: KeyCode) -> Option<Option<String>> {
+    let text = reason.as_mut()?;
+    match code {
+        KeyCode::Enter => {
+            let text = text.trim().to_string();
+            return Some((!text.is_empty()).then_some(text));
+        }
+        KeyCode::Esc => *reason = None,
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(ch) => text.push(ch),
+        _ => {}
+    }
+    None
 }
 
 /// What a call that writes a workspace file would change, from the common
