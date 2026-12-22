@@ -1503,6 +1503,7 @@ impl ToolExecutor {
             return Err(anyhow!("blocked by a PreToolUse hook: {reason}"));
         }
         let start = std::time::Instant::now();
+        let watch = self.watch_changes(name, arguments);
         let result = match name {
             "show_file" => self.show_file(arguments).await,
             "modify_file" => self.mutating(arguments, || self.modify_file(arguments)),
@@ -1581,6 +1582,9 @@ impl ToolExecutor {
             }
             _ => Err(anyhow!("unknown tool '{}'", name)),
         };
+        if let Some(watch) = &watch {
+            self.checkpoints.settle(watch);
+        }
         if result.is_ok()
             && let Ok(mut counts) = self.tool_counts.lock()
         {
@@ -1596,7 +1600,13 @@ impl ToolExecutor {
         }
         match (&self.agent_hooks, result) {
             (Some(hooks), Ok(output)) => {
-                match hooks.after(name, arguments, &output, &self.workspace).await {
+                // A hook may reformat what the tool wrote.
+                let watch = watch.map(|_| self.checkpoints.watch(Vec::new()));
+                let feedback = hooks.after(name, arguments, &output, &self.workspace).await;
+                if let Some(watch) = &watch {
+                    self.checkpoints.settle(watch);
+                }
+                match feedback {
                     Some(feedback) => Ok(format!("{output}\n\n[PostToolUse hook]\n{feedback}")),
                     None => Ok(output),
                 }
@@ -1804,15 +1814,36 @@ impl ToolExecutor {
         operation()
     }
 
+    /// Watches the turn's files while `name` runs, when it may change them.
+    fn watch_changes(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+    ) -> Option<crate::checkpoints::Watch> {
+        let paths = match name {
+            "modify_file" | "create_file" | "move_file" | "delete_file" | "create_directory"
+            | "move_directory" | "delete_directory" | "convert_document" => {
+                ["path", "target", "from", "to"]
+                    .into_iter()
+                    .filter_map(|key| self.path_argument(arguments, key))
+                    .collect()
+            }
+            "run_shell_command" => Vec::new(),
+            _ if self.mcp_for(name).is_some() => Vec::new(),
+            _ => return None,
+        };
+        Some(self.checkpoints.watch(paths))
+    }
+
+    fn path_argument(&self, arguments: &Map<String, Value>, key: &str) -> Option<PathBuf> {
+        let path = arguments.get(key)?.as_str()?;
+        self.resolve_workspace_path(path).ok()
+    }
+
     /// Saves what a file tool called with `arguments` is about to change:
     /// its `path` or `target`, or both ends of a `from`/`to` move.
     fn checkpoint(&self, arguments: &Map<String, Value>) {
-        let resolve = |key: &str| {
-            arguments
-                .get(key)
-                .and_then(Value::as_str)
-                .and_then(|path| self.resolve_workspace_path(path).ok())
-        };
+        let resolve = |key: &str| self.path_argument(arguments, key);
         if let (Some(from), Some(to)) = (resolve("from"), resolve("to")) {
             self.checkpoints.record_move(&from, &to);
         }
@@ -4334,6 +4365,47 @@ mod file_lifecycle_tool_tests {
         assert!(!workspace.path().join("made").exists());
         assert_eq!(restored.written, vec!["keep.txt"]);
         assert_eq!(restored.removed, vec!["made/new.txt", "moved.txt"]);
+    }
+
+    #[tokio::test]
+    async fn undo_after_a_cancelled_turn_tells_the_agents_writes_from_the_users() {
+        let workspace = tempfile::tempdir().unwrap();
+        let session = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("a.txt");
+        fs::write(&file, "original\n").unwrap();
+        let executor = ToolExecutor::with_config(
+            workspace.path(),
+            false,
+            300,
+            20,
+            Some(session.path().to_path_buf()),
+        );
+        let edit = args(&[
+            ("path", json!("a.txt")),
+            ("old_text", json!("original")),
+            ("new_text", json!("changed")),
+        ]);
+
+        // What a command does to the agent's file is the agent's too.
+        executor.checkpoints().begin_turn("edit and format");
+        executor.execute("modify_file", &edit).await.unwrap();
+        executor
+            .execute(
+                "run_shell_command",
+                &args(&[("command", json!("echo formatted > a.txt"))]),
+            )
+            .await
+            .unwrap();
+        executor.checkpoints().undo(false).expect("undo");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
+
+        // An edit by hand is not, even when a tool fails on it afterwards.
+        executor.checkpoints().begin_turn("edit");
+        executor.execute("modify_file", &edit).await.unwrap();
+        fs::write(&file, "mine\n").unwrap();
+        assert!(executor.execute("modify_file", &edit).await.is_err());
+        assert!(executor.checkpoints().undo(false).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine\n");
     }
 
     #[tokio::test]
