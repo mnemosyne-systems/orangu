@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#5c3a21">
+<title>Sign in · orangu-server</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<link rel="stylesheet" href="/static/app.css">
+<script>
+  // The theme picked in the console, applied before first paint.
+  (() => {
+    const saved = localStorage.getItem("orangu-theme");
+    if (saved) document.documentElement.setAttribute("data-theme", saved);
+  })();
+</script>
+</head>
+<body>
+<main id="sign-in">
+  <form id="sign-in-form">
+    <h1>orangu-server</h1>
+    <!-- Password managers want a user name to file the password under. -->
+    <input type="text" name="username" value="orangu" autocomplete="username" hidden>
+    <label for="sign-in-password">Password</label>
+    <div id="sign-in-field">
+      <input id="sign-in-password" type="password" name="password" autocomplete="current-password" autocapitalize="none" spellcheck="false" required autofocus>
+      <button id="sign-in-eye" type="button" aria-label="Show password" title="Show password" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><line id="sign-in-eye-slash" x1="3" y1="3" x2="21" y2="21"/></svg>
+      </button>
+    </div>
+    <p id="sign-in-error" role="alert"></p>
+    <button id="sign-in-btn" type="submit">Sign in</button>
+  </form>
+</main>
+<script>
+  (() => {
+    const form = document.getElementById("sign-in-form");
+    const password = document.getElementById("sign-in-password");
+    const error = document.getElementById("sign-in-error");
+    const button = document.getElementById("sign-in-btn");
+    const eye = document.getElementById("sign-in-eye");
+    function showPassword(shown) {
+      password.type = shown ? "text" : "password";
+      eye.setAttribute("aria-pressed", String(shown));
+      eye.title = shown ? "Hide password" : "Show password";
+      eye.setAttribute("aria-label", eye.title);
+    }
+    eye.addEventListener("click", () => {
+      showPassword(password.type === "password");
+      password.focus();
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      // Hidden again before it is sent, so that the browser treats the field
+      // as a password and keeps it out of its form history.
+      showPassword(false);
+      error.textContent = "";
+      button.disabled = true;
+      try {
+        const res = await fetch("/api/sign-in", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: password.value }),
+        });
+        if (res.ok) {
+          location.reload();
+          return;
+        }
+        error.textContent = await res.text();
+      } catch {
+        error.textContent = "The server did not answer.";
+      }
+      button.disabled = false;
+      password.select();
+    });
+  })();
+</script>
+</body>
+</html>

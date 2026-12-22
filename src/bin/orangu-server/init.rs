@@ -16,10 +16,11 @@
 //! Interactive `--init` flow that writes `~/.orangu/orangu-server.conf`.
 
 use crate::config::{
-    DEFAULT_DRAFT_TOKENS, DEFAULT_READ_SIZE, HOST_ALL, HOST_ALL_ALIAS, KvCache, PROMETHEUS_SECTION,
-    Role, WEB_SECTION, WORKERS_SECTION, default_delete, default_download, default_host,
-    default_npu_cache_gb, default_npu_precompile, default_port, default_prometheus_port,
-    default_reexec, default_web_port, default_workers_port,
+    BUNDLED_HOST, DEFAULT_DRAFT_TOKENS, DEFAULT_READ_SIZE, HOST_ALL, HOST_ALL_ALIAS, KvCache,
+    PROMETHEUS_SECTION, Role, WEB_SECTION, WORKERS_SECTION, WebAccess, default_delete,
+    default_download, default_host, default_npu_cache_gb, default_npu_precompile, default_port,
+    default_prometheus_port, default_reexec, default_web_port, default_workers_port,
+    is_public_host,
 };
 use crate::workers::protocol::ActivationFormat;
 use anyhow::{Context, Result, anyhow};
@@ -142,16 +143,16 @@ pub fn run_init() -> Result<()> {
     // rather than a port that has to be guessed at (and `0` remembered as
     // the way to decline). Declining writes no `[web]` section at all.
     let web = if prompt_bool("Add web console", true)? {
-        // Defaults to the address the API just took, which is also what
-        // `[web].host` falls back to when the key is absent — so pressing
-        // Enter through this section puts the console wherever the API is,
-        // and answering differently is how the two get separated.
-        let web_host = prompt_host(&host)?;
+        // This machine only, wherever the API went: the console reads chats
+        // and changes the server, so putting it on the network is an answer
+        // somebody gives rather than one they inherit.
+        let web_host = prompt_host(BUNDLED_HOST)?;
         let web_port = prompt_line("port", &default_web_port().to_string())?;
         let reexec = prompt_bool("reexec", default_reexec())?;
         let delete = prompt_bool("delete", default_delete())?;
         let download = prompt_bool("download", default_download())?;
-        Some((web_host, web_port, reexec, delete, download))
+        let access = prompt_web_access(&web_host, !api_key.trim().is_empty())?;
+        Some((web_host, web_port, reexec, delete, download, access))
     } else {
         None
     };
@@ -159,11 +160,15 @@ pub fn run_init() -> Result<()> {
     // A section of its own, the same shape as the web console above. On by
     // default; declining writes no `[prometheus]` section at all.
     let metrics = if prompt_bool("Add Prometheus metrics", true)? {
-        // Defaults to the API's address, like the console's; answering
-        // differently is how a keyless metrics port stays off the network.
-        let metrics_host = prompt_host(&host)?;
+        // This machine only, like the console: the port checks no key.
+        let metrics_host = prompt_host(BUNDLED_HOST)?;
         let metrics_port = prompt_line("port", &default_prometheus_port().to_string())?;
-        Some((metrics_host, metrics_port))
+        let allow_open = is_public_host(&metrics_host)
+            && prompt_bool(
+                "allow_open (other machines can read the metrics, without a password)",
+                false,
+            )?;
+        Some((metrics_host, metrics_port, allow_open))
     } else {
         None
     };
@@ -254,7 +259,7 @@ pub fn run_init() -> Result<()> {
             path.display()
         ));
     }
-    if let Some((web_host, web_port, reexec, delete, download)) = &web {
+    if let Some((web_host, web_port, reexec, delete, download, access)) = &web {
         // `host` and `port` together, the same pair `[orangu-server]` writes
         // unconditionally above — a section that names where it listens
         // reads better than one that leaves half of it implied.
@@ -281,12 +286,16 @@ pub fn run_init() -> Result<()> {
                 if *download { "yes" } else { "no" }
             ));
         }
+        contents.push_str(&render_web_access(access));
     }
-    if let Some((metrics_host, metrics_port)) = &metrics {
+    if let Some((metrics_host, metrics_port, allow_open)) = &metrics {
         contents.push_str(&format!(
             "\n[{PROMETHEUS_SECTION}]\nhost = {metrics_host}\nport = {}\n",
             metrics_port.trim()
         ));
+        if *allow_open {
+            contents.push_str("allow_open = yes\n");
+        }
     }
     if let Some(workers) = &workers {
         contents.push_str(&workers.render());
@@ -1113,24 +1122,6 @@ fn host_completion_options(interfaces: &[(String, IpAddr)]) -> Vec<HostOption> {
 /// hostname the machine resolves, or an address on an interface that only
 /// exists once this config is deployed elsewhere, are both legitimate, and
 /// `bind` reports the ones that aren't at startup.
-/// Whether this bind address makes the server reachable from another machine.
-///
-/// `all` and `0.0.0.0`/`::` obviously do; a literal address that is not a
-/// loopback one does too, and answering `192.168.1.10` is a perfectly ordinary
-/// way to reach this state. Anything unparseable is treated as public, because
-/// guessing wrong in that direction costs a longer label, where guessing wrong
-/// the other way is silence about an exposed server.
-fn is_public_host(host: &str) -> bool {
-    let host = host.trim();
-    if host.eq_ignore_ascii_case(HOST_ALL) || host.eq_ignore_ascii_case(HOST_ALL_ALIAS) {
-        return true;
-    }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => !ip.is_loopback(),
-        Err(_) => true,
-    }
-}
-
 fn prompt_host(default: &str) -> Result<String> {
     let config = Config::builder()
         .completion_type(rustyline::CompletionType::List)
@@ -1887,7 +1878,57 @@ impl WorkersAnswers {
     }
 }
 
-/// A random `[workers].secret`: 128 bits as hex.
+/// Asks who may use the console, which matters once `host` puts it where
+/// other machines reach it: then it takes a password, or an explicit answer
+/// that it needs none. `has_api_key`: whether the API's key, which the
+/// console takes when it has no password of its own, already answers that.
+fn prompt_web_access(host: &str, has_api_key: bool) -> Result<WebAccess> {
+    let mut access = WebAccess::default();
+    if !is_public_host(host) {
+        let label = match has_api_key {
+            true => "password (blank = the api_key)",
+            false => "password (blank = none, only this machine can connect)",
+        };
+        access.password = Some(prompt_line(label, "")?);
+    } else if has_api_key {
+        access.password = Some(prompt_line("password (blank = the api_key)", "")?);
+    } else {
+        match prompt_choice(
+            "password (generate, type or none; the console is reachable off this machine)",
+            "generate",
+            &["generate", "type", "none"],
+        )?
+        .as_str()
+        {
+            "type" => access.password = Some(prompt_required("password")?),
+            "none" => access.allow_open = true,
+            _ => {
+                let password = new_secret();
+                println!("password: {password}");
+                access.password = Some(password);
+            }
+        }
+    }
+    access.password = access
+        .password
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    Ok(access)
+}
+
+/// The `[web]` lines `access` comes to; none for the defaults.
+fn render_web_access(access: &WebAccess) -> String {
+    let mut lines = String::new();
+    if let Some(password) = &access.password {
+        lines.push_str(&format!("password = {password}\n"));
+    }
+    if access.allow_open {
+        lines.push_str("allow_open = yes\n");
+    }
+    lines
+}
+
+/// A random `[workers].secret` or console password: 128 bits as hex.
 fn new_secret() -> String {
     let bits: [u8; 16] = rand::random();
     bits.iter().map(|b| format!("{b:02x}")).collect()
@@ -1962,12 +2003,31 @@ mod tests {
         ] {
             assert!(is_public_host(public), "{public:?} should warn");
         }
-        for private in ["127.0.0.1", "::1", "  127.0.0.1  "] {
+        for private in ["127.0.0.1", "::1", "  127.0.0.1  ", "localhost"] {
             assert!(!is_public_host(private), "{private:?} should not warn");
         }
     }
 
     use super::*;
+
+    /// What the wizard writes about console access is what the loader reads
+    /// back, and a console left at its defaults writes nothing.
+    #[test]
+    fn the_console_access_lines_round_trip() {
+        assert_eq!(render_web_access(&WebAccess::default()), "");
+        let access = WebAccess {
+            password: Some("open sesame".to_string()),
+            allow_open: true,
+            ..WebAccess::default()
+        };
+        let sections = orangu::config::parse_ini_sections(&format!(
+            "[{WEB_SECTION}]\n{}",
+            render_web_access(&access)
+        ))
+        .unwrap();
+        assert_eq!(sections[WEB_SECTION]["password"], "open sesame");
+        assert_eq!(sections[WEB_SECTION]["allow_open"], "yes");
+    }
     use orangu::model_spec::ModelGroup;
 
     fn group(label: &str) -> ModelGroup {

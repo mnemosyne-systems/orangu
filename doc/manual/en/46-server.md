@@ -134,7 +134,8 @@ the address on the line above: two `No`s beside a loopback bind are the
 default and are fine, and the same two beside `0.0.0.0` mean the machine is
 serving an inference engine to the network unauthenticated and in the clear.
 `api_key` and `tls_cert`/`tls_key` under **Configuration** below are the
-settings that answer them.
+settings that answer them. With a web console there is a third row, `UI
+sign-in`: whether the console asks for a password (see **Signing in** below).
 
 `Speech` and `TTS` say whether a speech-to-text model (`speech`) and a
 text-to-speech model (`tts`) were loaded beside the model. See the
@@ -1464,9 +1465,11 @@ Role       all
 Listen     API all:8100, console all:8200
 ```
 
-The `Listen` line spells out in full what the bundle will be reachable on,
-defaults included. Without any of these flags a bundle keeps the built-in
-`127.0.0.1:8100` and `127.0.0.1:8200`.
+The `Listen` line spells out in full where the bundle will listen,
+defaults included. The console is on that address only when the bundle is
+started with a password for it, `ORANGU_WEB_PASSWORD` or `ORANGU_API_KEY` in
+its environment; without one it is served on `127.0.0.1`. Without any of these
+flags a bundle keeps the built-in `127.0.0.1:8100` and `127.0.0.1:8200`.
 
 The address is checked at build time rather than left for the target machine's
 `bind` to reject: `--host` accepts `all`, `*`, or a literal IP address, and a
@@ -1532,7 +1535,8 @@ the same server, because it _is_ the same binary with bytes after it.
 file (or, for a bundle, the built-in defaults) resolved to:
 
 ```sh
-./orangu-server-bundle-x86_64 --host all              # every interface, not just loopback
+./orangu-server-bundle-x86_64 --host all              # the API on every interface, not just loopback
+ORANGU_WEB_PASSWORD=… ./orangu-server-bundle-x86_64 --host all  # the web console too
 ./orangu-server-bundle-x86_64 --host 0.0.0.0          # the same thing, spelled out
 ./orangu-server-bundle-x86_64 --port 9100 --web 9300  # both listeners moved
 ./orangu-server-bundle-x86_64 --web 0                 # web console off
@@ -1547,16 +1551,18 @@ _default_, pass the same flags to `bundle` itself (see **Baking in the
 address** above).
 
 It moves the **web console with the API**, since the two share an address
-unless something says otherwise. The one exception is a config file that set
-`[web].host` explicitly: that address stands, so an API deliberately separated
-from the console cannot be exposed in a way that quietly exposes the console
-too. Use `--web 0` to turn the console off entirely when only the API should be
-reachable.
+unless something says otherwise. There are two exceptions. A config file that
+set `[web].host` explicitly keeps that address, so an API deliberately
+separated from the console cannot be exposed in a way that quietly exposes the
+console too. And a console without a password stays on `127.0.0.1` (see
+**Signing in** below). Use `--web 0` to turn the console off entirely when only
+the API should be reachable.
 
-`--metrics` moves with `--host` the same way the API does — there is no
-separate metrics host to keep it on. It is `0` (disabled) unless a config file
-or this flag names a port, since that listener carries no `api_key` check at
-all — see **Monitoring: `/metrics` and `/ready`** above.
+`--metrics` moves with `--host` too, unless the config file sets
+`[prometheus].host`, but only a config with `[prometheus].allow_open = yes`
+serves it beyond `127.0.0.1`. It is `0` (disabled) unless a config file or
+this flag names a port, since that listener carries no `api_key` check at all
+— see **Monitoring: `/metrics` and `/ready`** above.
 
 Where to listen is the setting that is routinely per-_run_ rather than
 per-machine — a second server alongside one already on 8100, a port a firewall
@@ -2143,24 +2149,23 @@ shown.
 | `log_path`              | `orangu-server.log` in the start directory | the file `log_type = file` writes to; `~` is expanded, a missing directory created                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `web`                   | `0`                                        | the pre-section spelling of `[web].port`, still honored when the file has no `[web]` section and ignored when it does                                                                                                                                                                                                                                                                                                                                                                                |
 
-| `[web]`    | default                        | what it does                                      |
-| :--------- | :----------------------------- | :------------------------------------------------ |
-| `port`     | `8200`                         | web console port; `0` disables it                 |
-| `host`     | follows `[orangu-server].host` | bind address for the console alone                |
-| `reexec`   | `yes`                          | let the console switch the served model           |
-| `delete`   | `yes`                          | let the console delete models from disk           |
-| `[web]`    | default                        | what it does                                      |
-| :--------- | :----------------------------- | :------------------------------------------------ |
-| `port`     | `8101`                         | web console port; `0` disables it                 |
-| `host`     | follows `[orangu-server].host` | bind address for the console alone                |
-| `reexec`   | `yes`                          | let the console switch the served model           |
-| `delete`   | `yes`                          | let the console delete models from disk           |
-| `download` | `yes`                          | let the console download models from Hugging Face |
+| `[web]`         | default                        | what it does                                      |
+| :-------------- | :----------------------------- | :------------------------------------------------ |
+| `port`          | `8200`                         | web console port; `0` disables it                 |
+| `host`          | follows `[orangu-server].host` | bind address for the console alone                |
+| `reexec`        | `yes`                          | let the console switch the served model           |
+| `delete`        | `yes`                          | let the console delete models from disk           |
+| `download`      | `yes`                          | let the console download models from Hugging Face |
+| `password`      | `[orangu-server].api_key`      | password the console asks for                     |
+| `allow_open`    | `no`                           | serve other machines without a password           |
+| `allowed_hosts` | none                           | further names the console answers to              |
 
-| `[prometheus]` | default                        | what it does                                                                                 |
-| :------------- | :----------------------------- | :------------------------------------------------------------------------------------------- |
-| `port`         | `8300`                         | dedicated, **unauthenticated** Prometheus `/metrics` port; the section's absence disables it |
-| `host`         | follows `[orangu-server].host` | bind address for the metrics listener alone                                                  |
+| `[prometheus]`  | default                        | what it does                                                                                 |
+| :-------------- | :----------------------------- | :------------------------------------------------------------------------------------------- |
+| `port`          | `8300`                         | dedicated, **unauthenticated** Prometheus `/metrics` port; the section's absence disables it |
+| `host`          | follows `[orangu-server].host` | bind address for the metrics listener alone                                                  |
+| `allow_open`    | `no`                           | serve the metrics to other machines                                                          |
+| `allowed_hosts` | none                           | further names the metrics listener answers to                                                |
 
 | `[workers]`           | default                        | what it does                                                                                         |
 | :-------------------- | :----------------------------- | :--------------------------------------------------------------------------------------------------- |
@@ -2202,7 +2207,8 @@ a deleted one and an added one.
 | `approval_mode` | `writes`   | approval policy recorded for it: `auto`, `prompt`, `writes`, `deny` |
 
 Environment variables override the file where one exists: `ORANGU_API_KEY` for
-`api_key` and `ORANGU_KV_CACHE` for `kv_cache`. Both exist so a secret or a
+`api_key`, `ORANGU_WEB_PASSWORD` for `[web].password` and `ORANGU_KV_CACHE` for
+`kv_cache`. They exist so a secret or a
 sweep does not have to be written into a file — see the tuning-variable table
 in the _Inference server internals_ chapter for the rest.
 
@@ -2227,9 +2233,9 @@ port = 8300
 No `[prometheus]` section (default), and worth being deliberate about adding
 one: this listener carries **no `api_key` check**, even when one is
 configured for everything else — the point is a scrape target that doesn't
-need the bearer token. Bind it only where that is actually fine — behind a
-firewall, on an interface a scraper alone can reach, or on loopback for a
-local Prometheus. Its `host` defaults to `[orangu-server].host` (and follows
+need the bearer token. It serves this machine alone until `allow_open = yes`
+lets others read it, which belongs only where that is actually fine: behind a
+firewall, or on an interface a scraper alone can reach. Its `host` defaults to `[orangu-server].host` (and follows
 `--host`); set `[prometheus].host` to bind it elsewhere, as `[web].host`
 does. `--metrics` overrides the config file's port for one run, the same way
 `--port`/`--web` do.
@@ -2750,8 +2756,8 @@ a model that reads none is refused with a `400`.
 The built-in web console (see **Web UI** below) is configured in its own
 section, and **having that section at all is what enables it**. A config
 with no `[web]` binds no second listener; `-i`/`--init` asks
-`Add web console` and then `host`, `port`, `reexec`, `delete` and
-`download`, or writes no section at all.
+`Add web console` and then `host`, `port`, `reexec`, `delete`, `download`
+and `password`, or writes no section at all.
 
 ```ini
 [web]
@@ -2760,6 +2766,7 @@ port = 8200
 reexec = yes
 delete = yes
 download = yes
+password = correct horse battery staple
 ```
 
 - `port` — where the console listens, bound alongside `[orangu-server].port`
@@ -2767,11 +2774,21 @@ download = yes
   but says nothing, which is also what `-i`/`--init` offers.
 - `host` — the address it binds, prompted for with the same interface
   completion and ghost suggestion `[orangu-server].host` gets, and defaulting
-  to whatever that was just answered. **When the key is absent it falls back
-  to `[orangu-server].host`**, so an ordinary config names one host and both
-  listeners use it; answering differently is how the two get separated — an
-  API on `all` for the machines that consume it, with the console kept on
-  `127.0.0.1`.
+  to `127.0.0.1`, this machine only. **When the key is absent it falls back
+  to `[orangu-server].host`**. Reaching the console from another machine also
+  takes a password — see **Signing in** below.
+- `password` — what the console asks for before it shows anything. Unset, it
+  is `[orangu-server].api_key`; with neither, the console asks for nothing and
+  serves this machine alone. `ORANGU_WEB_PASSWORD` overrides the file.
+- `allow_open` — serve other machines without a password (default `no`, same
+  spellings as `reexec`). Anyone who can reach the port can then read every
+  chat, and load, download and delete models; the log says so at startup and
+  the console on every page.
+- `allowed_hosts` — names, separated by commas, the console answers to besides
+  its addresses and the machine's own name. A reverse proxy's public name goes
+  here, and so does a name the local DNS gives the machine:
+  `allowed_hosts = console.example.com, den.lan`. Names only, without
+  `http://`, a port or wildcards.
 - `reexec` — whether the console's model manager may load a different model
   (default `yes`; `no`/`true`/`false`/`on`/`off`/`1`/`0` are all accepted).
   On a `[workers]` node it is also whether the node may switch to its
@@ -2804,23 +2821,71 @@ download = yes
 
 `web = <port>` under `[orangu-server]` is what this replaced, and still
 works: a configuration written against it goes on serving the console on
-that port, with `host`, `reexec`, `delete` and `download` at their
-defaults. A `[web]` section
+that port, with every `[web]` key at its default. A `[web]` section
 takes precedence over it wherever both appear.
+
+### Signing in
+
+A console that has a password shows a sign-in page and nothing else until it
+is given. The eye in the password field shows what has been typed. The
+password is `[web].password`, or `[orangu-server].api_key` when
+that is unset. Signing in lasts 30 days, across restarts and model switches,
+and the button at the right of the top bar signs that browser out. To end every
+session, change the password, or delete `~/.orangu/server/console.key` and
+restart the server.
+
+**Without a password, the console serves this machine alone.** Where the
+configuration or `--host` puts it on another address, it listens on
+`127.0.0.1` instead and the log says so; the API is not affected.
+`allow_open = yes` serves it on that address all the same.
+
+To use the console from a phone or another computer:
+
+```ini
+[web]
+host = all
+port = 8200
+password = correct horse battery staple
+```
+
+Five wrong passwords in a row make the address they came from wait 30 seconds,
+and each further one twice as long, up to 16 minutes.
+
+The password and the chats cross the network as they are typed unless the
+server serves HTTPS: with `tls_cert` and `tls_key` set, the console is served
+over TLS with the same certificate as the API. From outside the local network,
+reach the console through SSH or a VPN rather than an open port:
+
+```sh
+ssh -L 8200:127.0.0.1:8200 you@server     # then open http://localhost:8200
+```
+
+**Which requests are answered.** A web page open in the same browser could
+otherwise send requests to the console, even one on `127.0.0.1`. So, with or
+without a password, the console answers a request only when
+
+- the address it was sent to is an IP address, `localhost`, this machine's
+  name (also with `.local`), or a name in `allowed_hosts`; and
+- it comes from the console's own page, or from no page at all.
+
+Anything else gets a `403`. When a browser shows *this server does not answer
+to the name …*, add that name to `allowed_hosts`.
 
 ### The `[prometheus]` section
 
 A second, dedicated Prometheus listener, configured the same way as `[web]`
 above — **having this section at all is what enables it**. A config with no
-`[prometheus]` binds no third listener; `-i`/`--init` asks `Add a dedicated
-Prometheus metrics endpoint` and then `host` and `port`, or writes no section
-at all. See **Monitoring: `/metrics` and `/ready`** above for what it serves
+`[prometheus]` binds no third listener; `-i`/`--init` asks `Add Prometheus
+metrics` and then `host`, `port` and, for a `host` other machines can reach,
+`allow_open`, or writes no section at all. See **Monitoring: `/metrics` and `/ready`** above for what it serves
 and why it carries no `api_key` check.
 
 ```ini
 [prometheus]
-host = 127.0.0.1
+host = all
 port = 8300
+allow_open = yes
+allowed_hosts = metrics.example.com
 ```
 
 - `host` — the address it binds. **When the key is absent it falls back to
@@ -2833,6 +2898,17 @@ port = 8300
   says nothing. `GET /` on this
   port serves a small static page linking to `/metrics`, so a browser
   doesn't land on a 404; nothing else is served.
+- `allow_open` — let other machines read the metrics (default `no`, same
+  spellings as `[web].reexec`). There is no password to set instead: the port
+  asks for none, and a scraper with the `api_key` can use the API's own
+  `/metrics`. While it is `no`, a listener that `host` or `--host` puts on
+  another address listens on `127.0.0.1` and the log says so; a `[workers]`
+  node then does not report it as a scrape target either.
+- `allowed_hosts` — names, separated by commas, the listener answers to
+  besides its addresses, `localhost` and the machine's own name. A scraper
+  whose target is any other name — a DNS name, a container's service name —
+  gets a `403` until that name is here. `[workers].advertise_host` is accepted
+  without being listed. Names only, without `http://`, a port or wildcards.
 
 ### The `[workers]` section
 
@@ -3216,7 +3292,9 @@ answer leaves the server reachable off this machine**; blank writes no key.
 It also asks `Add Prometheus
 metrics` (default yes) — declining
 writes no `[prometheus]` section at all; accepting prompts for a `host`
-(defaulting to the API's) and a `port` (suggesting `8300`) and writes a `[prometheus]` section.
+(suggesting `127.0.0.1`), a `port` (suggesting `8300`) and, for a `host` other
+machines can reach, `allow_open` (default no), and writes a `[prometheus]`
+section.
 Then `Add workers` (default yes) — declining writes no `[workers]` section;
 accepting prompts for a `host` (defaulting to the API's), a `port`
 (suggesting `8400`), the channel `name` (suggesting `orangu`), then
@@ -4314,6 +4392,9 @@ its sections as a row of tabs, and the Models, MCP and Workers tables show
 each row as a card. On a touch screen every button is at least 44 pixels
 across, and the input stays above the on-screen keyboard.
 
+Another machine reaches the console only when it has a password — see
+**Signing in** above. The phone then opens `http://<the server's address>:8200`.
+
 The console can be installed as an app: the browser's **Add to Home Screen**
 (or **Install**) puts it on the home screen with its own icon, opening without
 the browser's bars. It is the same page, so the server has to be reachable,
@@ -5388,10 +5469,9 @@ Set `reexec = no` in the `[web]` section to turn this off — the **Load**
 buttons are then gone entirely, and the endpoint behind them refuses. It is
 also unavailable on non-Unix platforms, which have no `execve`.
 
-The whole panel is served on the `[web]` port, which is unauthenticated — like
-the rest of the web UI, and like the file-lifecycle API on the API port, it
-assumes a trusted network. A server reachable from an untrusted one should
-not have `web` enabled at all.
+The panel is guarded like the rest of the `[web]` port (see **Signing in**
+above): whoever may chat may also use it. To let people chat without managing
+models, turn off `reexec`, `delete` and `download`.
 
 ## Session management
 

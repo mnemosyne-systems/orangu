@@ -57,9 +57,8 @@ send `x-api-key`. A refused `/v1/messages*`, `/v1/files*`, `/v1/skills*`,
 `/v1/vaults*` request gets the
 `401` in the Anthropic error shape (see **Anthropic-compatible endpoints**).
 
-The **web console** port has no key of its own and is not loopback-restricted
-— it assumes a trusted network. A server reachable from an untrusted one
-should not have a `[web]` section at all.
+The **web console** port takes neither header. It has a password and a session
+cookie of its own — see **Signing in to the console** under **Web console**.
 
 ### What `orangu` calls, and when
 
@@ -2484,7 +2483,10 @@ everything above — see **Monitoring: `/metrics` and `/ready`** in the
 *Running the server* chapter. No section (absent) disables it; there is no
 difference in content between the two, only in where each is reachable from.
 That includes the build and host labels above, so on the dedicated port they
-are visible to anyone who can reach it.
+are visible to anyone who can reach it: this machine, and others once
+`[prometheus].allow_open` is `yes`. A request for a name that is neither the
+machine's own nor in `[prometheus].allowed_hosts` is a `403`; an IP address
+always works.
 That port also answers `GET /` with a small static HTML page linking to
 `/metrics`; every other path is a `404`.
 
@@ -3223,8 +3225,27 @@ in every reply, and a request that tries to *set* one is refused with
 The built-in web console is served on its own `[web].port`, separate from the
 API's `port`, and exists only when the config has a `[web]` section. Its
 `/api/…` surface is used by that page's own JavaScript; it is **not** part of
-the OpenAI-compatible API above, carries no `api_key`, and is not
-loopback-restricted.
+the OpenAI-compatible API above and does not take the `api_key` as a bearer
+token.
+
+#### Signing in to the console
+
+| Endpoint | |
+| :-- | :-- |
+| `POST /api/sign-in` | `{"password": "…"}`: `204` with the session cookie, `401` for a wrong password, `429` with `Retry-After` after too many of them |
+| `POST /api/sign-out` | `204`, clearing the cookie |
+
+The cookie is `orangu_console_<port>`, `HttpOnly` and `SameSite=Lax`, `Secure`
+under TLS, and valid for 30 days. When the console has a password, a request
+without a valid cookie gets a `401` with `x-orangu-sign-in: required`; on
+`GET /` its body is the sign-in page. `/static/…`, `/manifest.webmanifest` and
+`/api/sign-in` need no cookie. A console without a password needs none
+anywhere.
+
+Before that, every request is checked for where it was sent and from: a `Host`
+that is not an IP address, `localhost`, the machine's own name or in
+`[web].allowed_hosts` is a `403`, as is an `Origin` other than the console's
+own. A client that is not a browser sends no `Origin` and is not affected.
 
 The page itself and its assets:
 

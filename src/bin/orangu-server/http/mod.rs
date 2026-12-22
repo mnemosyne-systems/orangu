@@ -492,7 +492,7 @@ async fn require_api_key(
 /// A `==` on secrets returns as soon as it finds a mismatch, so the time it
 /// takes reports how many leading bytes were right — enough, over many
 /// attempts, to recover a key one byte at a time.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

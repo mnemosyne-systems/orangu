@@ -201,7 +201,9 @@ since every frame's tokens attend to every other frame's.
 ## In the web console
 
 Open the console (`http://<host>:8200`). The topbar names the model, and
-the gear at its right is **Settings**.
+the gear at its right is **Settings**. From another machine the console takes
+a `password` in the `[web]` section — see **Signing in** in the *Inference
+server* chapter.
 
 ### Downloading from the console
 

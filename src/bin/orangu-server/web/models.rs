@@ -39,11 +39,9 @@
 //! the panel leaves the control out, and each endpoint refuses with `403`
 //! when its switch is off.
 //!
-//! **Access is exactly the chat UI's.** These endpoints are neither
-//! authenticated nor loopback-restricted, matching the rest of the `web`
-//! port (and the file-lifecycle API on the API port) — the whole server
-//! assumes a trusted network. A server reachable from an untrusted one
-//! should not have `web` enabled at all.
+//! **Access is exactly the chat UI's.** Whoever may chat may also do this:
+//! `web::auth` guards the whole port, these endpoints included, and there
+//! is no second level above a signed-in session.
 
 use axum::{
     Json, Router,

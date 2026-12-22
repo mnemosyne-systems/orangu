@@ -1,6 +1,21 @@
 (() => {
   "use strict";
 
+  // Every request passes through here: one refused for want of a session —
+  // it ran out, or the password was changed — reloads the page, which the
+  // server answers with the sign-in page.
+  const plainFetch = window.fetch.bind(window);
+  async function fetch(...args) {
+    const res = await plainFetch(...args);
+    if (res.status === 401 && res.headers.get("x-orangu-sign-in")) location.reload();
+    return res;
+  }
+
+  document.getElementById("sign-out-btn").addEventListener("click", async () => {
+    await fetch("/api/sign-out", { method: "POST" });
+    location.reload();
+  });
+
   const transcript = document.getElementById("transcript");
   const input = document.getElementById("input");
   const composer = document.getElementById("composer");

@@ -84,6 +84,24 @@ pub fn resolve_bind_host(host: &str) -> &str {
     }
 }
 
+/// Whether binding `host` makes the listener reachable from another machine.
+///
+/// `all` and `0.0.0.0`/`::` obviously do; a literal address that is not a
+/// loopback one does too, and `192.168.1.10` is a perfectly ordinary way to
+/// reach this state. Anything unrecognized is treated as public: guessing
+/// wrong in that direction asks for a password nobody needed, where guessing
+/// wrong the other way is silence about an exposed server.
+pub fn is_public_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
 pub fn default_port() -> u16 {
     8100
 }
@@ -348,7 +366,12 @@ pub fn bundled_configuration(
         // the console along with the API — which is what makes `--host all`
         // on a bundle do the one thing somebody would reach for it to do.
         web_host_explicit: false,
+        web_access: WebAccess {
+            password: web_password(None),
+            ..WebAccess::default()
+        },
         metrics_host_explicit: false,
+        metrics_access: MetricsAccess::default(),
         backend: default_backend(),
         // A bundle runs on a machine nobody configured, so it takes the
         // default rather than a lossy format nobody chose.
@@ -624,6 +647,80 @@ fn parse_bool(section: &str, key: &str, value: &str) -> Result<bool> {
     }
 }
 
+/// `[web]`'s answers to who may use the console.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WebAccess {
+    /// `[web].password`, which `ORANGU_WEB_PASSWORD` overrides. Unset, the
+    /// console takes `[orangu-server].api_key` as its password — see
+    /// [`ServerConfiguration::web_password`].
+    pub password: Option<String>,
+    /// `[web].allow_open`: serve the console to other machines even without
+    /// a password. `false` (the default) keeps such a console on loopback.
+    pub allow_open: bool,
+    /// `[web].allowed_hosts`: names the console answers to besides its
+    /// addresses and the machine's own name, such as the one a reverse proxy
+    /// serves it under.
+    pub allowed_hosts: Vec<String>,
+}
+
+/// `[prometheus]`'s answers to who may read the metrics listener, which
+/// checks no key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MetricsAccess {
+    /// `[prometheus].allow_open`: serve the metrics to other machines.
+    /// `false` (the default) keeps the listener on loopback.
+    pub allow_open: bool,
+    /// `[prometheus].allowed_hosts`: as [`WebAccess::allowed_hosts`], for
+    /// the metrics listener.
+    pub allowed_hosts: Vec<String>,
+}
+
+/// The console's password: the environment's, else the `configured` one, so
+/// it never has to be written down.
+fn web_password(configured: Option<&String>) -> Option<String> {
+    std::env::var("ORANGU_WEB_PASSWORD")
+        .ok()
+        .or_else(|| configured.cloned())
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+/// Parses an `allowed_hosts` key: names separated by commas, without scheme
+/// or port. Written with either, a name would never match and the listener
+/// would refuse the very address it was added for, so that is an error here.
+fn parse_allowed_hosts(section: &str, value: &str) -> Result<Vec<String>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if name.contains(['/', ':', '*']) || name.contains(char::is_whitespace) {
+                bail!(
+                    "invalid value for [{section}].allowed_hosts: '{name}' (expected host \
+                     names separated by commas, without http://, a port or wildcards)"
+                );
+            }
+            Ok(name.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .collect()
+}
+
+impl ServerConfiguration {
+    /// The password the console asks for: its own, else the API's key.
+    pub fn web_password(&self) -> Option<&str> {
+        self.web_access
+            .password
+            .as_deref()
+            .or(self.api_key.as_deref())
+    }
+
+    /// Whether the console may be bound where other machines reach it: with
+    /// a password, or when `[web].allow_open` says it needs none.
+    pub fn web_may_be_public(&self) -> bool {
+        self.web_access.allow_open || self.web_password().is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerConfiguration {
     /// Directory a model spec is resolved against (and downloaded into, if
@@ -656,6 +753,8 @@ pub struct ServerConfiguration {
     /// must not have the console quietly dragged onto `0.0.0.0` by a flag
     /// aimed at the API. An explicit key stands; an inherited one follows.
     pub web_host_explicit: bool,
+    /// Who may use the web console.
+    pub web_access: WebAccess,
     /// `[prometheus].port`: the port a dedicated `/metrics` listener binds
     /// to, alongside (not instead of) the API's own `port`. `0` — the
     /// default, and what having no `[prometheus]` section resolves to —
@@ -672,6 +771,8 @@ pub struct ServerConfiguration {
     /// [`web_host_explicit`](Self::web_host_explicit) for why `--host` needs
     /// the distinction.
     pub metrics_host_explicit: bool,
+    /// Who may read the metrics listener.
+    pub metrics_access: MetricsAccess,
     /// Which `Backend` runs the forward pass — CPU, a named GPU API, or
     /// (the default) whichever GPU this platform finds first, falling back
     /// to CPU.
@@ -1231,6 +1332,18 @@ pub fn load_server_configuration(
     // written against it goes on working untouched — but only when there is
     // no `[web]` section to take precedence over it.
     let web_section = sections.remove(WEB_SECTION);
+    let web_key = |key: &str| web_section.as_ref().and_then(|section| section.get(key));
+    let web_access = WebAccess {
+        password: web_password(web_key("password")),
+        allow_open: match web_key("allow_open") {
+            Some(value) => parse_bool(WEB_SECTION, "allow_open", value)?,
+            None => false,
+        },
+        allowed_hosts: match web_key("allowed_hosts") {
+            Some(value) => parse_allowed_hosts(WEB_SECTION, value)?,
+            None => Vec::new(),
+        },
+    };
     let (web, web_host, web_host_explicit, reexec, delete, download) = match web_section {
         Some(web_section) => {
             let port = match web_section.get("port") {
@@ -1285,6 +1398,7 @@ pub fn load_server_configuration(
     // The dedicated Prometheus listener lives in its own `[prometheus]`
     // section, the same shape as `[web]` above: *having* one is what enables
     // it.
+    let mut metrics_access = MetricsAccess::default();
     let (metrics, metrics_host, metrics_host_explicit) = match sections.remove(PROMETHEUS_SECTION) {
         Some(prometheus_section) => {
             let port = match prometheus_section.get("port") {
@@ -1298,6 +1412,12 @@ pub fn load_server_configuration(
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
             let metrics_host = explicit.clone().unwrap_or_else(|| host.clone());
+            if let Some(value) = prometheus_section.get("allow_open") {
+                metrics_access.allow_open = parse_bool(PROMETHEUS_SECTION, "allow_open", value)?;
+            }
+            if let Some(value) = prometheus_section.get("allowed_hosts") {
+                metrics_access.allowed_hosts = parse_allowed_hosts(PROMETHEUS_SECTION, value)?;
+            }
             (port, metrics_host, explicit.is_some())
         }
         None => (default_metrics(), host.clone(), false),
@@ -1872,6 +1992,7 @@ pub fn load_server_configuration(
         metrics,
         metrics_host,
         metrics_host_explicit,
+        metrics_access,
         model,
         role_key,
         role,
@@ -1880,6 +2001,7 @@ pub fn load_server_configuration(
         web,
         web_host,
         web_host_explicit,
+        web_access,
         backend,
         mlp_unroll,
         npu_cache_gb,
@@ -3631,6 +3753,77 @@ mod tests {
         let conf = load_server_configuration(file.path(), None, false).unwrap();
         assert_eq!(conf.web_host, "192.168.1.10");
         assert_eq!(conf.host, conf.web_host);
+    }
+
+    /// Other machines reach the console only behind a password — its own, or
+    /// the API's key when it has none — or when the config says it needs none.
+    #[test]
+    fn a_public_console_needs_a_password_or_an_explicit_yes() {
+        let load = |server: &str, web: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                file,
+                "[orangu-server]\nmodels = /srv/models\n{server}\n[web]\n{web}"
+            )
+            .unwrap();
+            load_server_configuration(file.path(), None, false)
+        };
+
+        let conf = load("", "password =").unwrap();
+        assert_eq!(conf.web_password(), None);
+        assert!(!conf.web_may_be_public());
+
+        let conf = load("api_key = key\n", "").unwrap();
+        assert_eq!(conf.web_password(), Some("key"));
+        assert!(conf.web_may_be_public());
+
+        let conf = load("api_key = key\n", "password = own").unwrap();
+        assert_eq!(conf.web_password(), Some("own"));
+
+        let conf = load("", "allow_open = yes").unwrap();
+        assert_eq!(conf.web_password(), None);
+        assert!(conf.web_may_be_public());
+        assert!(load("", "allow_open = perhaps").is_err());
+    }
+
+    #[test]
+    fn the_metrics_listener_reads_its_own_access_keys() {
+        let load = |server: &str, prometheus: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                file,
+                "[orangu-server]\nmodels = /srv/models\n{server}\n[prometheus]\n{prometheus}"
+            )
+            .unwrap();
+            load_server_configuration(file.path(), None, false)
+        };
+
+        // The API's key does not open it: the listener never asks for one.
+        let conf = load("api_key = key\n", "").unwrap();
+        assert_eq!(conf.metrics_access, MetricsAccess::default());
+        assert!(!conf.metrics_access.allow_open);
+
+        let conf = load("", "allow_open = yes\nallowed_hosts = Den.lan, stats").unwrap();
+        assert!(conf.metrics_access.allow_open);
+        assert_eq!(conf.metrics_access.allowed_hosts, ["den.lan", "stats"]);
+        // Each section speaks for its own listener.
+        assert_eq!(conf.web_access, WebAccess::default());
+
+        for bad in ["allow_open = perhaps", "allowed_hosts = http://den.lan"] {
+            let err = load("", bad).unwrap_err().to_string();
+            assert!(err.contains("[prometheus]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_are_bare_names() {
+        assert_eq!(
+            parse_allowed_hosts(WEB_SECTION, " Console.Example.com, den.lan. ,").unwrap(),
+            ["console.example.com", "den.lan"]
+        );
+        for bad in ["https://den.lan", "den.lan:8200", "*.lan", "a b"] {
+            assert!(parse_allowed_hosts(WEB_SECTION, bad).is_err(), "{bad}");
+        }
     }
 
     /// `--host` moves the console along with the API when the console was

@@ -277,10 +277,9 @@ Two things it does on purpose:
   command line about the same workload, and a benchmark tool that gives two
   answers for one question is worse than none.
 
-The console is **unauthenticated**, like `orangu-server`'s, and assumes a
-trusted network. It differs in its default: loopback, where that console
-defaults to every interface — because this one starts processes rather than
-answering requests. `--host all` (or `*`, or a literal interface address)
+The console is **unauthenticated** and assumes a trusted network, so it
+listens on loopback by default: it starts processes on this machine for
+whoever can reach it. `--host all` (or `*`, or a literal interface address)
 opens it up for the case that wants it, which is real and common in
 performance work: the machine with the GPU is rarely the machine you are
 sitting at. Bound anywhere but loopback it says so at startup, because from

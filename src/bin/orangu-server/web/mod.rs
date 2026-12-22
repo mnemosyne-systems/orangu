@@ -25,6 +25,7 @@
 //! `web::mermaid` and `web::plantuml`.
 
 pub mod attachments;
+pub mod auth;
 pub mod mcp;
 pub mod mermaid;
 pub mod models;
@@ -258,6 +259,11 @@ pub struct WebState {
     /// or the one the default search found — which the MCP pane writes.
     /// `None` for a bundled binary running on its built-in answers.
     pub config_file: Option<PathBuf>,
+    /// Who may use this console — see [`auth`].
+    pub access: Arc<auth::Access>,
+    /// Whether other machines can reach a console that asks for no password
+    /// (`[web].allow_open`), which the page then says.
+    pub open_to_network: bool,
 }
 
 impl WebState {
@@ -285,7 +291,8 @@ pub fn build_router(state: Arc<WebState>) -> Router {
     } else {
         ATTACHMENT_BODY_LIMIT
     };
-    Router::new()
+    let access = state.access.clone();
+    let router = Router::new()
         .route("/", get(index))
         .route("/static/app.css", get(app_css))
         .route("/static/app.js", get(app_js))
@@ -343,7 +350,8 @@ pub fn build_router(state: Arc<WebState>) -> Router {
         // of documents (base64 inflates bytes by ~4/3), or on an image
         // server one picture of up to `images::MAX_IMAGE_BYTES`.
         .layer(DefaultBodyLimit::max(body_limit))
-        .with_state(state)
+        .with_state(state);
+    auth::protect(router, access)
 }
 
 /// Delivers a PlantUML render from the in-memory renderer cache.  Keeping
@@ -371,6 +379,11 @@ const ATTACHMENT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// server the picture cap the server enforces.
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
+/// The attribute that leaves an element out of the page unless `shown`.
+fn hidden_unless(shown: bool) -> &'static str {
+    if shown { "" } else { "hidden" }
+}
+
 async fn index(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let max_attachment_bytes = if state.engine.image.is_some() {
         crate::http::images::MAX_IMAGE_BYTES
@@ -385,8 +398,14 @@ async fn index(State(state): State<Arc<WebState>>) -> impl IntoResponse {
         .replace("{{VERSION}}", state.version)
         .replace("{{MODEL}}", &html_escape(&state.model_display))
         .replace("{{YEAR}}", &orangu::license::current_year().to_string())
-        .replace("{{ASSET_VERSION}}", asset_version());
-    Html(html)
+        .replace("{{ASSET_VERSION}}", asset_version())
+        .replace("{{OPEN_HIDDEN}}", hidden_unless(state.open_to_network))
+        .replace(
+            "{{SIGN_OUT_HIDDEN}}",
+            hidden_unless(state.access.has_password()),
+        );
+    // The page depends on who is asking, so no copy may be kept of it.
+    ([("Cache-Control", "no-store")], Html(html))
 }
 
 /// A stable fingerprint of the embedded web assets — same input, same

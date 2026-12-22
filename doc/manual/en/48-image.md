@@ -437,7 +437,9 @@ The picker will not serve an image model in a language model's role
 
 ## In the web console
 
-Open the console (`http://<host>:8200`, or whatever `[web].port` says).
+Open the console (`http://<host>:8200`, or whatever `[web].port` says). From
+another machine this takes a `password` in the `[web]` section — see **Signing
+in** in the *Inference server* chapter.
 The topbar names the model; the gear at its right is **Settings**.
 
 ### Downloading from the console

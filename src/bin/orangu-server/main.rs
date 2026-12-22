@@ -831,6 +831,13 @@ struct Prepared {
     /// bearer token `http::require_api_key` checks. `None` leaves the server
     /// open.
     api_key: Option<String>,
+    /// The console's password (`ServerConfiguration::web_password`), and the
+    /// names it answers to (`[web].allowed_hosts`).
+    web_password: Option<String>,
+    web_allowed_hosts: Vec<String>,
+    /// The names the metrics listener answers to — see
+    /// [`metrics_allowed_hosts`].
+    metrics_allowed_hosts: Vec<String>,
     /// `[orangu-server].api_data`, for [`http::AppState::api_data`].
     api_data: PathBuf,
     /// `[orangu-server].web_search`, for [`http::AppState::web_search`].
@@ -3498,7 +3505,13 @@ fn prepare(args: Args) -> Result<Prepared> {
                 true => conf.metrics_host.as_str(),
                 false => args.listen.host.as_deref().unwrap_or(&conf.host),
             };
-            let metrics_port = args.listen.metrics.unwrap_or(conf.metrics);
+            // One kept on this machine is no target for anybody else.
+            let metrics_reachable =
+                conf.metrics_access.allow_open || !config::is_public_host(metrics_host);
+            let metrics_port = match metrics_reachable {
+                true => args.listen.metrics.unwrap_or(conf.metrics),
+                false => 0,
+            };
             let node = start_workers_node(
                 workers_conf,
                 &model,
@@ -3744,6 +3757,9 @@ fn prepare(args: Args) -> Result<Prepared> {
     Ok(Prepared {
         workers_banner: workers_banner(&conf),
         api_key: conf.api_key.clone(),
+        web_password: conf.web_password().map(str::to_string),
+        web_allowed_hosts: conf.web_access.allowed_hosts.clone(),
+        metrics_allowed_hosts: metrics_allowed_hosts(&conf),
         api_data: conf.api_data.clone(),
         web_search: conf.web_search.clone(),
         code_execution: conf.code_execution.clone(),
@@ -3900,6 +3916,9 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
     Ok(Prepared {
         workers_banner: None,
         api_key: conf.api_key.clone(),
+        web_password: conf.web_password().map(str::to_string),
+        web_allowed_hosts: conf.web_access.allowed_hosts.clone(),
+        metrics_allowed_hosts: metrics_allowed_hosts(&conf),
         api_data: conf.api_data.clone(),
         web_search: conf.web_search.clone(),
         code_execution: conf.code_execution.clone(),
@@ -3975,11 +3994,18 @@ fn bind_listeners(
     let web_listener = if web_port != 0 {
         // `[web].host` when it names one, else the API's own — see
         // `ServerConfiguration::web_host`.
-        let web_addr = format!("{}:{web_port}", config::resolve_bind_host(web_host));
-        let listener = reexec::adopt_or_bind(inherited.web, &web_addr)?;
+        let web_bind = config::resolve_bind_host(web_host);
+        let open = conf.web_may_be_public();
+        let listener = bind_guarded(inherited.web, web_bind, web_port, open)?;
+        if !open && config::is_public_host(web_bind) {
+            log::warn!(
+                "orangu-server: the web console has no password, so only this machine can reach \
+                 it: set [web].password (or allow_open = yes) to serve it on {web_bind}"
+            );
+        }
         listener
             .set_nonblocking(true)
-            .with_context(|| format!("failed to configure web UI listener on {web_addr}"))?;
+            .with_context(|| format!("failed to configure web UI listener on port {web_port}"))?;
         Some(listener)
     } else {
         None
@@ -3994,16 +4020,63 @@ fn bind_listeners(
     };
     let metrics_port = listen.metrics.unwrap_or(conf.metrics);
     let metrics_listener = if metrics_port != 0 {
-        let metrics_addr = format!("{}:{metrics_port}", config::resolve_bind_host(metrics_host));
-        let listener = reexec::adopt_or_bind(inherited.metrics, &metrics_addr)?;
-        listener
-            .set_nonblocking(true)
-            .with_context(|| format!("failed to configure metrics listener on {metrics_addr}"))?;
+        let metrics_bind = config::resolve_bind_host(metrics_host);
+        let open = conf.metrics_access.allow_open;
+        let listener = bind_guarded(inherited.metrics, metrics_bind, metrics_port, open)?;
+        if !open && config::is_public_host(metrics_bind) {
+            log::warn!(
+                "orangu-server: the metrics port checks no key, so only this machine can reach \
+                 it: set [prometheus].allow_open = yes to serve it on {metrics_bind}"
+            );
+        }
+        listener.set_nonblocking(true).with_context(|| {
+            format!("failed to configure metrics listener on port {metrics_port}")
+        })?;
         Some(listener)
     } else {
         None
     };
     Ok((api_listener, web_listener, metrics_listener))
+}
+
+/// `[prometheus].allowed_hosts`, and `[workers].advertise_host`: the name this
+/// node tells scrapers to call it by has to be one it answers to.
+fn metrics_allowed_hosts(conf: &config::ServerConfiguration) -> Vec<String> {
+    let advertised = conf
+        .workers
+        .as_ref()
+        .and_then(|workers| workers.advertise_host.clone());
+    conf.metrics_access
+        .allowed_hosts
+        .iter()
+        .cloned()
+        .chain(advertised)
+        .collect()
+}
+
+/// Binds (or adopts) a listener that must not be reachable from other
+/// machines unless `open`. When it isn't, and `host` would make it so, it is
+/// served to this machine alone rather than failing a start whose API is
+/// fine.
+fn bind_guarded(
+    inherited: Option<i32>,
+    host: &str,
+    port: u16,
+    open: bool,
+) -> Result<std::net::TcpListener> {
+    let loopback = format!("{}:{port}", config::BUNDLED_HOST);
+    let addr = match !open && config::is_public_host(host) {
+        true => loopback.clone(),
+        false => format!("{host}:{port}"),
+    };
+    let listener = reexec::adopt_or_bind(inherited, &addr)?;
+    // An adopted listener is bound where the process before this one put it,
+    // under the config of that time.
+    if !open && !listener.local_addr()?.ip().is_loopback() {
+        drop(listener);
+        return reexec::adopt_or_bind(None, &loopback);
+    }
+    Ok(listener)
 }
 
 /// The root directory the server operates in: the `-w`/`--workspace`
@@ -5440,6 +5513,9 @@ async fn serve(prepared: Prepared) -> Result<()> {
     }
     let Prepared {
         api_key,
+        web_password,
+        web_allowed_hosts,
+        metrics_allowed_hosts,
         api_data,
         web_search,
         code_execution,
@@ -5650,6 +5726,9 @@ async fn serve(prepared: Prepared) -> Result<()> {
         // a thing they learn to expect the absence of. What a `No` costs and
         // how to answer it is documented, not reprinted here — see `gate`.
         log::info!("API key    {}", gate(has_api_key));
+        if web_listener.is_some() {
+            log::info!("UI sign-in {}", gate(web_password.is_some()));
+        }
         log::info!("TLS        {}", gate(tls_config.is_some()));
         log::info!("Speech     {}", gate(engine.speech.is_some()));
         log::info!("TTS        {}", gate(engine.audio.is_some()));
@@ -5733,6 +5812,30 @@ async fn serve(prepared: Prepared) -> Result<()> {
         // so it carries that project's licence or none. See
         // `WebState::project_licence` for why it is not read per render.
         let project_licence = orangu::license::Project::detect(&workspace);
+        let web_addr = web_listener.local_addr()?;
+        let session_key = match &web_password {
+            Some(_) => web::auth::load_key().unwrap_or_else(|err| {
+                log::warn!(
+                    "orangu-server: console sign-ins will not outlast this process: {err:#}"
+                );
+                rand::random()
+            }),
+            None => rand::random(),
+        };
+        let open_to_network = web_password.is_none() && !web_addr.ip().is_loopback();
+        if open_to_network {
+            log::warn!(
+                "orangu-server: the web console on {web_addr} has no password: anyone who can \
+                 reach it can read its chats and change this server"
+            );
+        }
+        let access = Arc::new(web::auth::Access::new(
+            web_password,
+            session_key,
+            &web_allowed_hosts,
+            web_addr.port(),
+            tls_config.is_some(),
+        ));
         let web_state = Arc::new(web::WebState {
             engine,
             api_key: web_api_key,
@@ -5753,6 +5856,8 @@ async fn serve(prepared: Prepared) -> Result<()> {
             loading: Default::default(),
             mcp_servers: std::sync::Mutex::new(mcp_servers),
             config_file,
+            access,
+            open_to_network,
         });
         let web_app = http::count_requests(web::build_router(web_state), process_metrics);
         // Not joined: when `serve` returns (any shutdown path below), the
@@ -5760,13 +5865,32 @@ async fn serve(prepared: Prepared) -> Result<()> {
         // which cancels every still-running spawned task, this one
         // included — the same abrupt-stop behavior the primary API
         // listener gets from losing the `tokio::select!` race below.
+        //
+        // The peer address is what wrong passwords are counted by.
+        let web_app = web_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let web_tls = tls_config.clone();
         tokio::spawn(async move {
-            let _ = axum::serve(web_listener, web_app).await;
+            let _ = match web_tls {
+                Some(config) => {
+                    axum::serve(
+                        tls::TlsListener::new(web_listener, config).with_connect_info(),
+                        web_app,
+                    )
+                    .await
+                }
+                None => axum::serve(web_listener, web_app).await,
+            };
         });
     }
 
     if let Some(metrics_listener) = metrics_listener {
-        let metrics_app = http::build_metrics_router(metrics_state);
+        let metrics_app = web::auth::protect_hosts(
+            http::build_metrics_router(metrics_state),
+            Arc::new(web::auth::Hosts::new(
+                config::PROMETHEUS_SECTION,
+                &metrics_allowed_hosts,
+            )),
+        );
         // Fire-and-forget, same reasoning as the web console's listener just
         // above: this task is cancelled for free when the runtime is dropped
         // at shutdown, alongside every other spawned task.

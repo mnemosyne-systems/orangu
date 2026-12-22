@@ -58,13 +58,15 @@ asked for a picture model, which is asked its own keys instead:
 | `read_size` | `8192` | KiB per model-file read. |
 | `log_type` | `console` | `console` or `file`; `file` asks for `log_path`. |
 | `Add web console` | `Y` | Answering `n` writes no `[web]` section, and no console is served. |
-| `Add Prometheus metrics` | `Y` | `n` writes no `[prometheus]` section. Accepting asks for its `host` and `port` (`8300`). |
+| `Add Prometheus metrics` | `Y` | `n` writes no `[prometheus]` section. Accepting asks for its `host` (`127.0.0.1`, this machine only), `port` (`8300`) and, for a `host` other machines can reach, `allow_open` (`N`). |
 | `Add workers` | `Y` | `n` writes no `[workers]` section. Accepting asks for its `host`, `port` (`8400`), `workers`, `standby`, `secret` (`none`, the default, `generate` — shown, to give every node the same — or `type`) and `activations`; with no workers listed the server is a node another can use as a worker. |
 
-Accepting the web console asks five more: its `host` (defaulting to the address
-the API just took), `port` (`8200`), `reexec` (`Y` — may the console load a
-different model), `delete` (`Y` — may the console delete models), and
-`download` (`Y` — may the console download models).
+Accepting the web console asks six more: its `host` (`127.0.0.1`, this machine
+only), `port` (`8200`), `reexec` (`Y` — may the console load a different
+model), `delete` (`Y` — may the console delete models), `download` (`Y` — may
+the console download models), and `password`. A `host` other machines can reach
+offers to `generate` a password, the default, and shows it; `type` takes your
+own, and `none` leaves the console open to anyone on the network.
 
 The wizard then prints the file it is about to write and asks
 `Write this configuration? [Y/n]`. Anything but Enter/`y`/`yes` aborts without
@@ -77,11 +79,11 @@ host = all
 port = 8100
 
 [web]
-host = all
+host = 127.0.0.1
 port = 8200
 
 [prometheus]
-host = all
+host = 127.0.0.1
 port = 8300
 
 [workers]

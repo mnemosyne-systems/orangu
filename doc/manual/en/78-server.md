@@ -162,7 +162,7 @@ dependency on any C or C++ inference library.
   which side of the boundary generation resumes on. Inert for a vocabulary
   with none of the four, which is every other model here.
 - `http/{mod,openai,native}.rs` — the HTTP surface.
-- `web/{mod,render,sessions,models,attachments}.rs` — the built-in chat UI.
+- `web/{mod,auth,render,sessions,models,attachments}.rs` — the built-in chat UI.
   `render.rs` repairs two things about the markdown a model actually writes,
   rather than rendering it strictly and losing content. A fenced block whose
   content is indented *less* than the fence that opened it — one space is
@@ -4992,6 +4992,30 @@ thread between binds (releasing what it bound). A shutdown measured on
 the development board went from 107 s with a 1024-pixel picture in
 flight, and 26 s with NPU graphs binding, to under three seconds.
 
+`web::auth` guards the console. `auth::protect` wraps the finished router, so
+a route added later is guarded without being named anywhere; the exceptions
+are the short list in `open_path`. `guard` checks `Host`, then `Origin`, then
+the session. The first two hold without a password too: they are what keeps a
+page in the operator's own browser away from a console on loopback, by a
+cross-site request or by DNS rebinding. An IP literal is always an acceptable
+`Host`, because rebinding needs a name.
+
+A session is `<expiry>.<nonce>.<HMAC-SHA256>` in the cookie and no state in the
+process, so it survives the `execve` of a model switch. The HMAC key is 32
+random bytes in `~/.orangu/server/console.key` (mode `0600`), and the signature
+covers a digest of the password and the cookie's name, so a changed password
+ends every session and one server's cookie means nothing to another. Signing
+out clears the cookie; it cannot revoke a copy of it. Wrong passwords are
+counted per address, per /64 on IPv6.
+
+`bind_listeners` applies `ServerConfiguration::web_may_be_public`: a console
+with neither a password nor `[web].allow_open` is bound to loopback whatever
+host it resolved to, and an adopted descriptor bound wider than that is closed
+and bound again. `bind_guarded` does this for the metrics listener too, whose
+only opening is `[prometheus].allow_open`. That listener runs behind
+`auth::protect_hosts`, the `Host` check alone (`auth::Hosts`), since it has no
+password and changes nothing.
+
 `web::mod` serves a small server-rendered chat UI (vanilla HTML/CSS/JS, no
 build step) on its own `[web].port`, sharing the same in-process `Engine` as
 the API so a chat turn never makes an HTTP hop. `web::render` renders
@@ -5671,9 +5695,8 @@ Three things are refused rather than attempted:
   removed — an `NR` is a position, and a download finishing while a
   confirmation dialog is open re-sorts the listing underneath it.
 
-These endpoints are neither authenticated nor loopback-restricted, matching
-the rest of the `web` port and the file-lifecycle API on the API port: the
-whole server assumes a trusted network.
+These endpoints are guarded by `web::auth` like the rest of the `web` port,
+with no second level of access above a signed-in session.
 
 ### File-lifecycle API (`http::files`)
 

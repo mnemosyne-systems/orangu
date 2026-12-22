@@ -2648,3 +2648,134 @@ button:disabled {
     min-height: 44px;
   }
 }
+
+/* -------------------------------------------------- who may use it -- */
+
+#open-notice {
+  flex-shrink: 0;
+  padding: 6px 16px;
+  background: var(--error);
+  color: var(--bg-raised);
+  font-size: 13px;
+  text-align: center;
+}
+
+#open-notice[hidden],
+#sign-out-btn[hidden] {
+  display: none;
+}
+
+#sign-in {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100dvh;
+  padding: 16px;
+  box-sizing: border-box;
+  background: var(--bg);
+}
+
+/* The brand brown in light and dark mode alike, as the top bar is. */
+#sign-in-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  max-width: 320px;
+  padding: 24px;
+  background: var(--brand-bg);
+  border: 1px solid var(--brand-border);
+  border-radius: var(--radius);
+  color: var(--brand-text);
+}
+
+#sign-in-form h1 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+#sign-in-field {
+  position: relative;
+}
+
+#sign-in-password {
+  width: 100%;
+  box-sizing: border-box;
+  /* Room for the eye at the right. */
+  padding: 10px 48px 10px 10px;
+  background: var(--bg-raised);
+  border: 1px solid var(--brand-border);
+  border-radius: var(--radius);
+  color: var(--text);
+  /* Below 16px a phone zooms the page when the field takes focus. */
+  font: inherit;
+  font-size: 16px;
+}
+
+/* Edge draws an eye of its own. */
+#sign-in-password::-ms-reveal {
+  display: none;
+}
+
+#sign-in-eye {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+#sign-in-eye:hover {
+  color: var(--text);
+}
+
+#sign-in-eye svg {
+  width: 20px;
+  height: 20px;
+}
+
+#sign-in-eye[aria-pressed="false"] #sign-in-eye-slash {
+  display: none;
+}
+
+#sign-in-form :focus-visible {
+  outline: 2px solid var(--brand-text);
+  outline-offset: 2px;
+}
+
+#sign-in-eye:focus-visible {
+  outline-color: var(--accent);
+  outline-offset: -4px;
+}
+
+#sign-in-error {
+  min-height: 1.3em;
+  margin: 0;
+  /* The theme's own error red is too dark to read on the brown. */
+  color: #ffb4a8;
+  font-size: 13px;
+}
+
+#sign-in-btn {
+  min-height: 44px;
+  background: var(--brand-text);
+  border: 1px solid var(--brand-border);
+  border-radius: var(--radius);
+  color: var(--brand-bg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#sign-in-btn:disabled {
+  opacity: 0.6;
+}

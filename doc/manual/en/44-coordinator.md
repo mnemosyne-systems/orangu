@@ -128,7 +128,7 @@ only.
 | `device` | profile | No | Forwarded to this profile's `orangu-server` as `[orangu-server].device` when set — which of the machine's devices it runs on |
 | `slots` | profile | No | Forwarded to this profile's `orangu-server` as `[orangu-server].slots` when set |
 | `context` | profile | No | Forwarded to this profile's `orangu-server` as `[orangu-server].context` when set — the tokens of context the server keeps room for on its device. The check before a swap counts this context's KV cache |
-| `web` | profile | No | Forwarded to this profile's `orangu-server` as `[web].port` when set, exposing that profile's own web console while it's active |
+| `web` | profile | No | Forwarded to this profile's `orangu-server` as `[web].port` when set, exposing that profile's own web console while it's active. Other machines reach it only with a password: set `ORANGU_WEB_PASSWORD` in the coordinator's environment, which every profile's server inherits |
 | `speech` | profile | No | Forwarded to this profile's `orangu-server` as `[orangu-server].speech`: a speech-to-text model loaded beside its own. `/v1/audio/transcriptions` goes to the profile that sets one |
 | `tts` | profile | No | Forwarded to this profile's `orangu-server` as `[orangu-server].tts`: a `qwen3tts` model loaded beside its own. `/v1/audio/speech` and `/v1/audio/voices` go to the profile that sets one |
 

@@ -337,8 +337,9 @@ without it no second listener is bound.
 
 ```ini
 [web]
-host = 127.0.0.1
+host = all
 port = 8200
+password = correct horse battery staple
 reexec = yes
 delete = yes
 ```
@@ -346,7 +347,10 @@ delete = yes
 | Key | Required | Description |
 | :-- | :-- | :-- |
 | `port` | No | Port the console listens on, alongside `[orangu-server].port`. Defaults to `8200`; `0` disables the console |
-| `host` | No | Address the console binds. Defaults to `[orangu-server].host`; set it to keep the console somewhere the API isn't, e.g. `127.0.0.1` with the API on `all` |
+| `host` | No | Address the console binds. Defaults to `[orangu-server].host`; set it to keep the console somewhere the API isn't, e.g. `127.0.0.1` with the API on `all`. A console without a password is served on `127.0.0.1` whatever this says, unless `allow_open` is set |
+| `password` | No | Password the console asks for. Defaults to `[orangu-server].api_key`; with neither set, the console asks for none. `ORANGU_WEB_PASSWORD` takes precedence |
+| `allow_open` | No | Whether other machines may use a console that has no password. Defaults to `no` |
+| `allowed_hosts` | No | Names, separated by commas, the console answers to besides its IP addresses, `localhost` and this machine's name — a reverse proxy's public name, for example. Without `http://` or a port. A request for any other name is refused |
 | `reexec` | No | Whether the console's model manager may load a different model, which restarts the server on it. Defaults to `yes`. Treated as `no` on platforms other than Unix |
 | `delete` | No | Whether the console's model manager may delete models from disk. Defaults to `yes`. Chat sessions can always be deleted |
 
@@ -358,7 +362,9 @@ section at all is what enables it.
 | Key | Required | Description |
 | :-- | :-- | :-- |
 | `port` | No | Port the metrics listener binds. Defaults to `8300` |
-| `host` | No | Address it binds. Defaults to `[orangu-server].host`; an explicit value stands even under `--host` |
+| `host` | No | Address it binds. Defaults to `[orangu-server].host`; an explicit value stands even under `--host`. Served on `127.0.0.1` whatever this says, unless `allow_open` is set |
+| `allow_open` | No | Whether other machines may read the metrics, which need no key. Defaults to `no` |
+| `allowed_hosts` | No | Names, separated by commas, the listener answers to besides its IP addresses, `localhost`, this machine's name and `[workers].advertise_host`. Without `http://` or a port. A request for any other name is refused |
 
 ### `[workers]`
 
@@ -439,6 +445,6 @@ starts and proxies to. At least one profile must have the role `all`.
 | `port` | No | Port the profile's `orangu-server` listens on. Defaults to `8100` |
 | `backend` | No | Passed to the profile's `orangu-server` as `backend`. Defaults to that server's own default, `auto` |
 | `slots` | No | Passed to the profile's `orangu-server` as `slots`. Defaults to that server's own default for the role |
-| `web` | No | Passed to the profile's `orangu-server` as `[web].port`, giving that profile a web console while it is active. Off by default |
+| `web` | No | Passed to the profile's `orangu-server` as `[web].port`, giving that profile a web console while it is active. Off by default. Other machines reach it only with a password: set `ORANGU_WEB_PASSWORD` in the coordinator's environment, which every profile's server inherits |
 
 The canonical example file is `doc/etc/orangu-coordinator.conf`.
