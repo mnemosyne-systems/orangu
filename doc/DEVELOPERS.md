@@ -54,15 +54,16 @@ helper. Anything a gated test alone uses (a fixture, an import) needs the
 same gate, or Windows builds it and warns that it is unused. A local
 `cargo test` cannot see any of this; only the Windows job can.
 
-`webtest` drives the web console in Chromium and Firefox against a real
-`orangu-server`; see [Web console tests](#web-console-tests).
+The web console's browser tests are not part of it. Run them locally after a
+change to the console, or start `.github/workflows/webtest.yml` by hand; see
+[Web console tests](#web-console-tests).
 
 ### No weights in CI
 
 CI downloads no weights, and keeps none in the Actions cache. A gate that
 depends on a multi-gigabyte file living in a 7-day cache is a gate that fails
-for reasons unrelated to the change under test. The one model it serves is the
-web console tests' own, which they write themselves in a moment.
+for reasons unrelated to the change under test. The web console tests write
+the one model they serve themselves.
 
 The `#[ignore]`d real-model tests are therefore a local step. Point
 `ORANGU_TEST_MODEL` at a chat GGUF and name the test:

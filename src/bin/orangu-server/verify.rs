@@ -320,7 +320,9 @@ mod tests {
     fn a_copied_file_is_held_against_what_the_hub_lists() {
         let dir = tempfile::tempdir().unwrap();
         let linked = cached(dir.path(), "a.gguf", "hello\n");
-        let blob = fs::canonicalize(&linked).unwrap();
+        // Not canonicalized: a copy's blob is named under the models
+        // directory as given, and a temporary one is behind a link on macOS.
+        let blob = dir.path().join("models--u--m/blobs").join(HELLO);
         let copy = linked.with_file_name("b.gguf");
         fs::write(&copy, "hello\n").unwrap();
         let mut listed = |entry: &CacheEntry| -> Published {

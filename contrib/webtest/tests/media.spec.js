@@ -206,16 +206,36 @@ test.describe("Audio", () => {
     await expect(page.getByLabel("Speak a message")).toBeEnabled();
   });
 
-  // A tone from the page's own audio stands in for a voice.
+  // A tone stands in for a voice. The browser's own audio runs on the clock of
+  // the machine's sound device, which may be missing or asleep, so a timer
+  // hands the tone to the console's recorder instead.
   const microphone = () => {
-    MediaDevices.prototype.getUserMedia = async () => {
-      const context = new AudioContext();
-      const tone = context.createOscillator();
-      const out = context.createMediaStreamDestination();
-      tone.connect(out);
-      tone.start();
-      await context.resume();
-      return out.stream;
+    const RATE = 48000;
+    MediaDevices.prototype.getUserMedia = async () => ({ getTracks: () => [{ stop() {} }] });
+    let Recorder;
+    window.AudioWorkletProcessor = class {};
+    window.registerProcessor = (_, processor) => (Recorder = processor);
+    window.AudioContext = class {
+      sampleRate = RATE;
+      audioWorklet = { addModule: (url) => import(url) };
+      createMediaStreamSource = () => ({ connect: (node) => node.start(this) });
+      resume = async () => {};
+      close = async () => clearInterval(this.timer);
+    };
+    window.AudioWorkletNode = class {
+      constructor() {
+        const { port1, port2 } = new MessageChannel();
+        this.port = port1;
+        this.recorder = Object.assign(new Recorder(), { port: port2 });
+      }
+      connect() {}
+      start(context) {
+        let at = 0;
+        context.timer = setInterval(() => {
+          const samples = Float32Array.from({ length: RATE / 50 }, () => Math.sin((2 * Math.PI * 440 * at++) / RATE) / 2);
+          this.recorder.process([[samples]]);
+        }, 20);
+      }
     };
   };
 

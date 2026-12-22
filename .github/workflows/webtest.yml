@@ -1,0 +1,50 @@
+name: Web console tests
+
+# Off by default: started by hand, from the Actions tab or with
+# `gh workflow run webtest.yml --ref <branch>`. No push or pull request
+# starts it.
+on:
+  workflow_dispatch:
+
+jobs:
+  # The web console, driven in a browser against a real orangu-server. The
+  # model it serves is written by the tests themselves, so no weights are
+  # fetched.
+  webtest:
+    name: web console
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: webtest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: contrib/webtest/package-lock.json
+      # Before the build, which takes far longer: a system Playwright does not
+      # support is known at once.
+      - name: Install the browsers
+        working-directory: contrib/webtest
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium firefox
+      # `--release`: it runs a model, which an unoptimized build does at a
+      # crawl.
+      - name: Build orangu-server
+        run: cargo build --release --bin orangu-server
+      - name: Test the web console
+        working-directory: contrib/webtest
+        run: npx playwright test
+      # What a failed test saw: screenshots, and a trace to step through.
+      - name: Upload the report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webtest-report
+          path: contrib/webtest/playwright-report
+          if-no-files-found: ignore
