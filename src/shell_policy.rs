@@ -647,19 +647,25 @@ mod tests {
         let error = admit(&policy, "cargo test").await.unwrap_err().to_string();
         assert_eq!(error, "the user denied this command: use rg");
         admit(&policy, "cargo test --lib").await.unwrap();
-        assert_eq!(policy.grants(), ["cargo test"]);
+        // On Windows a grant is always the exact command line.
+        let (granted, covered) = if cfg!(windows) {
+            ("cargo test --lib", "cargo test --lib")
+        } else {
+            ("cargo test", "cargo test -q 2>&1")
+        };
+        assert_eq!(policy.grants(), [granted]);
 
         // Covered now, but nothing more than that; and no answer is a no.
-        admit(&policy, "cargo test -q 2>&1").await.unwrap();
+        admit(&policy, covered).await.unwrap();
         assert_eq!(approver.asked().len(), 3);
         for other in ["cargo publish", "cargo test; rm -rf x", "cargo test > x"] {
             assert!(admit(&policy, other).await.is_err(), "{other}");
         }
         assert_eq!(approver.asked().len(), 6);
 
-        assert!(policy.revoke("cargo test"));
-        assert!(!policy.revoke("cargo test"));
-        assert!(admit(&policy, "cargo test").await.is_err());
+        assert!(policy.revoke(granted));
+        assert!(!policy.revoke(granted));
+        assert!(admit(&policy, granted).await.is_err());
         assert_eq!(policy.clear(), 0);
     }
 
