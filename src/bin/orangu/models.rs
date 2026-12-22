@@ -82,6 +82,95 @@ pub(crate) fn models_request(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelDiscoveryIssue {
+    InvalidRequest,
+    Timeout,
+    ResponseTimeout,
+    Connection,
+    Request,
+    Http(reqwest::StatusCode),
+    InvalidResponse,
+    NoModels,
+}
+
+impl ModelDiscoveryIssue {
+    pub(crate) fn message(self) -> String {
+        use reqwest::StatusCode;
+        let message = match self {
+            Self::InvalidRequest => {
+                "Could not build the model discovery request. Check the endpoint URL and API key format."
+            }
+            Self::Timeout | Self::ResponseTimeout => {
+                "The model discovery request timed out. Check that the server is ready and try again."
+            }
+            Self::Connection => {
+                "Could not connect to the server. Check the endpoint and start the server if it is local."
+            }
+            Self::Request => {
+                "The model discovery request failed. Check the endpoint and server logs."
+            }
+            Self::Http(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => {
+                return format!(
+                    "The server rejected model discovery (HTTP {}). Check the API key and its permissions.",
+                    status.as_u16()
+                );
+            }
+            Self::Http(StatusCode::NOT_FOUND) => {
+                "The server returned HTTP 404 for /v1/models. Check the endpoint and its OpenAI-compatible API path."
+            }
+            Self::Http(status) => {
+                return format!(
+                    "Model discovery returned HTTP {}. Check the server logs or try again when the server is ready.",
+                    status.as_u16()
+                );
+            }
+            Self::InvalidResponse => {
+                "The server returned an invalid model list. Check that the endpoint serves an OpenAI-compatible API."
+            }
+            Self::NoModels => {
+                "The server advertised no models. Load a model on the server or check the account's model access."
+            }
+        };
+        message.to_owned()
+    }
+}
+
+async fn discover_models(
+    http_client: &reqwest::Client,
+    endpoint: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, ModelDiscoveryIssue> {
+    let response = models_request(http_client, endpoint, api_key)
+        .send()
+        .await
+        .map_err(|err| {
+            if err.is_builder() {
+                ModelDiscoveryIssue::InvalidRequest
+            } else if err.is_timeout() {
+                ModelDiscoveryIssue::Timeout
+            } else if err.is_connect() {
+                ModelDiscoveryIssue::Connection
+            } else {
+                ModelDiscoveryIssue::Request
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(ModelDiscoveryIssue::Http(response.status()));
+    }
+    response
+        .json::<ModelsResponse>()
+        .await
+        .map(|models| models.model_ids())
+        .map_err(|err| {
+            if err.is_timeout() {
+                ModelDiscoveryIssue::ResponseTimeout
+            } else {
+                ModelDiscoveryIssue::InvalidResponse
+            }
+        })
+}
+
 /// Probe the active server and return its header status together with the list
 /// of model ids it advertises (used for `/model` completion). `model_ok` is set
 /// when the active wire model id is among the advertised models.
@@ -138,6 +227,7 @@ pub(crate) struct ServerReachability {
     pub is_coordinator: bool,
     pub reachable: bool,
     pub available_models: Vec<String>,
+    pub issue: Option<ModelDiscoveryIssue>,
 }
 
 /// What each endpoint's last *successful* probe found it to be.
@@ -207,7 +297,7 @@ pub(crate) fn remember_kind_for_test(endpoint: &str, is_coordinator: bool) {
     remember_kind(endpoint, Some(is_coordinator));
 }
 
-async fn probe_server_reachability(
+pub(crate) async fn probe_server_reachability(
     http_client: &reqwest::Client,
     endpoint: &str,
     api_key: Option<&str>,
@@ -223,30 +313,35 @@ async fn probe_server_reachability(
                 is_coordinator: true,
                 reachable: true,
                 available_models: coordinator.models,
+                issue: None,
             };
         }
     }
-    match models_request(http_client, endpoint, api_key).send().await {
-        Ok(response) if response.status().is_success() => {
-            let available_models = response
-                .json::<ModelsResponse>()
-                .await
-                .map(|models| models.model_ids())
-                .unwrap_or_default();
+    match discover_models(http_client, endpoint, api_key).await {
+        Ok(available_models) => {
             remember_kind(endpoint, Some(false));
             ServerReachability {
                 is_coordinator: false,
                 reachable: true,
+                issue: available_models
+                    .is_empty()
+                    .then_some(ModelDiscoveryIssue::NoModels),
                 available_models,
             }
         }
-        _ => {
-            // Unreachable says nothing about what will be there next time.
-            remember_kind(endpoint, None);
+        Err(issue) => {
+            // A failed body read still follows a successful HTTP status.
+            // Only failures before that status make a server eligible for failover.
+            let reachable = matches!(
+                issue,
+                ModelDiscoveryIssue::InvalidResponse | ModelDiscoveryIssue::ResponseTimeout
+            );
+            remember_kind(endpoint, reachable.then_some(false));
             ServerReachability {
                 is_coordinator: false,
-                reachable: false,
+                reachable,
                 available_models: Vec::new(),
+                issue: Some(issue),
             }
         }
     }
@@ -441,6 +536,7 @@ pub(crate) struct StartupServerResolution {
     pub is_coordinator: bool,
     /// Models the chosen server advertised (empty if none responded at all).
     pub available_models: Vec<String>,
+    pub issue: Option<ModelDiscoveryIssue>,
 }
 
 /// The order candidate servers should be tried in at startup: the default
@@ -468,6 +564,7 @@ pub(crate) async fn resolve_startup_server(
     server_names: &[String],
 ) -> StartupServerResolution {
     let default = config.default_server.clone();
+    let mut default_issue = None;
     for (index, name) in startup_server_candidates(&default, server_names)
         .into_iter()
         .enumerate()
@@ -484,7 +581,11 @@ pub(crate) async fn resolve_startup_server(
                 switched: index > 0,
                 is_coordinator: reachability.is_coordinator,
                 available_models: reachability.available_models,
+                issue: reachability.issue,
             };
+        }
+        if index == 0 {
+            default_issue = reachability.issue;
         }
     }
     StartupServerResolution {
@@ -492,6 +593,7 @@ pub(crate) async fn resolve_startup_server(
         switched: false,
         is_coordinator: false,
         available_models: Vec::new(),
+        issue: default_issue,
     }
 }
 
@@ -506,6 +608,7 @@ pub(crate) struct StartupResolution {
     /// its section configures, and orangu switched to one it does advertise.
     pub model_switched: Option<(String, String)>,
     pub embeddings_server: String,
+    pub issue: Option<ModelDiscoveryIssue>,
 }
 
 /// Runs the full startup connectivity resolution: which server to use (with
@@ -552,6 +655,7 @@ pub(crate) async fn resolve_startup_state(
         active_model_id,
         model_switched,
         embeddings_server,
+        issue: server_resolution.issue,
     }
 }
 
@@ -664,9 +768,14 @@ mod tests {
     /// body never sets `"orangu_coordinator": true`, so it's correctly
     /// treated as a plain server, not a coordinator.
     async fn spawn_reachable_stub(model_id: &str) -> String {
+        let body = format!(r#"{{"object":"list","data":[{{"id":"{model_id}"}}]}}"#);
+        spawn_model_response("200 OK", &body).await
+    }
+
+    async fn spawn_model_response(status: &'static str, body: &str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let body = format!(r#"{{"object":"list","data":[{{"id":"{model_id}"}}]}}"#);
+        let body = body.to_owned();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let body = body.clone();
@@ -674,7 +783,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf).await;
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes()).await;
@@ -686,8 +795,40 @@ mod tests {
         format!("http://{addr}/v1")
     }
 
-    /// A port nothing listens on, standing in for an unreachable server —
-    /// connections to it are refused immediately, no real timeout needed.
+    #[tokio::test]
+    async fn startup_probe_distinguishes_auth_empty_and_invalid_model_lists() {
+        use super::ModelDiscoveryIssue;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (status, body, expected, reachable) in [
+            (
+                "401 Unauthorized",
+                "{}",
+                ModelDiscoveryIssue::Http(reqwest::StatusCode::UNAUTHORIZED),
+                false,
+            ),
+            (
+                "200 OK",
+                r#"{"data":[]}"#,
+                ModelDiscoveryIssue::NoModels,
+                true,
+            ),
+            (
+                "200 OK",
+                "invalid JSON",
+                ModelDiscoveryIssue::InvalidResponse,
+                true,
+            ),
+        ] {
+            let endpoint = spawn_model_response(status, body).await;
+            let result = super::probe_server_reachability(&client, &endpoint, None).await;
+            assert_eq!(result.issue, Some(expected));
+            assert_eq!(result.reachable, reachable);
+            assert!(result.available_models.is_empty());
+        }
+    }
+
+    /// A port nothing listens on, standing in for an unreachable server.
     async fn unreachable_endpoint() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1068,6 +1209,7 @@ mod tests {
         .unwrap();
         let config = load_client_configuration(file.path()).unwrap();
         let http_client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_millis(500))
             .build()
             .unwrap();
@@ -1077,6 +1219,11 @@ mod tests {
         assert_eq!(resolution.server, "main");
         assert!(!resolution.switched);
         assert!(resolution.available_models.is_empty());
+        // A closed port can time out before the OS reports a refused connection.
+        assert!(matches!(
+            resolution.issue,
+            Some(super::ModelDiscoveryIssue::Connection | super::ModelDiscoveryIssue::Timeout)
+        ));
     }
 
     #[tokio::test]

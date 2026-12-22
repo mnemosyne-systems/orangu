@@ -496,11 +496,16 @@ async fn run() -> Result<()> {
         Some(path) => path,
         None => {
             return Err(anyhow!(
-                "Missing config file; pass --config or add ./orangu.conf or ~/.orangu/orangu.conf"
+                "No Orangu configuration found. Run orangu --init to create one, or pass --config <path> to use an existing file. Searched ./orangu.conf and ~/.orangu/orangu.conf."
             ));
         }
     };
-    let config = load_client_configuration(&config_path)?;
+    let config = load_client_configuration(&config_path).with_context(|| {
+        format!(
+            "Could not load Orangu configuration at {}. Correct the file or pass --config <path> to select another file",
+            config_path.display()
+        )
+    })?;
     if let Some(plan) = workflow {
         let action = match args.command.take() {
             Some(CliCommand::Status) => Some("status"),
@@ -1291,6 +1296,13 @@ async fn run() -> Result<()> {
                     if let Some((old_model, new_model)) = &resolution.model_switched {
                         output_state
                             .push_text(&format!("Switched model from {old_model} to {new_model}"));
+                    }
+                    if let Some(issue) = resolution.issue {
+                        output_state.push_text(&format!(
+                            "Server '{}': {}",
+                            resolution.server,
+                            issue.message()
+                        ));
                     }
                     active_model = resolution.server;
                     active_model_id = resolution.active_model_id;
