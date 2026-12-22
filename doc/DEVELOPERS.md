@@ -54,13 +54,15 @@ helper. Anything a gated test alone uses (a fixture, an import) needs the
 same gate, or Windows builds it and warns that it is unused. A local
 `cargo test` cannot see any of this; only the Windows job can.
 
-### No model in CI
+`webtest` drives the web console in Chromium and Firefox against a real
+`orangu-server`; see [Web console tests](#web-console-tests).
 
-CI runs no model. It builds, lints, audits and runs the ordinary `cargo
-test` suite, and nothing more — no weights are downloaded, and none are kept
-in the Actions cache. A gate that depends on a multi-gigabyte file living in
-a 7-day cache is a gate that fails for reasons unrelated to the change under
-test, which is exactly what it did.
+### No weights in CI
+
+CI downloads no weights, and keeps none in the Actions cache. A gate that
+depends on a multi-gigabyte file living in a 7-day cache is a gate that fails
+for reasons unrelated to the change under test. The one model it serves is the
+web console tests' own, which they write themselves in a moment.
 
 The `#[ignore]`d real-model tests are therefore a local step. Point
 `ORANGU_TEST_MODEL` at a chat GGUF and name the test:
@@ -78,6 +80,49 @@ either — the ignored tests want different models (`ORANGU_TEST_MODEL`,
 GGUF), a Vulkan device, or are `_scratch_` benchmarks. Name the ones you
 want. `orangu-server download` fetches a model if you need one; it resolves
 its target against `[orangu-server].models`.
+
+### Web console tests
+
+`contrib/webtest` tests the console the way it is used: a browser, a real
+`orangu-server` with a configuration and a home directory of its own for each
+test, and a small GGUF whose answers are scripted. It is a development tool:
+nothing in it is part of a build or a release.
+
+```sh
+cargo build --profile release-with-debug --bin orangu-server
+cd contrib/webtest
+npm ci
+npx playwright install chromium firefox
+npx playwright test
+```
+
+A change to `src/bin/orangu-server/web` comes with a test there. How the
+suite is laid out, how to run one test, and how to give the model a new
+answer are in [its README](../contrib/webtest/README.md).
+
+### How well the main flows are tested
+
+| Grade | Meaning |
+|---|---|
+| Strong | A test runs the real path from end to end, and checks a failure as well |
+| Partial | The parts are tested, but no test runs the whole path |
+| Smoke | It is run, and little is checked |
+| Missing | Nothing runs it |
+
+| Flow | Grade | Evidence | What is not covered |
+|---|---|---|---|
+| Install | Missing | None: `install.sh` and `install.cmd` run in no job | All of it, including a checksum that does not match |
+| Download a model | Strong | `model_download.rs` and `model_verify.rs` fetch from a local HTTP server: in pieces, resumed, damaged, without a digest | The Hub itself |
+| First answer, in the console | Strong | `contrib/webtest`: ask, stop, edit, reopen, a server that goes away | WebKit, and a real model |
+| Sign in to the console | Strong | `contrib/webtest` and `web/auth.rs`: a wrong password, lock-out, sign-out, an expired session | A TLS proxy in front |
+| First answer, in the terminal | Partial | `session.rs` and `llm/openai.rs` against a stand-in server | The program itself in a terminal |
+| Review | Partial | Requests, answers and findings are parsed and rendered in `bin/orangu/review` | A review from the command to the report |
+| Patch | Partial | `dispatch.rs` finishes a real rebase from an answer; `tools.rs` applies and refuses edits | The model's turn between the two |
+| Undo | Strong | `checkpoints.rs` and `tools.rs` on real files: created, edited since, after a restart | — |
+| Run a shell command | Strong | `shell_policy.rs` and `tools.rs`: each policy, the sandbox, a timeout | The sandbox where the system has none to offer |
+| Switch models through the coordinator | Strong | `bin/orangu-coordinator/process.rs` starts, drains, adopts and replaces stand-in servers | A real `orangu-server` underneath, and Windows |
+
+Move a row when a test does; a flow that loses its test loses its grade.
 
 ### Reference fixtures
 
@@ -198,6 +243,12 @@ Two things are limited because of what these found, and `fuel_leaves_real_templa
 checks the first against real templates when `ORANGU_TEST_TEMPLATES` names a
 directory of them: `TEMPLATE_FUEL`, the instructions one render may run, and
 `MAX_TEMPLATE_BYTES`, the size of a template.
+
+## Decisions
+
+A choice that is costly to go back on has a short record in
+[`doc/decisions`](decisions/README.md): what was decided, why, and what it
+costs. Everything else belongs in the code and in the commit message.
 
 ## Documentation workflow
 

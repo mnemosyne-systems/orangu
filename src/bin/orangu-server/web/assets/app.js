@@ -665,15 +665,33 @@
     }
   }
 
-  // Plain text is taken from the rendered answer rather than naively
-  // stripping Markdown: that preserves readable tables, code, and links
-  // while omitting the generation footer and its controls.
-  function renderedAnswerText(assistantEl) {
+  // The answer alone, as it leaves the console: a copy of the bubble without
+  // the thinking, the footer and the controls, and with the source of every
+  // code block, previewed or not.
+  function answerCopy(assistantEl) {
     const answer = assistantEl.cloneNode(true);
-    // The thinking goes with the footer and the controls: it is not part of
-    // the answer being saved, copied or printed.
-    answer.querySelectorAll(".thinking, .gen-time, .diagram-actions, .diagram-source, .code-footer, .code-preview").forEach((el) => el.remove());
-    return (answer.innerText ?? answer.textContent ?? "").trim();
+    answer
+      .querySelectorAll(
+        ".thinking, .gen-time, .gen-stats-body, .turn-actions, .speech-note, .diagram-actions, .diagram-source, .mermaid-source, .code-preview",
+      )
+      .forEach((el) => el.remove());
+    answer.querySelectorAll("pre[hidden]").forEach((el) => el.removeAttribute("hidden"));
+    return answer;
+  }
+
+  // Plain text is taken from the rendered answer rather than naively
+  // stripping Markdown: that preserves readable tables, code, and links. The
+  // copy has to be in the page while it is read, out of sight: `innerText`
+  // puts the line breaks where the layout has them, and what is not in the
+  // page has no layout.
+  function renderedAnswerText(assistantEl) {
+    const answer = answerCopy(assistantEl);
+    answer.querySelectorAll(".code-footer").forEach((el) => el.remove());
+    answer.classList.add("off-screen");
+    document.body.appendChild(answer);
+    const text = answer.innerText;
+    answer.remove();
+    return text.trim();
   }
 
   // Browser PDF generation is intentionally native: it is available offline,
@@ -688,9 +706,7 @@
     if (!pdfWindow) return;
     pdfWindow.opener = null;
 
-    const answer = assistantEl.cloneNode(true);
-    answer.querySelectorAll(".thinking, .gen-time, .diagram-actions, .diagram-source, .code-preview").forEach((el) => el.remove());
-    answer.querySelectorAll("pre[hidden]").forEach((el) => el.removeAttribute("hidden"));
+    const answer = answerCopy(assistantEl);
     answer.classList.add("pdf-answer");
 
     pdfWindow.document.open();
@@ -705,7 +721,7 @@
 <style>
   body { padding: 24px; background: #fff; color: #000; }
   .pdf-answer { max-width: none; width: auto; padding: 0; border: none; background: none; color: #000; }
-  .pdf-answer .diagram-actions, .pdf-answer .diagram-source, .pdf-answer .code-footer button { display: none; }
+  .pdf-answer .code-footer button { display: none; }
   @media print { body { padding: 0; } }
 </style>
 </head>
@@ -1829,7 +1845,8 @@
 
   for (const inputEl of Object.values(attachInputs)) {
     inputEl.addEventListener("change", () => {
-      const files = inputEl.files;
+      // Copied first: emptying the input empties its list too.
+      const files = Array.from(inputEl.files);
       inputEl.value = ""; // allow re-picking the same file later
       stageFiles(files).catch((err) => console.error(err));
     });

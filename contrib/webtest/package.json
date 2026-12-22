@@ -1,0 +1,14 @@
+{
+  "name": "orangu-webtest",
+  "private": true,
+  "description": "Browser tests for orangu-server's web console",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "model": "node lib/model.js",
+    "coverage": "node lib/coverage.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.0"
+  }
+}

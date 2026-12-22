@@ -34,6 +34,25 @@ cargo fmt
 cargo test
 ```
 
+### Testing the web console
+
+`contrib/webtest` runs the web console in Chromium and Firefox against a real
+`orangu-server`. It needs Node.js 22 or later. The model it serves is written
+by the tests themselves, so there is nothing to download but the browsers.
+
+```sh
+cargo build --profile release-with-debug --bin orangu-server
+cd contrib/webtest
+npm ci
+npx playwright install chromium firefox
+npx playwright test
+```
+
+Every test has a server of its own, with its own configuration, home
+directory and ports, so your own configuration and chats are left alone. Set
+`ORANGU_SERVER` to test another binary than the one built last. When a test
+fails, `npx playwright show-report` shows what the page looked like.
+
 ### Testing a workers channel
 
 `tests/workers_channel.rs` starts several real `orangu-server` processes

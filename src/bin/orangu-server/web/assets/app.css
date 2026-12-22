@@ -951,6 +951,13 @@ button:disabled {
   color-scheme: light;
 }
 
+/* An answer being read as plain text: laid out, unseen. */
+.off-screen {
+  position: absolute;
+  top: 0;
+  left: -200vw;
+}
+
 /* Holds the text while it is copied over plain HTTP: selectable, unseen. */
 .copy-box {
   position: fixed;
@@ -1017,19 +1024,20 @@ button:disabled {
    showing one of two finished pictures. The three blocks mirror the
    `:root` cascade at the top of this file: light is the baseline, the
    media query follows the OS, and an explicit `data-theme` from the
-   topbar toggle outranks both. */
-.mermaid-dark,
-.plantuml-dark {
+   topbar toggle outranks both. `img` is part of each selector so that they
+   outrank the `display` the pictures get above. */
+img.mermaid-dark,
+img.plantuml-dark {
   display: none;
 }
 
 @media (prefers-color-scheme: dark) {
-  .mermaid-light,
-  .plantuml-light {
+  img.mermaid-light,
+  img.plantuml-light {
     display: none;
   }
-  .mermaid-dark,
-  .plantuml-dark {
+  img.mermaid-dark,
+  img.plantuml-dark {
     display: block;
   }
 }

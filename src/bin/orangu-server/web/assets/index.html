@@ -277,7 +277,7 @@
       <header id="image-header"><h2 id="image-title">Image</h2><span id="image-model" class="models-subtle"></span></header>
       <p id="image-none" class="mcps-note" hidden>The served model is a language model; picture settings apply to a <code>qwen_image</code>, <code>qwen_image_2_1</code>, <code>flux2_klein</code>, <code>moss_image</code> or <code>minimax_h3_image</code> model.</p>
       <form id="image-form" hidden>
-        <label class="image-field">
+        <label class="image-field" for="image-size">
           <span>Size <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The picture's width × height in pixels — any size: one that is not a multiple of the model's unit (16 pixels, 32 for Qwen-Image 2.1 and MiniMax-H3-Image) is drawn a few pixels bigger and cropped back. Sizes larger than the model draws are greyed out, and a larger Other… size comes back at the largest the model draws, at the same proportions. The time grows a little faster than the pixel count. 1024 × 1024 is the model's native size; 512 × 512 is the smallest that still follows the prompt reliably — a preview in a couple of minutes; at 256 × 256 the model wanders (a cat asked for, a man drawn)."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="image-size">
@@ -298,10 +298,10 @@
               <option value="2160x3840">2160 × 3840 — 4K UHD portrait</option>
               <option value="custom">Other…</option>
             </select>
-            <input id="image-size-custom" type="text" inputmode="numeric" placeholder="WIDTHxHEIGHT" spellcheck="false" hidden>
+            <input id="image-size-custom" aria-label="Other size" type="text" inputmode="numeric" placeholder="WIDTHxHEIGHT" spellcheck="false" hidden>
           </span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="image-steps">
           <span>Steps <button type="button" class="info-btn" aria-label="What this setting does" data-tip="Denoising steps — the time is linear in them. A Lightning adapter is made for its own count (the 8-step file for 8, the 4-step file for 4); Qwen-Image without an adapter needs 50, Qwen-Image 2.1 is made for 40 (20 is a usable draft)."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="image-steps">
@@ -312,14 +312,14 @@
               <option value="50">50 — Qwen-Image's</option>
               <option value="custom">Other…</option>
             </select>
-            <input id="image-steps-custom" type="number" min="1" step="1" hidden>
+            <input id="image-steps-custom" aria-label="Other steps" type="number" min="1" step="1" hidden>
           </span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="image-seed">
           <span>Seed <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The number the picture is drawn from. The same seed — with the same model, build, steps, guidance and size — draws the same picture; a different one draws a different picture. Empty draws a new seed for every picture, and the caption under each picture shows the seed it used, so you can type it back here."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls"><input id="image-seed" type="text" inputmode="numeric" placeholder="random" spellcheck="false" autocomplete="off"></span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="image-cfg">
           <span>Guidance <button type="button" class="info-btn" aria-label="What this setting does" data-tip="Classifier-free guidance: how hard the picture is pushed towards the prompt and away from the negative prompt. Off under a Lightning adapter, which was trained without it; Qwen-Image's own setting is 4; Qwen-Image 2.1 is released to run with it off, and 6 is what stable-diffusion.cpp's examples use. Guidance doubles the work of every step."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="image-cfg">
@@ -328,18 +328,18 @@
               <option value="6">6</option>
               <option value="custom">Other…</option>
             </select>
-            <input id="image-cfg-custom" type="number" min="0" step="0.5" hidden>
+            <input id="image-cfg-custom" aria-label="Other guidance" type="number" min="0" step="0.5" hidden>
           </span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="image-negative">
           <span>Negative prompt <button type="button" class="info-btn" aria-label="What this setting does" data-tip="What the picture is pushed away from — blurry, text, extra limbs. Read only when guidance is on."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls"><input id="image-negative" type="text" placeholder="what the picture is pushed away from (guidance on)"></span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="image-strength">
           <span>Strength <button type="button" class="info-btn" aria-label="What this setting does" data-tip="For a picture started from an attached one: how much of the schedule to run over it. Not used when Qwen-Image 2.1 edits the attachment (it has its vision projector): the prompt then says what to change. 1 ignores the attachment's content and keeps only its size, 0 returns it unchanged; 0.6 keeps the composition and redraws the rest."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls"><input id="image-strength" type="range" min="0" max="1" step="0.05"><output id="image-strength-value"></output></span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="image-format">
           <span>Format <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The file the picture comes back as. PNG is lossless; JPEG smaller; GIF one frame on 256 colours; WebP lossless; SVG a document of the picture's size carrying it as PNG, there being no pixels-to-vector. A picture started from an attachment comes back in the attachment's own format."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="image-format">
@@ -369,7 +369,7 @@
       <header id="video-header"><h2 id="video-title">Video</h2><span id="video-model" class="models-subtle"></span></header>
       <p id="video-none" class="mcps-note" hidden>The served model is not a video model; clip settings apply to an <code>ltxv</code> model (LTX-2.5).</p>
       <form id="video-form" hidden>
-        <label class="image-field">
+        <label class="image-field" for="video-size">
           <span>Size <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The clip's width × height in pixels: multiples of 64 when it is drawn in two stages (half the size first), 32 in one. The time grows a little faster than the pixel count. 768 × 448 is a good first size on a CPU; 1280 × 704 is the size LTX-2.5's own examples use."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="video-size">
@@ -382,10 +382,10 @@
               <option value="448x768">448 × 768 — portrait</option>
               <option value="custom">Other…</option>
             </select>
-            <input id="video-size-custom" type="text" inputmode="numeric" placeholder="WIDTHxHEIGHT" spellcheck="false" hidden>
+            <input id="video-size-custom" aria-label="Other size" type="text" inputmode="numeric" placeholder="WIDTHxHEIGHT" spellcheck="false" hidden>
           </span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="video-seconds">
           <span>Length <button type="button" class="info-btn" aria-label="What this setting does" data-tip="Seconds of clip. The frame count is snapped to 8 k + 1 (121 frames at 24 fps is five seconds), the grid the model draws time on. The work grows with the length, and a little faster."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="video-seconds">
@@ -396,10 +396,10 @@
               <option value="10">10 seconds</option>
               <option value="custom">Other…</option>
             </select>
-            <input id="video-seconds-custom" type="number" min="0.1" max="60" step="0.5" hidden>
+            <input id="video-seconds-custom" aria-label="Other length" type="number" min="0.1" max="60" step="0.5" hidden>
           </span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="video-fps">
           <span>Frame rate <button type="button" class="info-btn" aria-label="What this setting does" data-tip="Frames per second. The model is trained at 24; more frames for the same length is more work."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="video-fps">
@@ -409,15 +409,15 @@
             </select>
           </span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="video-audio">
           <span>Sound <button type="button" class="info-btn" aria-label="What this setting does" data-tip="LTX-2.5 draws the sound with the picture — speech, music, ambience, as the prompt describes it. The model always draws both; off only skips decoding the sound into the file. Greyed when the server has no audio VAE."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls"><input id="video-audio" type="checkbox"></span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="video-two-stage">
           <span>Two stages <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The distilled recipe: eight steps at half the size, the latent upscaled, three more at the full size. Off draws in eight steps at the full size — slower, and not what the model was distilled for. Greyed when the server has no latent upscaler."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls"><input id="video-two-stage" type="checkbox"></span>
         </label>
-        <label class="image-field">
+        <label class="image-field" for="video-quality">
           <span>Quality <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The AV1 encoder's quantizer: lower is better looking and larger. 80 is the default; 40 is close to the decoder's own frames."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
           <span class="image-controls">
             <select id="video-quality">
@@ -427,7 +427,7 @@
               <option value="160">160 — small</option>
               <option value="custom">Other…</option>
             </select>
-            <input id="video-quality-custom" type="number" min="0" max="255" step="1" hidden>
+            <input id="video-quality-custom" aria-label="Other quality" type="number" min="0" max="255" step="1" hidden>
           </span>
         </label>
         <p id="video-estimate" class="mcps-note"></p>
@@ -478,16 +478,16 @@
           <button id="audio-advanced-tab" class="audio-subtab" type="button" role="tab" aria-selected="false" aria-controls="audio-advanced">Advanced</button>
         </div>
         <div id="audio-general" class="audio-group" role="tabpanel" aria-labelledby="audio-general-tab">
-          <label class="image-field">
+          <label class="image-field" for="audio-voice">
             <span>Voice <button type="button" class="info-btn" aria-label="What this setting does" data-tip="Who speaks: one of the voice packs beside the model. Each is a speaker and a short reference recording the new speech continues in the same voice."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
             <span class="image-controls"><select id="audio-voice"></select></span>
           </label>
           <p id="audio-voice-description" class="mcps-note"></p>
-          <label class="image-field">
+          <label class="image-field" for="audio-language">
             <span>Language <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The language the text is spoken in. Auto lets the model tell from the text; naming it helps a short text or a mixed one."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
             <span class="image-controls"><select id="audio-language"></select></span>
           </label>
-          <label class="image-field">
+          <label class="image-field" for="audio-format">
             <span>Format <button type="button" class="info-btn" aria-label="What this setting does" data-tip="How a reply is kept: WAV (16-bit PCM) or FLAC (lossless, about half the size). The console plays either; the API also hands out bare PCM."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
             <span class="image-controls">
               <select id="audio-format">
@@ -496,21 +496,21 @@
               </select>
             </span>
           </label>
-          <label class="image-field">
+          <label class="image-field" for="audio-max-seconds">
             <span>Longest reply <button type="button" class="info-btn" aria-label="What this setting does" data-tip="The most seconds one reply may run. A reply also stops when the model ends it, which is normally long before this."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
             <span class="image-controls"><input id="audio-max-seconds" type="number" min="1" max="600" step="1"></span>
           </label>
         </div>
         <div id="audio-advanced" class="audio-group" role="tabpanel" aria-labelledby="audio-advanced-tab" hidden>
-          <label class="image-field">
+          <label class="image-field" for="audio-temperature">
             <span>Temperature <button type="button" class="info-btn" aria-label="What this setting does" data-tip="How freely the model picks each frame of speech: lower is steadier and flatter, higher more varied. 0.9 is the model's own."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
             <span class="image-controls"><input id="audio-temperature" type="number" min="0" max="2" step="0.05"></span>
           </label>
-          <label class="image-field">
+          <label class="image-field" for="audio-top-k">
             <span>Top K <button type="button" class="info-btn" aria-label="What this setting does" data-tip="How many of the likeliest frames the model chooses among: fewer is steadier, more is more varied. 50 is the model's own."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
             <span class="image-controls"><input id="audio-top-k" type="number" min="1" step="1"></span>
           </label>
-          <label class="image-field">
+          <label class="image-field" for="audio-repetition-penalty">
             <span>Repetition penalty <button type="button" class="info-btn" aria-label="What this setting does" data-tip="How much the model avoids repeating a frame it just spoke: 1 is no penalty, higher keeps it from looping or stuttering. 1.05 is the model's own."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button></span>
             <span class="image-controls"><input id="audio-repetition-penalty" type="number" min="1" max="2" step="0.01"></span>
           </label>
