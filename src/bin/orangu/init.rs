@@ -22,15 +22,13 @@
 //! written. The server is always `orangu-server`, so no server type
 //! selection is asked for.
 
+use crate::models::{ModelDiscoveryIssue, probe_server_reachability};
 use crate::quotes::QUOTE_OPTIONS;
 use anyhow::{Context, Result, anyhow};
-use orangu::{
-    config::{
-        CLIENT_SECTION, DEFAULT_PLATFORM, default_code_max_tokens, default_compile_workers,
-        default_drop_down, default_llm_max_tool_rounds, default_review_max_tokens, default_theme,
-        default_timeout, default_virtual_width, default_word_wrap,
-    },
-    llm::normalized_openai_endpoint,
+use orangu::config::{
+    CLIENT_SECTION, DEFAULT_PLATFORM, default_code_max_tokens, default_compile_workers,
+    default_drop_down, default_llm_max_tool_rounds, default_review_max_tokens, default_theme,
+    default_timeout, default_virtual_width, default_word_wrap,
 };
 use rustyline::{
     Config, Context as RlContext, Editor, Helper,
@@ -41,7 +39,6 @@ use rustyline::{
     history::DefaultHistory,
     validate::Validator,
 };
-use serde::Deserialize;
 use std::{
     borrow::Cow,
     io::{self, Write},
@@ -120,26 +117,6 @@ const BUNDLED_COMMENTS: &[(&str, &str)] = &[
     ("crossport.md", "Please, cross-port to the other projects\n"),
 ];
 
-/// Subset of an OpenAI-compatible `/v1/models` response, enough to pull out the
-/// first advertised model id for pre-filling the `Model` prompt.
-#[derive(Debug, Default, Deserialize)]
-struct ModelsResponse {
-    #[serde(default)]
-    data: Vec<ModelEntry>,
-    #[serde(default)]
-    models: Vec<ModelEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModelEntry {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    name: String,
-}
-
 /// Offered at the `Endpoint` prompt: a local `orangu-server` on its default port.
 const DEFAULT_ENDPOINT: &str = "http://localhost:8100";
 
@@ -154,12 +131,18 @@ pub async fn run_init() -> Result<()> {
     println!("====================\n");
 
     let url = with_http_scheme(&prompt_ghosted("Endpoint", DEFAULT_ENDPOINT)?);
+    let api_key = prompt_with_default("api_key", "")?;
 
     // Ask the server which models it serves and pre-fill the first one. The
     // user can accept it or type a different identifier.
-    let model = match detect_model(&url).await {
-        Some(detected) => prompt_ghosted("Model", &detected)?,
-        None => prompt_required("Model: ")?,
+    let model = match detect_model(&url, &api_key).await {
+        Ok(Some(detected)) => prompt_ghosted("Model", &detected)?,
+        Ok(None) => prompt_required("Model: ")?,
+        Err(issue) => {
+            println!("{}", issue.message());
+            println!("You can continue setup by entering the model ID manually.");
+            prompt_required("Model: ")?
+        }
     };
 
     // `[orangu]` client-wide options. Each carries the default the loader would
@@ -188,9 +171,6 @@ pub async fn run_init() -> Result<()> {
     let platform = prompt_with_options("platform", DEFAULT_PLATFORM, PLATFORM_OPTIONS)?;
     let shell = prompt_with_options("shell", "auto", SHELL_OPTIONS)?;
     let shell_network = shell == "sandbox" && prompt_bool("shell_network", false)?;
-
-    // Server-section option.
-    let api_key = prompt_with_default("api_key", "")?;
 
     // Build the `[orangu]` section. `server` and `model` are always written;
     // every other key is added only when it differs from its default.
@@ -505,39 +485,27 @@ fn with_http_scheme(endpoint: &str) -> String {
     }
 }
 
-/// Query the server's `/v1/models` endpoint and return the first advertised
-/// model id. Any failure (unreachable host, non-success status, empty list) is
-/// reported as `None` so the caller can fall back to a manual prompt.
-async fn detect_model(url: &str) -> Option<String> {
+/// Discover a model without asking a coordinator to start a backend.
+async fn detect_model(url: &str, api_key: &str) -> Result<Option<String>, ModelDiscoveryIssue> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
-        .ok()?;
-    let endpoint = normalized_openai_endpoint(url);
-    let response = client
-        .get(format!("{endpoint}/v1/models"))
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
+        .map_err(|_| ModelDiscoveryIssue::Request)?;
+    let api_key = (!api_key.is_empty()).then_some(api_key);
+    let probe = probe_server_reachability(&client, url, api_key).await;
+    if probe.is_coordinator && probe.available_models.len() > 1 {
+        // The coordinator's model list also includes non-chat roles such as
+        // embeddings, so its first entry is not necessarily a chat model.
+        println!("Coordinator models: {}", probe.available_models.join(", "));
+        println!("Enter the chat model ID you want to use.");
+        return Ok(None);
     }
-    let models = response.json::<ModelsResponse>().await.ok()?;
-    models
-        .data
-        .iter()
-        .chain(models.models.iter())
-        .find_map(|entry| {
-            if !entry.id.is_empty() {
-                Some(entry.id.clone())
-            } else if !entry.model.is_empty() {
-                Some(entry.model.clone())
-            } else if !entry.name.is_empty() {
-                Some(entry.name.clone())
-            } else {
-                None
-            }
-        })
+    let model = probe
+        .available_models
+        .into_iter()
+        .next()
+        .ok_or_else(|| probe.issue.unwrap_or(ModelDiscoveryIssue::NoModels))?;
+    Ok(Some(model))
 }
 
 /// Read a line from stdin after printing `label`. A closed stdin (EOF, e.g.
