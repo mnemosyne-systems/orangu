@@ -50,6 +50,7 @@ pub mod model_catalogue;
 pub mod model_download;
 pub mod model_registry;
 pub mod model_spec;
+pub mod model_verify;
 pub mod npu;
 pub mod npu_cache;
 pub mod npu_ffn;

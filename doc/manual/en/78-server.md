@@ -20,11 +20,11 @@ dependency on any C or C++ inference library.
 ### Module layout
 
 - `main.rs` — CLI parsing (serving plus the `system`/`suggest`/`list`/
-  `show`/`download`/`delete`/`refresh`/`bundle`/`prune` subcommands),
+  `show`/`download`/`delete`/`refresh`/`verify`/`bundle`/`prune` subcommands),
   model-spec resolution (`ModelSource`, which is either a `.gguf` on disk or
   a byte range inside this executable), GPU backend selection
   (`select_backend`), `format_show`/
-  `DEFAULT_ARRAY_PREVIEW` (for `show`), `select_model_for_deletion`/
+  `DEFAULT_ARRAY_PREVIEW` (for `show`), `select_model_group` (for `delete` and `verify`)/
   `confirm` (for `delete`, and reused by `prune`/`refresh`), the two
   helpers every table-printing subcommand shares (`check_for_updates`, one
   Hub lookup per distinct repo; `dimming`, which downgrades a `Dimming`
@@ -42,6 +42,8 @@ dependency on any C or C++ inference library.
 - `refresh.rs` — `refresh`'s own CLI logic: the stale-revision guard, the
   single/`--all` delete-then-download flows, and the interactive picker that
   greys every already-current row; see below.
+- `verify.rs` — `verify`'s own CLI logic, over `orangu::model_verify`; see
+  below.
 - `prune.rs` — `prune`'s own CLI logic (listing, `NR`/id resolution, the
   `all`/interactive/explicit-identifier flows), built on `web::sessions`'s
   activity tracking; see below.
@@ -469,6 +471,21 @@ table `list` does, with `Dimming::UpToDate` and the same
 *known* to be behind), which reads correctly: with no update information, no
 row is a better pick than another.
 
+### Verifying a model (`verify.rs`)
+
+`verify` takes its digest from the disk where it can: `linked_digest` reads the
+name of the blob a snapshot file links to, without following it further, so a
+dangling link is still reported. A copy (`link_or_copy`'s fallback) states
+none, and `published_digests` asks the Hub for the listing at the commit the
+snapshot directory names, once per repository and commit. `files_of` adds the
+sidecars of the same snapshot to a model's shards; `downloaded_files`, for
+`--all`, walks every `snapshots/` directory instead of going by `list`, whose
+rows leave out sidecars and everything that is not GGUF.
+
+It deletes nothing. `download` goes by size when it decides what to skip, so a
+damaged file has to go before a download replaces it; `to_delete` names what
+that is, which for a copy includes the blob it was made from.
+
 ### Downloading from Hugging Face (`orangu::model_download`)
 
 `download_model` implements `orangu-server download <user>/<model>[:quant]`
@@ -588,10 +605,8 @@ of which has a terminal to confirm on.
 
 **Fetching bytes, concurrently.** `download_model` first walks `selected`
 sequentially just to decide what needs fetching at all — a blob already
-present on disk with a matching size is skipped entirely rather than
-re-verified byte-for-byte (cheap and good enough; matches the practicality
-bar the rest of this tool holds to elsewhere, e.g. the element-count
-quantization guess), printed immediately with an `[index/total]` suffix.
+present on disk with a matching size is skipped entirely rather than read
+again, which is what `verify` is for — printed immediately with an `[index/total]` suffix.
 Everything left becomes a `DownloadTask` (label, URL, blob path, size, and
 that same `(index, total)` position), and `download_all` hands the whole
 batch to rayon's `par_iter().try_for_each` — bounded by rayon's global
@@ -622,6 +637,17 @@ finished. If a task fails, the others still
 run to completion rather than being cancelled (each writes its own `.part`
 file, so a later retry only re-fetches whatever actually failed);
 `download_all` surfaces the first error once every task has finished.
+
+**Verifying.** `RepoFile::digest` turns the object id the tree API lists into
+a `model_verify::Digest`: 64 hex digits are the SHA-256 of an LFS file, 40 the
+Git blob id (SHA-1 over `blob <size>\0` and the content) of any other.
+Anything else fails the download before it starts, since the id also names the
+blob's path. `PartFile::finalize` is the one place a finished `.part` becomes a
+blob, and it calls `PartFile::verify` first. The pieces arrive out of order, so
+the file is hashed in one pass once it is whole, on the connection that
+completed it, with the others still fetching. On a mismatch the `.part` and its
+record are both deleted: which piece is wrong is unknown, and a resume would
+keep it.
 
 **Placing the file.** `link_or_copy` computes the same relative symlink
 target the real Hugging Face cache uses (`../` once per path component
@@ -1128,7 +1154,7 @@ module's `unoffered` is what each binary's
 `every_flag_is_offered_by_every_completion_script` test runs, so a flag
 added to clap and forgotten in the scripts fails the build rather than
 Tab. The positional `model` argument,
-and `show`'s, `delete`'s and `refresh`'s own arguments, complete the same way `orangu`'s
+and `show`'s, `delete`'s, `refresh`'s and `verify`'s own arguments, complete the same way `orangu`'s
 own scripts complete session UUIDs — the shell function shells back out to
 `orangu-server list` itself (`2>/dev/null`, so a missing config yields no
 candidates rather than an error) and reads its first two columns with

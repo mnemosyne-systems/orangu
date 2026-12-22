@@ -38,6 +38,14 @@ Invoke-WebRequest -Uri https://mnemosyne-systems.github.io/orangu/install.cmd -O
 
 The script installs to `~/.local/bin` (Linux/macOS) or `%USERPROFILE%\.local\bin` (Windows) and warns if the directory is not in your `PATH`. See [BUILDING.md](../../BUILDING.md) for instructions on building from source.
 
+The installer checks the archive against the `SHA256SUMS` file of the release and installs nothing if it does not match. Each release file is also signed by the workflow that built it. To check that signature yourself, download the file from the release page and use the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify orangu-<version>-x86_64-unknown-linux-gnu.tar.gz --repo mnemosyne-systems/orangu
+```
+
+A checksum shows that the archive is the one the release lists; the signature shows that this project's release workflow made it. A release without `SHA256SUMS` is installed with a warning that it was not verified.
+
 ## Configure orangu-server
 
 `orangu-server -i` (long form `--init`) writes `~/.orangu/orangu-server.conf`. Run it before anything else: downloading and serving both read the models directory from that file, and with no configuration present they stop with `Missing config file; pass --config or add ./orangu-server.conf or ~/.orangu/orangu-server.conf (see --init)`.
@@ -117,7 +125,7 @@ Files land under the `models` directory from step 1 in Hugging Face hub-cache la
 Downloaded to /home/you/.cache/huggingface/hub/models--unsloth--gemma-4-E2B-it-GGUF/snapshots/<commit>/gemma-4-E2B-it-Q4_K_M.gguf
 ```
 
-Gated or private repos need `HF_TOKEN` set in the environment. `orangu-server list` shows what is installed, `delete` removes a model, and `refresh` re-fetches it at a newer revision; see the *Inference server* chapter.
+Gated or private repos need `HF_TOKEN` set in the environment. `orangu-server list` shows what is installed, `delete` removes a model, `refresh` re-fetches it at a newer revision, and `verify` checks its files against their published digests; see the *Inference server* chapter.
 
 ## Start orangu-server
 

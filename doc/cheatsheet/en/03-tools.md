@@ -22,18 +22,6 @@ a running Streamable HTTP service, or a stdio server orangu starts.
 | `[mcp.<name>]` | A configured server: `endpoint` (HTTP) or `command`/`args` (stdio), filters and approval in `orangu.conf`. |
 | `/mcp` `/mcp refresh` | Show and reconnect; `/mcp add` / `modify` manage one. `/tools` lists `mcp__<server>__<tool>`. |
 
-## The model's shell
-
-`[orangu].shell` in `orangu.conf` says how the model's shell commands run.
-
-| Setting | What it does |
-| --- | --- |
-| `shell = auto` | At once, with your rights. The default. |
-| `shell = prompt` | You are asked: `y` once, `t` always this command, `n` no, `r` no with a reason. |
-| `shell = sandbox` | In bubblewrap (Linux): only the workspace is writable, and no network unless `shell_network = on`. |
-| `shell = deny` | Not at all. |
-| `/permissions` | What is allowed for this session; `revoke <name>` or `clear` takes it back. |
-
 ## Workflow files
 
 | Command | What it does |
@@ -47,10 +35,10 @@ a running Streamable HTTP service, or a stdio server orangu starts.
 | Command | What it does |
 | --- | --- |
 | `orangu-coordinator` | An HTTP proxy that swaps `orangu-server` models on demand — one GPU, a different model per role. |
-| `orangu-server` | `list` what is installed — `delete`, `refresh`, `-d` detached; `bundle` ships server and model as one file. |
+| `orangu-server` | `list`, `verify`, `refresh`, `delete` models; `-d` detached; `bundle` as one file. |
 | `orangu-bench` | Benchmark a model or a server — throughput, latency, and quality. |
 | `orangu-gguf` | Build a model: train one from a manifest, or re-quantize one you have. |
-| Web console | `orangu-server -i` offers it on port 8200: models, load and requests, in a browser. `[web].password` opens it to other machines. |
+| Web console | On port 8200: models, load, requests. `[web].password` protects it. |
 | GPU backends | Vulkan, Metal, CUDA, ROCm, OpenCL — or plain CPU. Pure Rust either way. |
 
 ## When something looks off

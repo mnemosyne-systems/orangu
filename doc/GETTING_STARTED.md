@@ -128,7 +128,8 @@ Downloaded to /home/you/.cache/huggingface/hub/models--unsloth--gemma-4-E2B-it-G
 
 Set `HF_TOKEN` in the environment for gated or private repos. `orangu-server
 list` shows everything installed; `orangu-server delete` and `orangu-server
-refresh` remove and re-fetch a model.
+refresh` remove and re-fetch a model. Every file is checked against its
+published digest as it arrives; `orangu-server verify` repeats that check later.
 
 ## 3. Start the server
 

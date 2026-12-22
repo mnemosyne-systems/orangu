@@ -8,8 +8,8 @@ and embedding models, plus text-to-image, text-to-video and text-to-speech
 models, for twenty-seven servable architecture families.
 
 It is also the machine's model inventory tool. `system`, `suggest`, `list`,
-`show`, `plan`, `download`, `delete` and `refresh` answer the questions that
-matter when getting, choosing and cleaning up a model, and need no model
+`show`, `plan`, `download`, `delete`, `refresh` and `verify` answer the
+questions that matter when getting, choosing and cleaning up a model, and need no model
 loaded.
 
 `orangu-coordinator` ([COORDINATOR.md](COORDINATOR.md)) sits in front of the

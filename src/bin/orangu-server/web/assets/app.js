@@ -1986,9 +1986,11 @@
             ? "100%"
             : file.state === "retrying"
               ? `${percent}% (retry ${file.retry})`
-              : file.state === "queued"
-                ? "queued"
-                : `${percent}%`;
+              : file.state === "verifying"
+                ? `verifying ${file.size ? Math.floor((file.verified * 100) / file.size) : 0}%`
+                : file.state === "queued"
+                  ? "queued"
+                  : `${percent}%`;
         line.append(name, status);
         modelsJobEl.appendChild(line);
       }

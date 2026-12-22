@@ -18,15 +18,16 @@ that only have the resources to keep one model resident at a time — this
 chapter covers `orangu-server` itself.
 
 It's also the machine's GGUF inventory tool — the `system`/`suggest`/
-`list`/`show`/`download`/`delete`/`refresh` subcommands (below) answer the
+`list`/`show`/`download`/`delete`/`refresh`/`verify` subcommands (below) answer the
 questions that matter when _getting_, _choosing_, and _cleaning up_ a model,
-before or after serving. Those seven read (or write) GGUF files directly off
+before or after serving. Those eight read (or write) GGUF files directly off
 disk and query the local machine, no model loaded and no HTTP listener bound;
 `download` and `refresh` talk to the Hugging Face Hub to fetch a model, and
 `list` talks to it too — before printing its table, to check whether a newer commit
 exists for each Hugging Face-backed model already on disk (see **`list` and
 `show`** below). If the Hub is unreachable, `list` still prints the table;
-it just skips the check silently rather than failing the command.
+it just skips the check silently rather than failing the command. `verify` asks
+it only for a file whose digest the disk does not state.
 
 One further subcommand is neither serving nor inventory: `bundle` writes a
 single executable carrying both this server and a model, which then runs with
@@ -323,7 +324,9 @@ all of them in one block, closed by a `Total` line for the run as a whole.
 A file is `Queued` until a connection picks it up, `Downloading` while it
 streams, and `Downloaded` once it's on disk — including a file that was
 already there when the command started, which is simply downloaded as far as
-anything else is concerned. Those three are the whole vocabulary: an attempt
+anything else is concerned. A file that has fully arrived is `Verifying` until
+it is known to be the one published (below). Those four are the whole
+vocabulary: an attempt
 that failed and is waiting to retry is still `Downloading`, at the
 percentage it had already reached, with the retry noted on that same line —
 a retry resumes from the bytes on disk rather than starting the file over.
@@ -331,7 +334,7 @@ Every line is rewritten in place as that file's own state changes:
 
 ```
 Downloaded UD-Q8_K_XL/Kimi-K3-UD-Q8_K_XL-00001-of-00034.gguf: 100% [1/35]
-Downloading UD-Q8_K_XL/Kimi-K3-UD-Q8_K_XL-00002-of-00034.gguf: 63% [2/35]
+Verifying UD-Q8_K_XL/Kimi-K3-UD-Q8_K_XL-00002-of-00034.gguf: 63% [2/35]
 Downloading UD-Q8_K_XL/Kimi-K3-UD-Q8_K_XL-00003-of-00034.gguf: 12% (retry 1/8 in 1s) [3/35]
 Queued UD-Q8_K_XL/Kimi-K3-UD-Q8_K_XL-00004-of-00034.gguf [4/35]
 ...
@@ -360,6 +363,17 @@ resumed terabyte-sized download claim to be minutes from finishing. It reads
 `2h:47m` past the hour and `47m` under it, and appears once there are a
 few seconds of real transfer to extrapolate from — before that, and once
 everything is fetched, there's no ETA on the line at all.
+
+**Every file is verified before it is put in place.** The Hub lists a digest
+for each: the SHA-256 of a large file, the Git blob id, a SHA-1, of a small
+one. The finished file is read back and held against it. One that does not
+match is deleted, the command fails and says which file it was, and nothing is
+loaded; running the download again fetches that file afresh. This holds for
+every download: a model named on the command line that has to be fetched first,
+its companion files, the web console's download box and `orangu-gguf`.
+A file already complete on disk is skipped by its size alone; `verify` (below)
+is what reads it. A `[workers]` node that fetches only its own part of a model
+has no digest for a part, so what it fetches is not verified.
 
 Before a single byte is fetched, the free space on the filesystem holding
 the `models` directory is checked against what this run still has to write
@@ -1367,6 +1381,54 @@ skipped: an unknown remote state is never treated as stale, so an offline or
 partly unreachable run does not delete models speculatively. `--all` cannot
 be combined with a model argument. `refresh` does not prompt, and accepts
 `-y`/`--yes` without effect.
+
+**`verify`** reads a model's files back from the disk and holds them against
+the digests the Hub publishes, the same check a download ends with. It finds
+what has gone wrong since: a failing disk, a file cut short or changed.
+
+```sh
+orangu-server verify 3                                  # NR from `list`
+orangu-server verify unsloth/Qwen3-Coder-Next-GGUF:Q4_K_M # MODEL from `list`
+orangu-server verify --all                              # every downloaded file
+orangu-server verify                                    # no argument: interactive
+```
+
+```
+OK       u/model-GGUF: model-Q4_K_M-00001-of-00002.gguf (SHA-256)
+DAMAGED  u/model-GGUF: model-Q4_K_M-00002-of-00002.gguf: does not match its SHA-256
+OK       u/model-GGUF: mmproj-F16.gguf (SHA-256)
+
+2 file(s) OK, 1 damaged or unreadable, 0 with nothing to check against
+
+To replace what is damaged, delete:
+  /home/you/models/models--u--model-GGUF/blobs/4f1c…
+and download again, which fetches only what is missing:
+  orangu-server download u/model-GGUF:Q4_K_M
+error: 1 file(s) damaged or unreadable
+```
+
+| Result | Meaning |
+| :-- | :-- |
+| `OK` | The file is what the Hub published |
+| `DAMAGED` | It is not |
+| `FAILED` | It could not be read; the reason follows |
+| `UNKNOWN` | There is nothing to hold it against, such as a `.gguf` copied in by hand |
+
+A model is checked with every shard and the sidecars beside it (`mmproj`, a
+draft head). `--all` checks every downloaded file, including what an image,
+video or speech model takes from other repositories, and reads a file two
+revisions share once. `verify` changes nothing on disk, and exits with an
+error when a file is damaged or cannot be read, or when it could check nothing
+at all. Every byte is read, so a large model takes as long as the disk needs;
+on Linux what the system still holds of the file in memory is dropped first,
+except what a running server is using, so that it is the disk that is read.
+
+The cache names each file after its digest, so no network is needed. Where the
+cache holds copies instead of links (Windows without developer mode), the Hub
+is asked, and offline such a file is `UNKNOWN`.
+
+The digests come from the Hub, as the files do. They show that a file is the
+one the repository holds, not that the repository can be trusted.
 
 ## Bundling: the server and a model as one file
 
@@ -3331,7 +3393,7 @@ last one ended, and a `[workers]` node shows it as `last_crash` in
 shell detected from `$SHELL` (or, with no `$SHELL` as on Windows, from
 `$PSModulePath` — see the Shell completions chapter) — covering every flag above, the
 subcommand names, and the positional `model` argument plus `show`'s,
-`delete`'s and `refresh`'s own arguments, those four completed by shelling
+`delete`'s, `refresh`'s and `verify`'s own arguments, all completed by shelling
 out to `orangu-server list` itself. `-w`/`--workspace` completes directories
 (only), and `-c`/`--config` any file, in all three shells.
 
@@ -5401,7 +5463,8 @@ downloads it. Without `:QUANT` it prefers `Q4_K_M` then `Q8_0`, exactly as
 the panel, or the browser tab, does not stop it — and reports its progress
 per file, with an overall percentage and ETA, in the panel: the same numbers
 `download`'s own terminal progress board draws, as data rather than as
-in-place-updating text. One download runs at a time; starting a second while
+in-place-updating text. A file that has arrived reads `verifying` until its
+digest is checked. One download runs at a time; starting a second while
 one is in flight is refused rather than queued, since two fetches into the
 same directory would compete for the same disk and the same free-space
 check. An interrupted one resumes from its `.part` file the next time it is

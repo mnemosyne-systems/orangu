@@ -63,6 +63,7 @@ mod refresh;
 mod shell;
 mod speed;
 mod suggest;
+mod verify;
 use orangu::tls;
 mod web;
 mod workers;
@@ -325,7 +326,7 @@ struct Args {
 /// at all), exactly as before this enum existed, so `orangu-server
 /// <model>` keeps working unchanged. The one collision this admits: a local
 /// `.gguf` file whose bare name is exactly `system`/`suggest`/`list`/
-/// `show`/`download`/`refresh`/`bundle` would be parsed as that subcommand
+/// `show`/`download`/`refresh`/`verify`/`bundle` would be parsed as that subcommand
 /// instead of a model spec — resolvable by passing a path (`./system`)
 /// instead of the bare name.
 ///
@@ -532,6 +533,17 @@ enum Command {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Check a model's files on disk against the digests Hugging Face
+    /// publishes for them.
+    Verify {
+        /// An NR from `list`, a MODEL name, a bare name, or a path. Omit it
+        /// to pick one interactively.
+        #[arg(conflicts_with = "all")]
+        model: Option<String>,
+        /// Check every downloaded file, companions of other models included.
+        #[arg(long)]
+        all: bool,
+    },
     /// Write a single executable carrying both this server and a model,
     /// which then runs with no models directory and no configuration file.
     Bundle {
@@ -621,6 +633,7 @@ impl Command {
             Command::Download { .. } => "download",
             Command::Delete { .. } => "delete",
             Command::Refresh { .. } => "refresh",
+            Command::Verify { .. } => "verify",
             Command::Bundle { .. } => "bundle",
             Command::Prune { .. } => "prune",
             Command::Transcribe { .. } => "transcribe",
@@ -6511,7 +6524,7 @@ fn run_command(
             let conf = load_config(config_arg, None, false)?;
             let group = match model {
                 Some(spec) => orangu::model_spec::resolve_delete_target(&conf.models, &spec)?,
-                None => select_model_for_deletion(&conf.models)?,
+                None => select_model_group(&conf.models, "delete")?,
             };
             let plural = if group.paths.len() == 1 { "" } else { "s" };
             // The quantization is named explicitly, not just the label: two
@@ -6548,6 +6561,18 @@ fn run_command(
         Command::Refresh { model, all, yes } => {
             let conf = load_config(config_arg, None, false)?;
             refresh::run(&conf.models, model, all, yes)
+        }
+        Command::Verify { model, all } => {
+            let conf = load_config(config_arg, None, false)?;
+            let group = match model {
+                _ if all => None,
+                Some(spec) => Some(orangu::model_spec::resolve_delete_target(
+                    &conf.models,
+                    &spec,
+                )?),
+                None => Some(select_model_group(&conf.models, "verify")?),
+            };
+            verify::run(&conf.models, group)
         }
         Command::Bundle {
             model,
@@ -6725,11 +6750,11 @@ fn select_model_for_show(models_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Lists every `.gguf` model under `models_dir` (the same table `list`
-/// prints) and prompts for an `NR`, for `delete` invoked with no model
-/// argument. Returns the chosen model's full `ModelGroup` — every shard,
-/// not just the representative one — so the caller can delete all of them
-/// atomically.
-fn select_model_for_deletion(models_dir: &Path) -> Result<orangu::model_spec::ModelGroup> {
+/// prints) and prompts for an `NR`, for `delete` and `verify` invoked with
+/// no model argument; `action` is which. Returns the chosen model's full
+/// `ModelGroup` — every shard, not just the representative one — so the
+/// caller acts on all of them.
+fn select_model_group(models_dir: &Path, action: &str) -> Result<orangu::model_spec::ModelGroup> {
     let models = orangu::model_spec::scan_models_dir(models_dir)
         .with_context(|| format!("scanning {}", models_dir.display()))?;
     let groups = orangu::model_spec::group_models(&models);
@@ -6747,7 +6772,7 @@ fn select_model_for_deletion(models_dir: &Path) -> Result<orangu::model_spec::Mo
         )
     );
 
-    print!("\nSelect a model to delete (NR): ");
+    print!("\nSelect a model to {action} (NR): ");
     std::io::stdout().flush().ok();
     let mut input = String::new();
     std::io::stdin()
@@ -9951,6 +9976,23 @@ mod tests {
     /// On a quantized file the floats are norms and biases and must not
     /// outnumber the type the weight bytes are in.
     #[test]
+    fn clap_takes_a_model_or_all_for_verify() {
+        let parse = |args: &[&str]| Args::try_parse_from(args).map(|args| args.command);
+        assert!(matches!(
+            parse(&["orangu-server", "verify", "--all"]),
+            Ok(Some(Command::Verify {
+                model: None,
+                all: true
+            }))
+        ));
+        assert!(matches!(
+            parse(&["orangu-server", "verify", "2"]),
+            Ok(Some(Command::Verify { model: Some(model), all: false })) if model == "2"
+        ));
+        assert!(parse(&["orangu-server", "verify", "2", "--all"]).is_err());
+    }
+
+    #[test]
     fn floats_are_excluded_while_the_file_has_quantized_tensors() {
         let tensors = vec![
             ("blk.0.attn_norm.weight", GGML_TYPE_F32),
@@ -10140,6 +10182,11 @@ mod tests {
                 model: None,
                 all: false,
                 yes: false,
+            }
+            .mode(),
+            Command::Verify {
+                model: None,
+                all: false,
             }
             .mode(),
             Command::Bundle {

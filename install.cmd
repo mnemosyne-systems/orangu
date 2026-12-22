@@ -41,6 +41,21 @@ powershell -NoProfile -NonInteractive -Command ^
     "Invoke-WebRequest -Uri '!URL!' -OutFile '!TMP!\!ASSET!' -UseBasicParsing" || ^
     (echo error: download failed & rd /s /q "!TMP!" >nul 2>&1 & exit /b 1)
 
+:: The archive has to be the one the release lists. A release whose own file
+:: list names no SHA256SUMS was published without one; when it does name it,
+:: not getting it is an error like a wrong checksum is.
+powershell -NoProfile -NonInteractive -Command ^
+    "$ErrorActionPreference='Stop';" ^
+    "$names = (Invoke-RestMethod 'https://api.github.com/repos/%REPO%/releases/tags/!VERSION!').assets.name;" ^
+    "if ($names -notcontains 'SHA256SUMS') { Write-Host 'warning: release !VERSION! has no SHA256SUMS, so !ASSET! was not verified'; exit 0 };" ^
+    "Invoke-WebRequest -Uri 'https://github.com/%REPO%/releases/download/!VERSION!/SHA256SUMS' -OutFile '!TMP!\SHA256SUMS' -UseBasicParsing;" ^
+    "$expected = Get-Content '!TMP!\SHA256SUMS' | ForEach-Object { $hash, $name = $_ -split '\s+\*?', 2; if ($name -eq '!ASSET!') { $hash } } | Select-Object -First 1;" ^
+    "if (-not $expected) { Write-Host 'error: SHA256SUMS does not list !ASSET!'; exit 1 };" ^
+    "$actual = (Get-FileHash -Algorithm SHA256 '!TMP!\!ASSET!').Hash.ToLower();" ^
+    "if ($actual -ne $expected) { Write-Host ('error: !ASSET! does not match its checksum: expected ' + $expected + ', got ' + $actual); exit 1 };" ^
+    "Write-Host ('Verified: SHA-256 ' + $actual)" || ^
+    (echo error: could not verify the archive; nothing was installed & rd /s /q "!TMP!" >nul 2>&1 & exit /b 1)
+
 powershell -NoProfile -NonInteractive -Command ^
     "$ErrorActionPreference='Stop'; Expand-Archive -Path '!TMP!\!ASSET!' -DestinationPath '!TMP!\out' -Force" || ^
     (echo error: could not extract archive & rd /s /q "!TMP!" >nul 2>&1 & exit /b 1)

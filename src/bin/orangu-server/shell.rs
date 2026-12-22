@@ -44,7 +44,7 @@ pub const BASH: &str = r#"# bash completion for orangu-server
 #   SHELL=bash orangu-server -s > ~/.local/share/bash-completion/completions/orangu-server
 
 # Completes the positional MODEL argument (and `show`'s/`delete`'s/
-# `refresh`'s/`bundle`'s own arguments) with every NR and MODEL from
+# `refresh`'s/`verify`'s/`bundle`'s own arguments) with every NR and MODEL from
 # `orangu-server list`'s output.
 _orangu_server_models() {
     orangu-server list 2>/dev/null | awk 'NR>1 {print $1; print $2}'
@@ -67,7 +67,7 @@ _orangu_server() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     COMPREPLY=()
 
-    if [[ "$prev" == "refresh" ]]; then
+    if [[ "$prev" == "refresh" || "$prev" == "verify" ]]; then
         COMPREPLY=( $(compgen -W "--all $(_orangu_server_models)" -- "$cur") )
         return 0
     fi
@@ -127,7 +127,7 @@ _orangu_server() {
     fi
 
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "$(_orangu_server_models) system suggest list show plan download delete refresh bundle prune help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "$(_orangu_server_models) system suggest list show plan download delete refresh verify bundle prune help" -- "$cur") )
         return 0
     fi
 }
@@ -147,7 +147,7 @@ pub const ZSH: &str = r#"#compdef orangu-server
 #   autoload -Uz compinit && compinit
 
 # Completes the positional MODEL argument (and `show`'s/`delete`'s/
-# `refresh`'s/`bundle`'s own arguments) with every NR and MODEL from
+# `refresh`'s/`verify`'s/`bundle`'s own arguments) with every NR and MODEL from
 # `orangu-server list`'s output.
 _orangu_server_models() {
     local -a candidates
@@ -175,6 +175,7 @@ _orangu_server_commands() {
         'download[Download a GGUF model from Hugging Face]' \
         'delete[Delete a GGUF model from disk]' \
         'refresh[Delete a GGUF model and download it again]' \
+        'verify[Check a model on disk against its published digests]' \
         'bundle[Write a self-contained executable carrying the server and a model]' \
         'prune[Delete chat sessions]' \
         'help[Print this message or the help of the given subcommand(s)]'
@@ -223,7 +224,7 @@ _orangu_server() {
             ;;
         arg)
             [[ ${line[1]} == show || ${line[1]} == plan || ${line[1]} == delete || ${line[1]} == bundle ]] && _orangu_server_models
-            if [[ ${line[1]} == refresh ]]; then
+            if [[ ${line[1]} == refresh || ${line[1]} == verify ]]; then
                 compadd -- --all
                 _orangu_server_models
             fi
@@ -244,7 +245,7 @@ pub const FISH: &str = r#"# fish completion for orangu-server
 #   env SHELL=fish orangu-server -s > ~/.config/fish/completions/orangu-server.fish
 
 # Completes the positional MODEL argument (and `show`'s/`delete`'s/
-# `refresh`'s/`bundle`'s own arguments) with every NR and MODEL from
+# `refresh`'s/`verify`'s/`bundle`'s own arguments) with every NR and MODEL from
 # `orangu-server list`'s output.
 function __orangu_server_models
     orangu-server list 2>/dev/null | awk 'NR>1 {print $1; print $2}'
@@ -268,6 +269,7 @@ complete -c orangu-server -n '__fish_use_subcommand' -a plan     -d 'Report what
 complete -c orangu-server -n '__fish_use_subcommand' -a download -d 'Download a GGUF model from Hugging Face'
 complete -c orangu-server -n '__fish_use_subcommand' -a delete   -d 'Delete a GGUF model from disk'
 complete -c orangu-server -n '__fish_use_subcommand' -a refresh  -d 'Delete a GGUF model and download it again'
+complete -c orangu-server -n '__fish_use_subcommand' -a verify   -d 'Check a model on disk against its published digests'
 complete -c orangu-server -n '__fish_use_subcommand' -a bundle   -d 'Write a self-contained executable carrying the server and a model'
 complete -c orangu-server -n '__fish_use_subcommand' -a prune    -d 'Delete chat sessions'
 complete -c orangu-server -n '__fish_use_subcommand' -a help     -d 'Print this message or the help of the given subcommand(s)'
@@ -276,6 +278,8 @@ complete -c orangu-server -n '__fish_seen_subcommand_from plan' -a '(__orangu_se
 complete -c orangu-server -n '__fish_seen_subcommand_from delete' -a '(__orangu_server_models)'
 complete -c orangu-server -n '__fish_seen_subcommand_from refresh' -a '(__orangu_server_models)'
 complete -c orangu-server -n '__fish_seen_subcommand_from refresh' -l all -d 'Refresh every model that needs it'
+complete -c orangu-server -n '__fish_seen_subcommand_from verify' -a '(__orangu_server_models)'
+complete -c orangu-server -n '__fish_seen_subcommand_from verify' -l all -d 'Check every downloaded file'
 complete -c orangu-server -n '__fish_seen_subcommand_from bundle' -a '(__orangu_server_models)'
 complete -c orangu-server -n '__fish_seen_subcommand_from prune' -a '(__orangu_server_sessions)'
 
@@ -367,6 +371,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-server' -ScriptBlock {
         @('download', 'Download a GGUF model from Hugging Face'),
         @('delete', 'Delete a GGUF model from disk'),
         @('refresh', 'Delete a GGUF model and download it again'),
+        @('verify', 'Check a model on disk against its published digests'),
         @('bundle', 'Write a self-contained executable carrying the server and a model'),
         @('prune', 'Delete chat sessions'),
         @('help', 'Print this message or the help of the given subcommand(s)')
@@ -380,7 +385,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-server' -ScriptBlock {
         }
     }
 
-    # The positional MODEL argument (and show's/plan's/delete's/refresh's/
+    # The positional MODEL argument (and show's/plan's/delete's/refresh's/verify's/
     # bundle's own arguments): every NR and MODEL from `orangu-server list`.
     function Models {
         & orangu-server list 2>$null | Select-Object -Skip 1 | ForEach-Object {
@@ -401,7 +406,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-server' -ScriptBlock {
 
     switch ($prev) {
         { $_ -in 'show', 'plan', 'delete', 'bundle' } { return Offer (Models) }
-        'refresh' { return Offer (@('--all') + @(Models)) }
+        { $_ -in 'refresh', 'verify' } { return Offer (@('--all') + @(Models)) }
         'prune' { return Offer (Sessions) }
         { $_ -in '-c', '--config', '-o', '--output', '--binary', '-w', '--workspace' } { return }   # a path: PowerShell's own completion takes over
         '--host' { return Offer @('all', '0.0.0.0', '127.0.0.1') }

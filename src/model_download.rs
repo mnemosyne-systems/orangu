@@ -52,8 +52,13 @@
 //! gets a line from the first draw onwards, whether or not a connection has
 //! picked it up yet, so all of them stay visible at once until the last one
 //! is done.
+//!
+//! A complete file is held against the digest the Hub lists for it before it
+//! is moved into place. One that does not match is deleted and fails the
+//! download, so it is never loaded.
 
 use crate::gguf::GgufFile;
+use crate::model_verify::Digest;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
@@ -104,8 +109,11 @@ pub struct DownloadFile {
     pub size: u64,
     /// How many of those bytes are on disk right now.
     pub downloaded: u64,
-    /// `queued`, `downloading`, `retrying`, or `done`.
+    /// `queued`, `downloading`, `retrying`, `verifying`, or `done`.
     pub state: &'static str,
+    /// How many bytes have been checked, when `state` is `verifying`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<u64>,
     /// Which retry attempt this file is waiting out, when `state` is
     /// `retrying`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -225,6 +233,7 @@ pub fn download_model_reporting(
     let mut slots = Vec::with_capacity(selected.len());
     let mut tasks = Vec::new();
     for (index, file) in selected.iter().enumerate() {
+        let digest = file.digest()?;
         let blob_path = blobs_dir.join(&file.oid);
         let already_downloaded =
             blob_path.is_file() && fs::metadata(&blob_path)?.len() == file.size;
@@ -257,6 +266,7 @@ pub fn download_model_reporting(
                 ),
                 blob_path,
                 size: file.size,
+                digest: Some(digest),
                 slot: index,
             });
         }
@@ -733,6 +743,7 @@ pub fn download_repo_files(
     let mut tasks = Vec::new();
     let mut needed = 0u64;
     for (slot, file) in files.iter().enumerate() {
+        let digest = file.digest()?;
         let blob_path = blobs_dir.join(&file.oid);
         let done = blob_path.is_file() && fs::metadata(&blob_path)?.len() == file.size;
         let resumed = resumed_bytes(&blob_path, file.size);
@@ -757,6 +768,7 @@ pub fn download_repo_files(
                 ),
                 blob_path,
                 size: file.size,
+                digest: Some(digest),
                 slot,
             });
         }
@@ -1131,6 +1143,30 @@ pub struct RepoFile {
     /// hub cache.
     pub oid: String,
     pub size: u64,
+}
+
+impl RepoFile {
+    /// What the file has to hash to. An id that is no digest is refused: the
+    /// file could not be checked, and the id is about to name a path.
+    fn digest(&self) -> Result<Digest> {
+        Digest::parse(&self.oid)
+            .with_context(|| format!("the Hub lists no usable digest for {}", self.path))
+    }
+}
+
+/// The digest of every file of `repo` at `commit`, by path, as the Hub lists
+/// them.
+pub fn published_digests(
+    repo: &str,
+    commit: &str,
+) -> Result<std::collections::HashMap<String, Digest>> {
+    let client = build_client(Some(HEADER_FETCH_TIMEOUT))?;
+    let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
+    let files = list_repo_files(&client, repo, commit, token.as_deref())?;
+    Ok(files
+        .into_iter()
+        .filter_map(|file| Some((file.path.clone(), Digest::parse(&file.oid)?)))
+        .collect())
 }
 
 /// Lists every file in `repo`@`commit` via `GET /api/models/<repo>/tree/<commit>?recursive=true`.
@@ -1512,6 +1548,9 @@ struct DownloadTask {
     url: String,
     blob_path: PathBuf,
     size: u64,
+    /// What the finished file has to hash to; `None` only for a timed probe,
+    /// which throws away what it fetched.
+    digest: Option<Digest>,
     slot: usize,
 }
 
@@ -1539,6 +1578,10 @@ enum SlotState {
     /// disk, and the retry resumes from them rather than starting over.
     Downloading {
         retry: Option<Retry>,
+    },
+    /// All of it on disk, and being held against its digest.
+    Verifying {
+        verified: u64,
     },
     Done,
 }
@@ -1591,6 +1634,13 @@ impl Slot {
             } => format!(
                 "Downloading {label}: {percent}% (retry {attempt}/{DOWNLOAD_RETRIES} in {secs}s) [{index}/{total}]"
             ),
+            SlotState::Verifying { verified } => {
+                let percent = (verified * 100)
+                    .checked_div(self.size)
+                    .unwrap_or(0)
+                    .min(100);
+                format!("Verifying {label}: {percent}% [{index}/{total}]")
+            }
             SlotState::Done | SlotState::Skipped => {
                 format!("Downloaded {label}: 100% [{index}/{total}]")
             }
@@ -1683,6 +1733,11 @@ impl ProgressBoard {
                         SlotState::Queued => "queued",
                         SlotState::Downloading { retry: None } => "downloading",
                         SlotState::Downloading { retry: Some(_) } => "retrying",
+                        SlotState::Verifying { .. } => "verifying",
+                    },
+                    verified: match slot.state {
+                        SlotState::Verifying { verified } => Some(verified),
+                        _ => None,
                     },
                     retry: match slot.state {
                         SlotState::Downloading {
@@ -1709,7 +1764,14 @@ impl ProgressBoard {
         self.update(slot, SlotState::Downloading { retry: None });
     }
 
-    /// `slot`'s file is complete: all of its real size is on disk.
+    /// `slot`'s file is all on disk, and `verified` of its bytes are checked.
+    fn verifying(&mut self, slot: usize, verified: u64) {
+        self.slots[slot].downloaded = self.slots[slot].size;
+        self.update(slot, SlotState::Verifying { verified });
+    }
+
+    /// `slot`'s file is complete: all of its real size is on disk, and is
+    /// what the Hub published.
     fn finished(&mut self, slot: usize) {
         self.slots[slot].downloaded = self.slots[slot].size;
         self.update(slot, SlotState::Done);
@@ -2138,15 +2200,47 @@ impl<'a> PartFile<'a> {
         Ok(())
     }
 
-    /// Moves the complete `.part` into place as the blob and drops its record.
+    /// Moves the complete `.part` into place as the blob and drops its record,
+    /// once it is what the Hub published. If it is not, both are deleted:
+    /// which piece is wrong is unknown, so there is nothing to resume from.
     fn finalize(&self, board: &Mutex<ProgressBoard>) -> Result<()> {
         // Closed before it's removed: Windows refuses to delete an open file.
         drop(self.record.lock().unwrap().take());
+        self.verify(board)?;
         fs::rename(&self.part, &self.task.blob_path)
             .with_context(|| format!("failed to finalize {}", self.task.blob_path.display()))?;
         fs::remove_file(chunks_path(&self.task.blob_path)).ok();
         board.lock().unwrap().finished(self.task.slot);
         Ok(())
+    }
+
+    fn verify(&self, board: &Mutex<ProgressBoard>) -> Result<()> {
+        let Some(digest) = &self.task.digest else {
+            return Ok(());
+        };
+        let label = &self.task.label;
+        board.lock().unwrap().verifying(self.task.slot, 0);
+        let mut shown = 0;
+        // Outside the board's lock but for the redraw, one per percent, so
+        // the other files go on downloading meanwhile.
+        let matches = digest.matches(&self.part, &mut |verified| {
+            let percent = verified * 100 / self.task.size.max(1);
+            if percent != shown {
+                shown = percent;
+                board.lock().unwrap().verifying(self.task.slot, verified);
+            }
+        })?;
+        if matches {
+            return Ok(());
+        }
+        fs::remove_file(&self.part)
+            .with_context(|| format!("failed to delete {}", self.part.display()))?;
+        fs::remove_file(chunks_path(&self.task.blob_path)).ok();
+        bail!(
+            "{label} does not match the {} the Hub lists for it; the download was damaged on \
+             the way or on this disk and has been deleted, so download it again",
+            digest.name()
+        );
     }
 }
 
@@ -2349,6 +2443,7 @@ pub fn probe_download(
         url: target.url.clone(),
         blob_path: blob_path.clone(),
         size: target.size,
+        digest: None,
         slot: 0,
     };
     let slots = vec![Slot {
@@ -3331,12 +3426,28 @@ mod tests {
     /// Fetches `body` from `url` into a blob in `dir` the way `download_all`
     /// does, in 1000-byte pieces over four connections.
     fn fetch_chunked(dir: &Path, url: &str, body: &[u8]) -> PathBuf {
+        fetch_expecting(dir, url, body, sha256(body)).unwrap();
+        dir.join("blob")
+    }
+
+    fn sha256(body: &[u8]) -> Digest {
+        use sha2::Digest as _;
+        let hex: String = sha2::Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Digest::parse(&hex).unwrap()
+    }
+
+    /// [`fetch_chunked`], held against `digest`.
+    fn fetch_expecting(dir: &Path, url: &str, body: &[u8], digest: Digest) -> Result<()> {
         let blob = dir.join("blob");
         let task = DownloadTask {
             label: "m.gguf".to_string(),
             url: url.to_string(),
             blob_path: blob.clone(),
             size: body.len() as u64,
+            digest: Some(digest),
             slot: 0,
         };
         let slots = vec![Slot {
@@ -3358,8 +3469,40 @@ mod tests {
             4,
             None,
         )
-        .unwrap();
-        blob
+    }
+
+    /// What is not what the Hub lists is deleted and never put in place, on
+    /// arrival as well as when an earlier run had left all of it; the next
+    /// run starts over and succeeds.
+    #[test]
+    fn a_damaged_download_is_deleted_not_kept() {
+        let body = patterned(10_500);
+        let (url, sent) = serve(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blob");
+        let error = fetch_expecting(dir.path(), &url, &body, sha256(b"other")).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"), "{error}");
+        for path in [blob.clone(), part_path(&blob), chunks_path(&blob)] {
+            assert!(!path.exists(), "{}", path.display());
+        }
+
+        let mut flipped = body.clone();
+        flipped[4321] ^= 1;
+        fs::write(part_path(&blob), &flipped).unwrap();
+        let before = sent.load(Ordering::Relaxed);
+        assert!(fetch_expecting(dir.path(), &url, &body, sha256(&body)).is_err());
+        assert_eq!(sent.load(Ordering::Relaxed), before);
+        assert!(!part_path(&blob).exists());
+
+        fetch_chunked(dir.path(), &url, &body);
+        assert_eq!(fs::read(&blob).unwrap(), body);
+    }
+
+    #[test]
+    fn a_file_without_a_usable_digest_is_refused() {
+        assert!(file("m.gguf", &"a".repeat(64), 1).digest().is_ok());
+        assert!(file("config.json", &"a".repeat(40), 1).digest().is_ok());
+        assert!(file("m.gguf", "../../../x", 1).digest().is_err());
     }
 
     fn patterned(len: usize) -> Vec<u8> {

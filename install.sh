@@ -33,6 +33,16 @@ else
     echo "error: curl or wget is required" >&2; exit 1
 fi
 
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256_of() { sha256sum < "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256_of() { shasum -a 256 < "$1" | cut -d' ' -f1; }
+elif command -v openssl >/dev/null 2>&1; then
+    sha256_of() { openssl dgst -sha256 < "$1" | sed 's/.*[ =]//'; }
+else
+    echo "error: sha256sum, shasum or openssl is required" >&2; exit 1
+fi
+
 command -v tar >/dev/null 2>&1 || { echo "error: tar is required" >&2; exit 1; }
 
 # Detect OS and architecture
@@ -59,8 +69,8 @@ fi
 echo "Platform: ${TARGET}"
 
 # Resolve latest release
-VERSION=$(fetch "https://api.github.com/repos/${REPO}/releases/latest" \
-    | grep '"tag_name"' | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
+RELEASE=$(fetch "https://api.github.com/repos/${REPO}/releases/latest") || RELEASE=""
+VERSION=$(printf '%s\n' "$RELEASE" | grep '"tag_name"' | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
 [ -n "$VERSION" ] || { echo "error: could not fetch latest release" >&2; exit 1; }
 echo "Version:  ${VERSION}"
 
@@ -72,6 +82,26 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "Downloading ${ASSET}..."
 fetch_to "$URL" "${TMP}/${ASSET}" || { echo "error: download failed: ${URL}" >&2; exit 1; }
+
+# The archive has to be the one the release lists. A release whose own file
+# list names no SHA256SUMS was published without one; when it does name it,
+# not getting it is an error like a wrong checksum is.
+if printf '%s\n' "$RELEASE" | grep -q '"name": *"SHA256SUMS"'; then
+    SUMS_URL="https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS"
+    fetch_to "$SUMS_URL" "${TMP}/SHA256SUMS" || { echo "error: download failed: ${SUMS_URL}" >&2; exit 1; }
+    EXPECTED=$(awk -v name="$ASSET" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP}/SHA256SUMS")
+    [ -n "$EXPECTED" ] || { echo "error: SHA256SUMS does not list ${ASSET}" >&2; exit 1; }
+    ACTUAL=$(sha256_of "${TMP}/${ASSET}")
+    if [ "$ACTUAL" != "$EXPECTED" ]; then
+        echo "error: ${ASSET} does not match its checksum; nothing was installed" >&2
+        echo "  expected ${EXPECTED}" >&2
+        echo "  got      ${ACTUAL}" >&2
+        exit 1
+    fi
+    echo "Verified: SHA-256 ${ACTUAL}"
+else
+    echo "warning: release ${VERSION} has no SHA256SUMS, so ${ASSET} was not verified" >&2
+fi
 
 tar -xzf "${TMP}/${ASSET}" -C "$TMP" || { echo "error: could not extract ${ASSET}" >&2; exit 1; }
 

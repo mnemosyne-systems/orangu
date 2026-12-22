@@ -41,6 +41,8 @@ curl -fsSL https://mnemosyne-systems.github.io/orangu/install.cmd -o install.cmd
 
 This installs the full stack (`orangu`, `orangu-coordinator`, `orangu-server`, `orangu-bench`, and `orangu-gguf`) into `~/.local/bin` (Linux/macOS) or `%USERPROFILE%\.local\bin` (Windows), and warns if the directory is not in your `PATH`.
 
+The archive is checked against the release's `SHA256SUMS` before anything is installed. Release files are also signed; see [Getting started](doc/manual/en/03-getting_started.md) for how to check the signature.
+
 **Custom install directory:** set `INSTALL_DIR` before running the script:
 ```sh
 # Linux / macOS

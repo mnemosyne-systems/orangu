@@ -360,3 +360,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.ref_name }}" "$TAR" --clobber
+
+  # One list of the SHA-256 of every file of the release, which both installers
+  # check their archive against, and a signed attestation for each file in it.
+  # The signature is made with this workflow's own identity, so there is no
+  # key to keep: `gh attestation verify <file> --repo mnemosyne-systems/orangu`.
+  checksums:
+    name: Checksums
+    needs: [build, manual, source, visualstudio, vscode, intellij, emacs]
+    # Also when one of them failed: what was published is still listed, and
+    # running the failed job again runs this one again.
+    if: ${{ !cancelled() && needs.manual.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Write SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          gh release download "$TAG" --dir dist
+          cd dist
+          rm -f SHA256SUMS
+          sha256sum -- * > ../SHA256SUMS
+          cat ../SHA256SUMS
+
+      - name: Sign
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: SHA256SUMS
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" SHA256SUMS --clobber
