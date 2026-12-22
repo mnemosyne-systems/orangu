@@ -38,7 +38,7 @@ a running Streamable HTTP service, or a stdio server orangu starts.
 | `orangu-server` | `list` what is installed — `delete`, `refresh`, `-d` detached; `bundle` ships server and model as one file. |
 | `orangu-bench` | Benchmark a model or a server — throughput, latency, and quality. |
 | `orangu-gguf` | Build a model: train one from a manifest, or re-quantize one you have. |
-| Web console | `orangu-server -i` offers it on port 8200: models, load and requests, in a browser. `[web].password` opens it to other machines. |
+| Web console | `orangu-server -i` serves it on port 8200; `[web].password` opens it to other machines. |
 | GPU backends | Vulkan, Metal, CUDA, ROCm, OpenCL — or plain CPU. Pure Rust either way. |
 
 ## When something looks off

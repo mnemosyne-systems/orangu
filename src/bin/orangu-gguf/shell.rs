@@ -482,6 +482,6 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
     fn bash_still_completes_flags_and_fixed_values() {
         assert_eq!(complete("", "--qua", &[], &[]), ["--quantization"]);
         assert_eq!(complete("-a", "qwen", &[], &[]), ["qwen35moe", "qwen4exp"]);
-        assert_eq!(complete("--device", "c", &[], &[]), ["cpu"]);
+        assert_eq!(complete("--device", "c", &[], &[]), ["cpu", "cuda"]);
     }
 }
