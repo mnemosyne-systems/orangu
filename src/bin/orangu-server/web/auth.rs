@@ -454,6 +454,12 @@ async fn guard(State(access): State<Arc<Access>>, request: Request, next: Next) 
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
+    // A frame's own page is held to this too, so the page a preview shows
+    // cannot take itself, and what was typed into it, to another address.
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-src 'none'"),
+    );
     response
 }
 
@@ -739,6 +745,10 @@ mod tests {
         assert_eq!(page.status(), 401);
         assert_eq!(page.headers()[SIGN_IN_HEADER], "required");
         assert_eq!(page.headers()["x-frame-options"], "SAMEORIGIN");
+        assert_eq!(
+            page.headers()["content-security-policy"],
+            "frame-src 'none'"
+        );
         assert!(page.text().await.unwrap().contains("/api/sign-in"));
         for path in ["/api/sessions", "/api/unheard-of", "/nothing"] {
             let refused = client.get(format!("{url}{path}")).send().await.unwrap();

@@ -4199,11 +4199,12 @@ including syntax-highlighted fenced code blocks.
 ### Code blocks
 
 Every fenced code block carries a footer at its lower right — the file
-name and a **download** button, in the same place and the same dimmed
-style as the save control under a finished answer. Clicking it saves that
-block, and only that block, as a file, so a reply containing four files
+name, a **copy** button and a **download** button, in the same place and the
+same dimmed style as the controls under a finished answer. They copy or save
+that block, and only that block, whole, so a reply containing four files
 takes four clicks instead of four hand-made selections over a scrolling
-code window.
+code window. A finished HTML page or SVG picture has a **preview** button as
+well.
 
 The name is taken from the reply itself where the model gave one, in this
 order:
@@ -4234,12 +4235,49 @@ your download directory regardless — and a candidate that isn't plainly a
 file name is turned down in favour of the generated one, so an ordinary
 explanatory comment on line one costs nothing.
 
+#### Copying
+
+**Copy** on a code block puts its text on the clipboard as it is on screen,
+the licence header below included. **Copy** in an answer's footer, beside its
+save control, takes the whole answer as the Markdown the model wrote, without
+its thinking and without licence headers. The icon turns into a check mark
+for a moment once the text is on the clipboard, and into a cross when the
+browser refused.
+
+Both also work when the console is opened over plain HTTP from another
+machine, where browsers withhold their clipboard interface from a page.
+
+#### Previewing a page or a picture
+
+The eye on an HTML or SVG block shows the page or picture in place of its
+source; clicking it again brings the source back and stops the page. Drag the
+preview's lower right corner to make it taller. Copy and download keep acting
+on the source.
+
+A block has the button when it is tagged `html` or `svg`, when its name ends
+in `.html`, `.htm`, `.xhtml` or `.svg`, or when an untagged or `xml` fence
+starts as an HTML page or an SVG picture does. It appears once the whole
+answer is complete, and not on a block the answer was cut off in.
+
+A preview runs the page's own scripts, but shut in:
+
+- It cannot reach the console: not its page, its session or its API
+- It cannot load anything over the network or send anything out, submit a
+  form, open a window or go to another address. A page that takes a script,
+  a style sheet, a font or a picture from the web shows without it;
+  what is written into the page itself, `data:` pictures included, works.
+  WebRTC and frames inside the page are switched off for the same reason
+- It has no storage of its own, so a page that depends on `localStorage`
+  fails there
+
+To see such a page in full, download it and open the file.
+
 #### The licence header
 
 Every code block is shown with **the workspace's own licence** at the top of
 it, written as a comment in that block's own language — in the block itself,
-highlighted and selectable like the rest of the code, so what the download
-button saves is exactly what is on screen:
+highlighted and selectable like the rest of the code, so what the copy and
+download buttons give you is exactly what is on screen:
 
 ```rust
 // Copyright (C) 2026 Jane Roe
@@ -4281,8 +4319,8 @@ chapter.
 
 The reply as the model wrote it is untouched: the licence is added when the
 message is rendered, so the text stored in the session, replayed as context
-on the next turn, and written by **Save as Markdown** stays exactly what
-came out of the model.
+on the next turn, copied by the answer's **Copy** and written by **Save as
+Markdown** stays exactly what came out of the model.
 
 A block whose comment syntax isn't known is shown with **no** header rather
 than a guessed one — `.json` and `.csv` have no comments to put it in, and
@@ -4315,7 +4353,7 @@ Drawing happens on the server, in Rust, with no browser, Node, or network
 access involved, so diagrams work on a fully offline machine like the rest
 of the console. They follow the light/dark theme toggle, and each diagram
 carries a collapsed **Diagram source** disclosure holding the Mermaid text
-the model wrote, so you can copy it back out.
+the model wrote; the copy button under the diagram takes that text.
 
 A diagram doesn't have to be tagged. An **untagged** fence whose first line
 is a Mermaid header — models don't always add the tag — is drawn too. A

@@ -61,6 +61,8 @@
   const SPEAK_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>`;
   const EDIT_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const REGENERATE_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`;
+  const COPY_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+  const COPIED_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
   const SAVE_MENU_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
   let openSaveMenu = null;
 
@@ -277,6 +279,7 @@
         actions.appendChild(link);
       }
     }
+    actions.appendChild(createCopyButton("Copy diagram source"));
     figure.appendChild(actions);
 
     const details = document.createElement("details");
@@ -479,22 +482,26 @@
     URL.revokeObjectURL(url);
   }
 
+  // A code block's text, for its copy and download buttons and its preview.
+  //
+  // It comes from the DOM rather than a copy carried alongside it: the
+  // transcript's HTML is replaced wholesale on every streamed token, so a
+  // second copy of every code block would ride along in each of those
+  // frames. `textContent` is the block exactly as rendered — licence header
+  // included, since `render.rs` puts that on the source it highlights — so
+  // what is copied or saved is what the reader was looking at. The
+  // highlighter's <span>s contribute no text of their own, and the leading
+  // newline is the one syntect opens its <pre> with.
+  function codeBlockText(pre) {
+    const body = (pre.textContent ?? "").replace(/^\n/, "");
+    return body.endsWith("\n") ? body : `${body}\n`;
+  }
+
   // Saves one code block, named by the footer `render.rs` put under it —
   // same Blob + object-URL mechanism as `downloadMarkdown`, a real file
   // name instead of a timestamp.
-  //
-  // The text comes from the DOM rather than a copy carried alongside it:
-  // the transcript's HTML is replaced wholesale on every streamed token, so
-  // a second copy of every code block would ride along in each of those
-  // frames. `textContent` is the block exactly as rendered — licence header
-  // included, since `render.rs` puts that on the source it highlights, so
-  // the saved file is what the reader was looking at and nothing has to be
-  // fetched or reassembled here. The highlighter's <span>s contribute no
-  // text of their own, and the leading newline is the one syntect opens its
-  // <pre> with.
   function downloadCodeBlock(text, fileName) {
-    const body = text.replace(/^\n/, "");
-    const blob = new Blob([body.endsWith("\n") ? body : `${body}\n`], { type: "text/plain" });
+    const blob = new Blob([text], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -509,12 +516,154 @@
   // every streamed token reassigns the message's `innerHTML`, which would
   // throw away a listener attached to the button itself.
   transcript.addEventListener("click", (event) => {
-    const button = event.target.closest?.(".code-dl");
+    const button = event.target.closest?.(".code-dl, .copy-btn, .code-view");
     if (!button) return;
-    const pre = button.closest(".code-block")?.querySelector("pre");
+    const block = button.closest(".code-block, figure");
+    const pre = block?.querySelector("pre");
     if (!pre) return;
-    downloadCodeBlock(pre.textContent ?? "", button.dataset.fileName);
+    if (button.matches(".code-dl")) downloadCodeBlock(codeBlockText(pre), button.dataset.fileName);
+    else if (button.matches(".code-view")) togglePreview(block, pre, button);
+    else copyFrom(button, codeBlockText(pre));
   });
+
+  // Browsers offer `navigator.clipboard` only over HTTPS and on the machine
+  // itself. A console opened over plain HTTP from another machine copies
+  // through a selected text box instead.
+  async function copyText(text) {
+    if (navigator.clipboard) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Refused, by a permission for one: the text box may still do.
+      }
+    }
+    const focused = document.activeElement;
+    const box = document.createElement("textarea");
+    box.className = "copy-box";
+    box.readOnly = true;
+    box.value = text;
+    document.body.appendChild(box);
+    box.focus({ preventScroll: true });
+    box.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch {
+      // Reported by the caller, like a refusal.
+    }
+    box.remove();
+    focused?.focus?.({ preventScroll: true });
+    return copied;
+  }
+
+  // Copies `text` and says on the button itself how that went.
+  async function copyFrom(button, text) {
+    const label = (button.dataset.label ??= button.title);
+    const copied = await copyText(text);
+    const show = (icon, title) => {
+      button.innerHTML = icon;
+      button.title = title;
+      button.setAttribute("aria-label", title);
+    };
+    show(copied ? COPIED_ICON : STOP_ICON, copied ? "Copied" : "The browser refused to copy");
+    clearTimeout(button.copyTimer);
+    button.copyTimer = setTimeout(() => show(COPY_ICON, label), 2000);
+  }
+
+  function createCopyButton(label) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "copy-btn";
+    button.innerHTML = COPY_ICON;
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    return button;
+  }
+
+  // What a previewed page may do: run its own scripts and styles and show
+  // pictures it carries itself. It can load nothing and send nothing.
+  const PREVIEW_POLICY =
+    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; " +
+    "img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'";
+
+  // WebRTC is outside what that policy covers, so it is taken away before
+  // the page's own scripts run — and frames with it, as each would bring a
+  // copy of its own. Shadow roots declared in markup are left as plain
+  // templates: a closed one would hide a frame from the search.
+  const PREVIEW_GUARD = `<script>(() => {
+    delete window.RTCPeerConnection;
+    delete window.webkitRTCPeerConnection;
+    const drop = (node) => {
+      if (/^i?frame$/i.test(node.nodeName)) node.remove();
+      else node.querySelectorAll?.("iframe, frame").forEach((el) => el.remove());
+    };
+    const watch = (root) =>
+      new MutationObserver((records) => records.forEach((record) => record.addedNodes.forEach(drop)))
+        .observe(root, { childList: true, subtree: true });
+    watch(document);
+    const attachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (options) {
+      const root = attachShadow.call(this, options);
+      watch(root);
+      return root;
+    };
+    const plain = (html) => String(html).replace(/shadowrootmode/gi, "data-shadow");
+    for (const [owner, names] of [
+      [Document.prototype, ["write", "writeln"]],
+      [Document, ["parseHTMLUnsafe"]],
+      [Element.prototype, ["setHTMLUnsafe"]],
+      [ShadowRoot.prototype, ["setHTMLUnsafe"]],
+    ]) {
+      for (const name of names) {
+        const original = owner[name];
+        if (!original) continue;
+        owner[name] = function (...html) {
+          return original.call(this, plain(html.join("")));
+        };
+      }
+    }
+    document.currentScript.remove();
+  })()</script>`;
+
+  // Swaps a code block between its source and the page or picture it
+  // describes. Without `allow-same-origin` the frame is a stranger to the
+  // console: it reaches neither its page, its cookies nor its API. The
+  // policy comes first in the document, before anything the model wrote,
+  // and the console's own policy (web/auth.rs) keeps the frame from
+  // navigating elsewhere.
+  function togglePreview(block, pre, button) {
+    const shown = block.querySelector(".code-preview");
+    if (shown) {
+      shown.remove();
+    } else {
+      const holder = document.createElement("div");
+      holder.className = "code-preview";
+      const frame = document.createElement("iframe");
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.referrerPolicy = "no-referrer";
+      frame.title = "Preview";
+      frame.srcdoc =
+        `<!doctype html><meta http-equiv="Content-Security-Policy" content="${PREVIEW_POLICY}">` +
+        `<meta http-equiv="x-dns-prefetch-control" content="off"><style>svg{max-width:100%}</style>${PREVIEW_GUARD}` +
+        codeBlockText(pre).replace(/shadowrootmode/gi, "data-shadow");
+      holder.appendChild(frame);
+      pre.after(holder);
+    }
+    pre.hidden = !shown;
+    const label = shown ? "Show preview" : "Show code";
+    button.setAttribute("aria-pressed", String(!shown));
+    button.setAttribute("aria-label", label);
+    button.title = label;
+  }
+
+  // Previews wait for the whole answer: until then every token replaces the
+  // transcript's HTML, and the frame with it.
+  function offerPreviews(assistantEl) {
+    for (const button of answerBodyOf(assistantEl)?.querySelectorAll(".code-view") ?? []) {
+      button.hidden = false;
+    }
+  }
 
   // Plain text is taken from the rendered answer rather than naively
   // stripping Markdown: that preserves readable tables, code, and links
@@ -523,7 +672,7 @@
     const answer = assistantEl.cloneNode(true);
     // The thinking goes with the footer and the controls: it is not part of
     // the answer being saved, copied or printed.
-    answer.querySelectorAll(".thinking, .gen-time, .diagram-actions, .diagram-source, .code-footer").forEach((el) => el.remove());
+    answer.querySelectorAll(".thinking, .gen-time, .diagram-actions, .diagram-source, .code-footer, .code-preview").forEach((el) => el.remove());
     return (answer.innerText ?? answer.textContent ?? "").trim();
   }
 
@@ -540,7 +689,8 @@
     pdfWindow.opener = null;
 
     const answer = assistantEl.cloneNode(true);
-    answer.querySelectorAll(".thinking, .gen-time, .diagram-actions, .diagram-source").forEach((el) => el.remove());
+    answer.querySelectorAll(".thinking, .gen-time, .diagram-actions, .diagram-source, .code-preview").forEach((el) => el.remove());
+    answer.querySelectorAll("pre[hidden]").forEach((el) => el.removeAttribute("hidden"));
     answer.classList.add("pdf-answer");
 
     pdfWindow.document.open();
@@ -555,7 +705,7 @@
 <style>
   body { padding: 24px; background: #fff; color: #000; }
   .pdf-answer { max-width: none; width: auto; padding: 0; border: none; background: none; color: #000; }
-  .pdf-answer .diagram-actions, .pdf-answer .diagram-source, .pdf-answer .code-dl { display: none; }
+  .pdf-answer .diagram-actions, .pdf-answer .diagram-source, .pdf-answer .code-footer button { display: none; }
   @media print { body { padding: 0; } }
 </style>
 </head>
@@ -794,6 +944,9 @@
     footer.appendChild(time);
 
     footer.appendChild(createSpeakButton(assistantEl, rawContent));
+    const copy = createCopyButton("Copy answer as Markdown");
+    copy.addEventListener("click", () => copyFrom(copy, rawContent ?? ""));
+    footer.appendChild(copy);
     footer.appendChild(createAnswerSaveControl(assistantEl, rawContent));
 
     assistantEl.appendChild(footer);
@@ -943,6 +1096,7 @@
       if (message.role === "assistant") {
         const el = addRenderedMessage("assistant", message.html || escapeHtml(message.content), message.reasoning_html);
         renderMathIn(el);
+        offerPreviews(el);
         appendAttachedDiagramsToAnswer(el, pendingTurnDiagrams);
         addTimingFooter(el, message.generation_ms, message.content, null, message.stats);
         lastStats = message.stats || null;
@@ -1563,6 +1717,7 @@
               // Only once the answer is final: an answer still mid-sentence
               // hasn't yet had its chance to produce a diagram of its own.
               appendAttachedDiagramsToAnswer(assistantEl, turnAttachments);
+              offerPreviews(assistantEl);
               if (payload.truncated) {
                 const notice = document.createElement("p");
                 notice.className = "truncated-notice";

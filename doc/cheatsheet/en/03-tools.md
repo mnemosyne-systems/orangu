@@ -38,7 +38,7 @@ a running Streamable HTTP service, or a stdio server orangu starts.
 | `orangu-server` | `list`, `verify`, `refresh`, `delete` models; `-d` detached; `bundle` as one file. |
 | `orangu-bench` | Benchmark a model or a server — throughput, latency, and quality. |
 | `orangu-gguf` | Build a model: train one from a manifest, or re-quantize one you have. |
-| Web console | On port 8200: models, load, requests. `[web].password` protects it. |
+| Web console | On port 8200: chat, copy, preview, models, load. `[web].password` protects it. |
 | GPU backends | Vulkan, Metal, CUDA, ROCm, OpenCL — or plain CPU. Pure Rust either way. |
 
 ## When something looks off

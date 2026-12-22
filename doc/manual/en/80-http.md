@@ -3247,6 +3247,11 @@ that is not an IP address, `localhost`, the machine's own name or in
 `[web].allowed_hosts` is a `403`, as is an `Origin` other than the console's
 own. A client that is not a browser sends no `Origin` and is not affected.
 
+Every response carries `X-Frame-Options: SAMEORIGIN`, so another site cannot
+frame the console, and `Content-Security-Policy: frame-src 'none'`, which
+keeps a previewed page from going to another address. A proxy in front of the
+console has to pass both on.
+
 The page itself and its assets:
 
 | Endpoint | |

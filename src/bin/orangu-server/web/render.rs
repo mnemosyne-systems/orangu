@@ -660,8 +660,12 @@ impl Renderer<'_> {
     }
 
     /// A fenced block rendered as a *code window*: the licensed source,
-    /// highlighted, over a footer naming the file it saves as and the button
-    /// that saves it.
+    /// highlighted, over a footer naming the file it saves as and the buttons
+    /// that copy it and save it.
+    ///
+    /// A finished HTML page or SVG picture also gets a preview button. It is
+    /// sent hidden: `app.js` shows it once the whole answer is complete, as
+    /// the transcript is replaced on every token until then.
     ///
     /// The licence header (`orangu::license`) is put on here, in the block
     /// the reader sees, rather than added on the way out of the download
@@ -713,12 +717,23 @@ impl Renderer<'_> {
         };
 
         let (text, attr) = (escape_html(&name), escape_attr(&name));
+        let preview = if self.fence_is_closed(code) && is_previewable(&name, language, &code.value)
+        {
+            format!(
+                "<button type=\"button\" class=\"code-view\" aria-pressed=\"false\" \
+                 title=\"Show preview\" aria-label=\"Show preview\" hidden>{PREVIEW_ICON}</button>"
+            )
+        } else {
+            String::new()
+        };
         format!(
             "<div class=\"code-block\">{body}\
              <div class=\"code-footer\"><span class=\"code-name\">{text}</span>\
+             {preview}{}\
              <button type=\"button\" class=\"code-dl\" data-file-name=\"{attr}\" \
              title=\"Download {attr}\" aria-label=\"Download code as {attr}\">{SAVE_ICON}</button>\
-             </div></div>"
+             </div></div>",
+            copy_button("Copy code"),
         )
     }
 
@@ -889,12 +904,13 @@ fn render_diagram(diagram: &mermaid::Diagram, source: &str) -> String {
         "<figure class=\"mermaid-diagram\">\
          <img class=\"mermaid-light\" src=\"{light}\" alt=\"Mermaid diagram\"{size}>\
          <img class=\"mermaid-dark\" src=\"{dark}\" alt=\"Mermaid diagram\"{size}>\
-         <div class=\"diagram-actions\">{}{}</div>\
+         <div class=\"diagram-actions\">{}{}{}</div>\
          <details class=\"mermaid-source\"><summary>Diagram source</summary>\
          <pre><code>{}</code></pre></details>\
          </figure>",
         download_link(&diagram.light, "diagram-dl-light"),
         download_link(&diagram.dark, "diagram-dl-dark"),
+        copy_button("Copy diagram source"),
         escape_html(source),
         light = escape_attr(&diagram.light),
         dark = escape_attr(&diagram.dark),
@@ -914,7 +930,7 @@ fn render_plantuml_diagram(diagram: &plantuml::Diagram, source: &str) -> String 
         "<figure class=\"plantuml-diagram\">\
          <img class=\"plantuml-light\" src=\"{light}\" alt=\"PlantUML diagram\"{size}>\
          <img class=\"plantuml-dark\" src=\"{dark}\" alt=\"PlantUML diagram\"{size}>\
-         <div class=\"diagram-actions\">{}{}{}{}</div>\
+         <div class=\"diagram-actions\">{}{}{}{}{}</div>\
          <details class=\"diagram-source\"><summary>Diagram source</summary>\
          <pre><code>{}</code></pre></details>\
          </figure>",
@@ -922,6 +938,7 @@ fn render_plantuml_diagram(diagram: &plantuml::Diagram, source: &str) -> String 
         format_download_link(&diagram.light_png, "diagram-dl-light", "png"),
         format_download_link(&diagram.dark, "diagram-dl-dark", "svg"),
         format_download_link(&diagram.dark_png, "diagram-dl-dark", "png"),
+        copy_button("Copy diagram source"),
         escape_html(source),
         light = escape_attr(&diagram.light),
         dark = escape_attr(&diagram.dark),
@@ -956,6 +973,54 @@ fn format_download_link(data_uri: &str, class: &str, format: &str) -> String {
         escape_attr(data_uri)
     )
 }
+
+/// Copies the text of the `<pre>` it belongs to. `app.js` reads that text on
+/// click, so the button carries no copy of it.
+fn copy_button(label: &str) -> String {
+    format!(
+        "<button type=\"button\" class=\"copy-btn\" title=\"{label}\" \
+         aria-label=\"{label}\">{COPY_ICON}</button>"
+    )
+}
+
+/// Whether a code block is something a browser can show as a page: HTML or SVG
+/// by its name or its fence, or, when the fence says nothing or only `xml`, by how
+/// it starts.
+fn is_previewable(name: &str, language: Option<&str>, source: &str) -> bool {
+    let known = |kind: &str| {
+        ["html", "htm", "xhtml", "svg"]
+            .iter()
+            .any(|known| kind.eq_ignore_ascii_case(known))
+    };
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    if extension.is_some_and(known) || language.is_some_and(known) {
+        return true;
+    }
+    if language.is_some_and(|language| !language.eq_ignore_ascii_case("xml")) {
+        return false;
+    }
+    let mut rest = source.trim_start();
+    if rest.starts_with("<?xml") {
+        rest = rest
+            .split_once("?>")
+            .map_or("", |(_, rest)| rest.trim_start());
+    }
+    ["<!doctype html", "<html", "<svg"].iter().any(|start| {
+        rest.get(..start.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(start))
+    })
+}
+
+/// The same glyphs `app.js` uses for its own copy button and for a preview's.
+const COPY_ICON: &str = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" \
+     stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">\
+     <rect x=\"9\" y=\"9\" width=\"13\" height=\"13\" rx=\"2\"/>\
+     <path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/></svg>";
+
+const PREVIEW_ICON: &str = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" \
+     stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">\
+     <path d=\"M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z\"/>\
+     <circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>";
 
 /// The same glyph `app.js` uses for its own save buttons — kept identical so
 /// a diagram's download, a code block's, and an answer's all read as the
@@ -1417,6 +1482,57 @@ mod tests {
             assert!(html.contains("class=\"code-block\""), "{html}");
             assert!(html.contains("class=\"code-dl\""), "{html}");
             assert!(html.contains("data-file-name="), "{html}");
+        }
+    }
+
+    /// Every code block can be copied, and so can a diagram's source.
+    #[test]
+    fn every_code_block_and_diagram_carries_a_copy_button() {
+        for source in [
+            "```rust\nfn main() {}\n```",
+            "```\nno tag at all\n```",
+            "```mermaid\nflowchart TD\n    A --> B\n```",
+            "```plantuml\n@startuml\nAlice -> Bob: hi\n@enduml\n```",
+        ] {
+            let html = render_markdown_to_html_t(source);
+            assert_eq!(html.matches("class=\"copy-btn\"").count(), 1, "{html}");
+        }
+    }
+
+    /// A page or a picture can be previewed however the model tagged it.
+    #[test]
+    fn a_finished_page_or_picture_carries_a_hidden_preview_button() {
+        for source in [
+            "```html\n<p>hi</p>\n```",
+            "```HTML\n<p>hi</p>\n```",
+            "```html:public/index.html\n<p>hi</p>\n```",
+            "```index.html\n<p>hi</p>\n```",
+            "```svg\n<svg></svg>\n```",
+            "```xml\n<?xml version=\"1.0\"?>\n<svg></svg>\n```",
+            "```\n<!DOCTYPE html>\n<p>hi</p>\n```",
+        ] {
+            let html = render_markdown_to_html_t(source);
+            let button = html
+                .split_once("class=\"code-view\"")
+                .unwrap_or_else(|| panic!("no preview for {source:?}: {html}"))
+                .1;
+            let tag = button.split_once('>').expect("the tag ends").0;
+            assert!(tag.ends_with(" hidden"), "{tag}");
+        }
+    }
+
+    #[test]
+    fn other_code_and_an_unfinished_page_carry_no_preview_button() {
+        for source in [
+            "```rust\nfn main() {}\n```",
+            "```xml\n<rss/>\n```",
+            "```\nplain text\n```",
+            "```\n<é\n```",
+            "```js\n<html>\n```",
+            "```html\n<p>still being wri",
+        ] {
+            let html = render_markdown_to_html_t(source);
+            assert!(!html.contains("code-view"), "{source:?}: {html}");
         }
     }
 

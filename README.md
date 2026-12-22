@@ -147,7 +147,7 @@ A high-performance inference engine built entirely in Rust:
 - **Code Completion and the OpenAI Surface**: `/infill` completes code at a cursor on models with fill-in-the-middle tokens. `/v1/responses` serves OpenAI's Responses API, with stored responses and `previous_response_id`, for clients such as Codex CLI, and `/v1/messages` serves Anthropic's Messages API. The chat and completion endpoints honour `stop`, `n`, `logprobs`, `logit_bias`, the penalties and `tool_choice`, stream tool arguments as they are written, and refuse a field they do not honour instead of ignoring it.
 - **Workers**: Servers sharing a `[workers]` channel route each request to the node that serves it fastest, and divide a model over several machines when that decodes faster or no machine holds it alone.
 - **Single-File Bundles**: Package the server and a model into a standalone binary with `orangu-server bundle <model>`.
-- **Built-in Web Console**: Optional browser chat interface with live tokens/sec, syntax highlighting, and model switching.
+- **Built-in Web Console**: Optional browser chat interface with live tokens/sec, syntax highlighting, copy buttons, HTML and SVG preview, and model switching.
 
 *See [doc/manual/en/46-server.md](doc/manual/en/46-server.md), [doc/manual/en/48-image.md](doc/manual/en/48-image.md), [doc/manual/en/49-video.md](doc/manual/en/49-video.md), [doc/manual/en/50-audio.md](doc/manual/en/50-audio.md), [doc/manual/en/51-speech.md](doc/manual/en/51-speech.md), and [doc/manual/en/52-workers.md](doc/manual/en/52-workers.md) for architecture internals, image, video and speech generation, speech recognition, workers, and backends.*
 
