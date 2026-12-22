@@ -19,12 +19,12 @@
 //! Before a file tool first touches a path in a turn, the path's content,
 //! permissions and Git index entry are copied under the session directory
 //! (`<session>/checkpoints/<turn>/`), apart from Git's history and index.
-//! When the turn ends the state the agent left is fingerprinted, so a later
-//! restore can tell when someone changed a file since. Restoring a turn
-//! writes every saved file back, removes the files and directories the turn
-//! created, and puts the index entries back as they were.
+//! As soon as a tool is done with a file its state is fingerprinted, so a later
+//! restore can tell when someone changed it since, however the turn ended.
+//! Restoring a turn writes every saved file back, removes the files and
+//! directories the turn created, and puts the index entries back as they were.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -62,7 +62,7 @@ pub struct FileEntry {
     /// Its Git index entry (`<mode> <object>`), `None` when untracked.
     #[serde(default)]
     pub index: Option<String>,
-    /// The state the turn left, filled in when the turn ends.
+    /// The state the agent left, `None` while a tool is still changing it.
     #[serde(default)]
     pub after: Option<Fingerprint>,
 }
@@ -102,7 +102,7 @@ pub struct Manifest {
     /// Whether the Git index was saved too.
     #[serde(default)]
     pub git: bool,
-    /// Whether the turn has ended (and `after` is filled in).
+    /// Whether the turn has ended.
     #[serde(default)]
     pub finished: bool,
 }
@@ -172,6 +172,13 @@ pub struct Checkpoints {
     inner: Arc<Mutex<State>>,
 }
 
+/// What the open turn's files held before a tool ran, for
+/// [`Checkpoints::settle`].
+pub struct Watch {
+    paths: Vec<PathBuf>,
+    before: HashMap<PathBuf, Fingerprint>,
+}
+
 struct State {
     workspace: PathBuf,
     /// `<session>/checkpoints`; `None` keeps no checkpoints.
@@ -231,10 +238,29 @@ impl Checkpoints {
         });
     }
 
-    /// Ends the open turn, recording the state it left.
+    /// Ends the open turn.
     pub fn finish_turn(&self) {
         if let Ok(mut state) = self.inner.lock() {
             state.finish();
+        }
+    }
+
+    /// Notes what the turn's files hold before a tool runs. `paths` are the
+    /// ones it is about to change, as far as that is known.
+    pub fn watch(&self, paths: Vec<PathBuf>) -> Watch {
+        let before = self.inner.lock().map(|state| state.settled());
+        Watch {
+            paths,
+            before: before.unwrap_or_default(),
+        }
+    }
+
+    /// Records the state the tool run since `watch` left. A file it did not
+    /// change keeps its earlier fingerprint, so an edit by the user still
+    /// shows.
+    pub fn settle(&self, watch: &Watch) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.settle(watch);
         }
     }
 
@@ -556,6 +582,45 @@ impl State {
         }
     }
 
+    fn settled(&self) -> HashMap<PathBuf, Fingerprint> {
+        self.open
+            .iter()
+            .filter_map(|open| open.manifest.as_ref())
+            .flat_map(|manifest| &manifest.files)
+            .filter(|entry| entry.after.is_some())
+            .map(|entry| (entry.path.clone(), fingerprint(&entry.path)))
+            .collect()
+    }
+
+    fn settle(&mut self, watch: &Watch) {
+        let Some(manifest) = self.open.as_mut().and_then(|open| open.manifest.as_mut()) else {
+            return;
+        };
+        let mut changed = false;
+        for entry in &mut manifest.files {
+            let before = watch.before.get(&entry.path);
+            if before.is_none() && !watch.paths.iter().any(|path| entry.path.starts_with(path)) {
+                continue;
+            }
+            let now = fingerprint(&entry.path);
+            if before != Some(&now) {
+                entry.after = Some(now);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if let Some(dir) = self
+            .dir
+            .as_ref()
+            .map(|dir| dir.join(manifest.id.to_string()))
+            && let Err(err) = write_manifest(&dir, manifest)
+        {
+            log::warn!("checkpoint: {err:#}");
+        }
+    }
+
     fn finish(&mut self) {
         let Some(open) = self.open.take() else {
             return;
@@ -563,9 +628,6 @@ impl State {
         let Some(mut manifest) = open.manifest else {
             return;
         };
-        for entry in &mut manifest.files {
-            entry.after = Some(fingerprint(&entry.path));
-        }
         manifest.finished = true;
         if let Some(dir) = self.turn_dir(manifest.id) {
             let _ = write_manifest(&dir, &manifest);
@@ -591,13 +653,18 @@ impl State {
         let mut checked = HashSet::new();
         let mut changed = Vec::new();
         for manifest in &turns {
+            let dir = self.turn_dir(manifest.id).unwrap_or_default();
             for entry in &manifest.files {
                 if !checked.insert(entry.path.clone()) {
                     continue;
                 }
-                if let Some(after) = &entry.after
-                    && fingerprint(&entry.path) != *after
-                {
+                // Without `after` the tool was cut off, and whatever is there
+                // now may be the user's.
+                let expected = entry
+                    .after
+                    .clone()
+                    .unwrap_or_else(|| saved_fingerprint(&dir, entry));
+                if fingerprint(&entry.path) != expected {
                     changed.push(self.relative(&entry.path));
                 }
             }
@@ -820,6 +887,15 @@ pub fn fingerprint(path: &Path) -> Fingerprint {
     }
 }
 
+/// What `entry`'s path held before the turn.
+fn saved_fingerprint(dir: &Path, entry: &FileEntry) -> Fingerprint {
+    match (&entry.link, &entry.blob) {
+        (Some(target), _) => Fingerprint::Link(target.clone()),
+        (None, Some(blob)) => fingerprint(&dir.join(blob)),
+        (None, None) => Fingerprint::Absent,
+    }
+}
+
 fn first_line(prompt: &str) -> String {
     let line = prompt
         .lines()
@@ -910,6 +986,21 @@ mod tests {
             fs::write(path, body).unwrap();
         }
 
+        /// A file tool changing `rels`.
+        fn agent(&self, rels: &[&str], change: impl FnOnce()) {
+            let paths: Vec<PathBuf> = rels.iter().map(|rel| self.path(rel)).collect();
+            let watch = self.checkpoints.watch(paths.clone());
+            self.checkpoints.record(&paths);
+            change();
+            self.checkpoints.settle(&watch);
+        }
+
+        /// The session as the next start of orangu finds it.
+        fn reopen(&self) -> Checkpoints {
+            let dir = self.checkpoints.inner.lock().unwrap().dir.clone();
+            Checkpoints::new(self.workspace.path(), dir)
+        }
+
         fn read(&self, rel: &str) -> Option<String> {
             fs::read_to_string(self.path(rel)).ok()
         }
@@ -930,13 +1021,10 @@ mod tests {
         let f = fixture();
         f.write("a.txt", "one\n");
         f.checkpoints.begin_turn("change things\nmore detail");
-        f.checkpoints.record(&[f.path("a.txt")]);
-        f.write("a.txt", "two\n");
-        f.checkpoints.record(&[f.path("new/dir/b.txt")]);
-        f.write("new/dir/b.txt", "b\n");
+        f.agent(&["a.txt"], || f.write("a.txt", "two\n"));
+        f.agent(&["new/dir/b.txt"], || f.write("new/dir/b.txt", "b\n"));
         // A second write to the same file keeps the first copy.
-        f.checkpoints.record(&[f.path("a.txt")]);
-        f.write("a.txt", "three\n");
+        f.agent(&["a.txt"], || f.write("a.txt", "three\n"));
         f.checkpoints.finish_turn();
 
         let restored = f.checkpoints.undo(false).unwrap();
@@ -963,8 +1051,7 @@ mod tests {
         f.write("a.txt", "v0");
         for (turn, body) in ["v1", "v2", "v3"].iter().enumerate() {
             f.checkpoints.begin_turn(&format!("turn {turn}"));
-            f.checkpoints.record(&[f.path("a.txt")]);
-            f.write("a.txt", body);
+            f.agent(&["a.txt"], || f.write("a.txt", body));
         }
         f.checkpoints.finish_turn();
         let turns = f.checkpoints.list();
@@ -992,8 +1079,7 @@ mod tests {
         let f = fixture();
         f.write("a.txt", "mine");
         f.checkpoints.begin_turn("edit");
-        f.checkpoints.record(&[f.path("a.txt")]);
-        f.write("a.txt", "agent");
+        f.agent(&["a.txt"], || f.write("a.txt", "agent"));
         f.checkpoints.finish_turn();
         f.write("a.txt", "mine again, edited by hand");
 
@@ -1010,6 +1096,85 @@ mod tests {
         assert_eq!(f.read("a.txt").as_deref(), Some("mine"));
     }
 
+    fn assert_keeps_my_edit(f: &Fixture, checkpoints: &Checkpoints) {
+        assert_eq!(
+            checkpoints.undo(false),
+            Err(RestoreError::Changed(vec!["a.txt".into()]))
+        );
+        assert_eq!(f.read("a.txt").as_deref(), Some("mine"));
+        checkpoints.undo(true).unwrap();
+        assert_eq!(f.read("a.txt").as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn an_edit_after_a_cancelled_turn_needs_force() {
+        for next_prompt in [false, true] {
+            let f = fixture();
+            f.write("a.txt", "original");
+            f.checkpoints.begin_turn("edit");
+            f.agent(&["a.txt"], || f.write("a.txt", "agent"));
+            // Esc: nothing finishes the turn.
+            f.write("a.txt", "mine");
+            if next_prompt {
+                f.checkpoints.begin_turn("next");
+            }
+            assert_keeps_my_edit(&f, &f.checkpoints);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_turn_without_later_edits_needs_no_force() {
+        let f = fixture();
+        f.write("a.txt", "original");
+        f.checkpoints.begin_turn("edit");
+        f.agent(&["a.txt"], || f.write("a.txt", "agent"));
+        f.checkpoints.undo(false).unwrap();
+        assert_eq!(f.read("a.txt").as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn an_edit_after_a_crash_needs_force() {
+        let f = fixture();
+        f.write("a.txt", "original");
+        f.checkpoints.begin_turn("edit");
+        f.agent(&["a.txt"], || f.write("a.txt", "agent"));
+        f.write("a.txt", "mine");
+        assert_keeps_my_edit(&f, &f.reopen());
+    }
+
+    #[test]
+    fn an_edit_after_a_write_was_cut_off_needs_force() {
+        let f = fixture();
+        f.write("a.txt", "original");
+        f.checkpoints.begin_turn("edit");
+        f.checkpoints.record(&[f.path("a.txt")]);
+        f.write("a.txt", "mine");
+        assert_keeps_my_edit(&f, &f.reopen());
+    }
+
+    #[test]
+    fn an_edit_after_background_work_needs_force() {
+        let f = fixture();
+        f.write("a.txt", "original");
+        f.agent(&["a.txt"], || f.write("a.txt", "agent"));
+        f.write("a.txt", "mine");
+        assert_eq!(f.checkpoints.list().len(), 1);
+        assert_keeps_my_edit(&f, &f.checkpoints);
+    }
+
+    #[test]
+    fn a_tool_that_changes_nothing_does_not_claim_an_edit() {
+        let f = fixture();
+        f.write("a.txt", "original");
+        f.checkpoints.begin_turn("edit");
+        f.agent(&["a.txt"], || f.write("a.txt", "agent"));
+        f.write("a.txt", "mine");
+        f.agent(&["a.txt"], || {});
+        f.agent(&["b.txt"], || f.write("b.txt", "agent"));
+        f.checkpoints.finish_turn();
+        assert_keeps_my_edit(&f, &f.checkpoints);
+    }
+
     #[test]
     fn deleted_and_moved_directories_come_back() {
         let f = fixture();
@@ -1017,10 +1182,11 @@ mod tests {
         f.write("src/deep/two.rs", "2");
         f.write("docs/readme.md", "r");
         f.checkpoints.begin_turn("reorganise");
-        f.checkpoints.record_move(&f.path("src"), &f.path("lib"));
-        fs::rename(f.path("src"), f.path("lib")).unwrap();
-        f.checkpoints.record(&[f.path("docs")]);
-        fs::remove_dir_all(f.path("docs")).unwrap();
+        f.agent(&["src", "lib"], || {
+            f.checkpoints.record_move(&f.path("src"), &f.path("lib"));
+            fs::rename(f.path("src"), f.path("lib")).unwrap();
+        });
+        f.agent(&["docs"], || fs::remove_dir_all(f.path("docs")).unwrap());
         f.checkpoints.finish_turn();
 
         f.checkpoints.undo(false).unwrap();
@@ -1035,12 +1201,10 @@ mod tests {
         let f = fixture();
         f.write("a.txt", "before");
         f.checkpoints.begin_turn("edit");
-        f.checkpoints.record(&[f.path("a.txt")]);
-        f.write("a.txt", "after");
+        f.agent(&["a.txt"], || f.write("a.txt", "after"));
         f.checkpoints.finish_turn();
 
-        let dir = f.checkpoints.inner.lock().unwrap().dir.clone();
-        let reopened = Checkpoints::new(f.workspace.path(), dir);
+        let reopened = f.reopen();
         assert_eq!(reopened.list().len(), 1);
         reopened.undo(false).unwrap();
         assert_eq!(f.read("a.txt").as_deref(), Some("before"));
@@ -1065,10 +1229,10 @@ mod tests {
         let staged = f.git(&["ls-files", "-s", "tracked.txt"]);
 
         f.checkpoints.begin_turn("edit and add");
-        f.checkpoints
-            .record(&[f.path("tracked.txt"), f.path("added.txt")]);
-        f.write("tracked.txt", "t1");
-        f.write("added.txt", "new");
+        f.agent(&["tracked.txt", "added.txt"], || {
+            f.write("tracked.txt", "t1");
+            f.write("added.txt", "new");
+        });
         f.git(&["add", "tracked.txt", "added.txt"]);
         f.checkpoints.finish_turn();
 
