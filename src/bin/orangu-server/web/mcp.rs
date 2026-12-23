@@ -149,14 +149,8 @@ async fn replace(
             return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
         }
     }
-    for (i, mcp) in wanted.iter().enumerate() {
-        if wanted[..i].iter().any(|other| other.name == mcp.name) {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("two MCP servers named '{}'", mcp.name),
-            )
-                .into_response();
-        }
+    if let Err(err) = crate::config::check_mcp_servers(&wanted) {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
     }
     // What the file holds now — not what this process came up with, in
     // case it was edited by hand since — is what the diff is against.

@@ -98,6 +98,11 @@ pub struct Histogram {
 }
 
 impl Histogram {
+    /// One over the bounds the request latencies use.
+    pub fn latency() -> Self {
+        Self::new(LATENCY_BUCKETS)
+    }
+
     fn new(bounds: &'static [f64]) -> Self {
         Self {
             bounds,
@@ -130,22 +135,46 @@ impl Histogram {
     /// this one. Getting that wrong produces a histogram that renders and
     /// scrapes cleanly and gives nonsense quantiles.
     pub fn render(&self, name: &str, help: &str) -> String {
+        Self::render_labelled(name, help, [("", self)])
+    }
+
+    /// Several histograms as one metric, each under its own labels
+    /// (`key="value",…`).
+    pub fn render_labelled<'a>(
+        name: &str,
+        help: &str,
+        series: impl IntoIterator<Item = (&'a str, &'a Histogram)>,
+    ) -> String {
         let mut out = format!("# HELP {name} {help}\n# TYPE {name} histogram\n");
+        for (labels, histogram) in series {
+            histogram.render_series(name, labels, &mut out);
+        }
+        out
+    }
+
+    fn render_series(&self, name: &str, labels: &str, out: &mut String) {
+        let (within, own) = match labels {
+            "" => (String::new(), String::new()),
+            labels => (format!("{labels},"), format!("{{{labels}}}")),
+        };
         let mut cumulative = 0u64;
         for (i, bound) in self.bounds.iter().enumerate() {
             cumulative += self.counts[i].load(Ordering::Relaxed);
-            out.push_str(&format!("{name}_bucket{{le=\"{bound}\"}} {cumulative}\n"));
+            out.push_str(&format!(
+                "{name}_bucket{{{within}le=\"{bound}\"}} {cumulative}\n"
+            ));
         }
         cumulative += self.counts[self.bounds.len()].load(Ordering::Relaxed);
-        out.push_str(&format!("{name}_bucket{{le=\"+Inf\"}} {cumulative}\n"));
+        out.push_str(&format!(
+            "{name}_bucket{{{within}le=\"+Inf\"}} {cumulative}\n"
+        ));
         // `_count` and the `+Inf` bucket must agree; they are two reads of the
         // same thing and a scraper checks it.
         out.push_str(&format!(
-            "{name}_sum {:.6}\n{name}_count {}\n",
+            "{name}_sum{own} {:.6}\n{name}_count{own} {}\n",
             self.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
             self.count.load(Ordering::Relaxed),
         ));
-        out
     }
 
     #[cfg(test)]
@@ -601,7 +630,7 @@ fn info_line(name: &str, help: &str, labels: &[(&str, &str)]) -> String {
 }
 
 /// Label values escape `\`, `"` and newline, and nothing else.
-fn escape_label(value: &str) -> String {
+pub fn escape_label(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {

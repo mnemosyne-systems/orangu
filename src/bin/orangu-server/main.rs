@@ -46,6 +46,7 @@ mod daemon;
 use orangu::device_lost;
 #[cfg(test)]
 mod doc_tables;
+mod encrypt;
 use orangu::engine;
 #[cfg(test)]
 mod fuzz_targets;
@@ -64,6 +65,7 @@ mod shell;
 mod speed;
 mod suggest;
 mod verify;
+mod virtual_models;
 use orangu::tls;
 mod web;
 mod workers;
@@ -587,6 +589,11 @@ enum Command {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Encrypt a data source's password or token for the configuration.
+    Encrypt {
+        /// The PostgreSQL URL without its password, or the server's address.
+        url: String,
+    },
     /// Transcribe a WAV file with a speech-to-text model (proof of concept).
     #[command(hide = true)]
     Transcribe {
@@ -636,6 +643,7 @@ impl Command {
             Command::Verify { .. } => "verify",
             Command::Bundle { .. } => "bundle",
             Command::Prune { .. } => "prune",
+            Command::Encrypt { .. } => "encrypt",
             Command::Transcribe { .. } => "transcribe",
         }
     }
@@ -853,6 +861,9 @@ struct Prepared {
     metrics_allowed_hosts: Vec<String>,
     /// `[orangu-server].api_data`, for [`http::AppState::api_data`].
     api_data: PathBuf,
+    /// The virtual models served beside this one, for
+    /// [`http::AppState::virtual_models`].
+    virtual_models: Vec<Arc<http::attach::Virtual>>,
     /// `[orangu-server].web_search`, for [`http::AppState::web_search`].
     web_search: String,
     /// `[orangu-server].code_execution`, for
@@ -1244,6 +1255,9 @@ fn prepare(args: Args) -> Result<Prepared> {
     let path = source.path().to_path_buf();
 
     let gguf = source.gguf()?;
+    // What the virtual models read is checked before the weights are: a path
+    // or a query that is wrong stops the start in seconds.
+    let virtual_models = virtual_models::load(&conf, &path, &model_label, &gguf)?;
     let quantization = match &source {
         // Recorded when the bundle was made, from the file it was made from
         // — the executable it now lives in says nothing about quantization,
@@ -3774,6 +3788,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         web_allowed_hosts: conf.web_access.allowed_hosts.clone(),
         metrics_allowed_hosts: metrics_allowed_hosts(&conf),
         api_data: conf.api_data.clone(),
+        virtual_models,
         web_search: conf.web_search.clone(),
         code_execution: conf.code_execution.clone(),
         tls: conf.tls.clone(),
@@ -3933,6 +3948,7 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
         web_allowed_hosts: conf.web_access.allowed_hosts.clone(),
         metrics_allowed_hosts: metrics_allowed_hosts(&conf),
         api_data: conf.api_data.clone(),
+        virtual_models: Vec::new(),
         web_search: conf.web_search.clone(),
         code_execution: conf.code_execution.clone(),
         tls: conf.tls.clone(),
@@ -5530,6 +5546,7 @@ async fn serve(prepared: Prepared) -> Result<()> {
         web_allowed_hosts,
         metrics_allowed_hosts,
         api_data,
+        virtual_models,
         web_search,
         code_execution,
         tls,
@@ -5611,7 +5628,12 @@ async fn serve(prepared: Prepared) -> Result<()> {
     // Captured before `api_key` moves into `AppState`, for the exposure note
     // further down.
     let has_api_key = api_key.is_some();
+    let virtual_models_banner: Vec<String> = virtual_models
+        .iter()
+        .map(|served| served.banner())
+        .collect();
     let web_api_key = api_key.clone();
+    let web_virtual_models = virtual_models.clone();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
     let state = Arc::new(http::AppState {
         engine: engine.clone(),
@@ -5626,6 +5648,7 @@ async fn serve(prepared: Prepared) -> Result<()> {
         process_metrics: Arc::new(engine::metrics::ProcessMetrics::new()),
         shutdown_tx,
         api_data,
+        virtual_models,
         web_search,
         code_execution,
     });
@@ -5715,6 +5738,9 @@ async fn serve(prepared: Prepared) -> Result<()> {
                 orangu::format::format_bytes(bundle.bytes),
                 bundle.exe.display()
             );
+        }
+        for served in &virtual_models_banner {
+            log::info!("Virtual    {served}");
         }
         match &web_listener {
             Some(l) => log::info!("UI         {scheme}://{}", l.local_addr()?),
@@ -5869,6 +5895,7 @@ async fn serve(prepared: Prepared) -> Result<()> {
             loading: Default::default(),
             mcp_servers: std::sync::Mutex::new(mcp_servers),
             config_file,
+            virtual_models: web_virtual_models,
             access,
             open_to_network,
         });
@@ -6093,10 +6120,13 @@ pub(crate) fn model_support(
             // the question needs.
             let mut architecture = None;
             let mut unsupported_quant = None;
+            let mut virtual_on = None;
             for path in &group.paths {
                 let Ok(gguf) = GgufFile::open_summary(path) else {
                     continue;
                 };
+                virtual_on = virtual_on
+                    .or_else(|| orangu::virtual_model::base_of(&gguf).map(str::to_string));
                 let (arch, bad_quant) = engine::loader::model_load_support(&gguf);
                 architecture = architecture.or(arch);
                 unsupported_quant = unsupported_quant.or(bad_quant);
@@ -6117,6 +6147,7 @@ pub(crate) fn model_support(
                 video: required == Some(config::Role::Video),
                 audio: required == Some(config::Role::Audio),
                 companion_of,
+                virtual_on,
             }
         })
         .collect()
@@ -6602,6 +6633,7 @@ fn run_command(
             yes,
         }),
         Command::Prune { identifier, yes } => prune::run(identifier, yes),
+        Command::Encrypt { url } => encrypt::run(&url),
         Command::Transcribe {
             model,
             audio,
@@ -10203,6 +10235,7 @@ mod tests {
                 yes: false,
             }
             .mode(),
+            Command::Encrypt { url: String::new() }.mode(),
         ];
         // Hidden subcommands are excluded, here and in the completion test
         // below, and for the same reason: both are about the surface an

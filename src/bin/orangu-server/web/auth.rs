@@ -32,12 +32,11 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv6Addr, SocketAddr},
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, Request, State},
@@ -47,6 +46,7 @@ use axum::{
     routing::post,
 };
 use hmac::{Hmac, KeyInit, Mac};
+use orangu::secrets;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -357,44 +357,9 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 /// The key sessions are signed with, kept in `~/.orangu/server/console.key`
 /// so that they outlive the process, and created there on first use.
-pub fn load_key() -> Result<[u8; 32]> {
-    let dir = home::home_dir()
-        .context("failed to resolve home directory")?
-        .join(".orangu/server");
-    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    load_key_from(&dir.join("console.key"))
-}
-
-fn load_key_from(path: &Path) -> Result<[u8; 32]> {
-    use std::io::Write as _;
-
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            return bytes.try_into().map_err(|_| {
-                anyhow!(
-                    "{} is not a console key; delete it to have a new one made",
-                    path.display()
-                )
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to read {}", path.display()));
-        }
-    }
-    let key: [u8; 32] = rand::random();
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(&key))
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(key)
+pub fn load_key() -> Result<secrets::Key> {
+    let home = home::home_dir().context("failed to resolve home directory")?;
+    secrets::load_or_create_key(&home.join(".orangu/server/console.key"))
 }
 
 /// Puts `router` behind `access`: adds the sign-in endpoints, and checks
@@ -696,22 +661,6 @@ mod tests {
             client_of("::ffff:10.0.0.1".parse().unwrap()),
             client_of("10.0.0.1".parse().unwrap())
         );
-    }
-
-    #[test]
-    fn the_key_is_made_once_and_only_its_owner_can_read_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("console.key");
-        let key = load_key_from(&path).unwrap();
-        assert_eq!(load_key_from(&path).unwrap(), key);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        std::fs::write(&path, b"short").unwrap();
-        assert!(load_key_from(&path).is_err());
     }
 
     /// Serves a stand-in console behind `access`, returning its base URL.

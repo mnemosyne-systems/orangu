@@ -4653,7 +4653,9 @@
   const chatPresetSave = document.getElementById("chat-preset-save");
   const chatPresetDelete = document.getElementById("chat-preset-delete");
   const chatStatus = document.getElementById("chat-settings-status");
+  const chatModelField = document.getElementById("chat-model-field");
   const chatFields = {
+    model: document.getElementById("chat-model"),
     system_prompt: document.getElementById("chat-system-prompt"),
     temperature: document.getElementById("chat-temperature"),
     top_p: document.getElementById("chat-top-p"),
@@ -4712,6 +4714,8 @@
       showVoice(props);
       contextLimit = props.context || null;
       showContextGauge(gaugeStats);
+      virtualModels = props.virtual_models || [];
+      renderChatModels(chatFields.model.value || chatSettings.model);
       const defaults = props.chat || {};
       for (const name of NUMBER_FIELDS) {
         if (defaults[name] !== undefined) chatFields[name].placeholder = String(defaults[name]);
@@ -4722,7 +4726,31 @@
     }
   }
 
+  // The models a chat can be answered by: the served one, and the virtual
+  // ones on it. `chosen` is kept in the list when it is no longer served, so
+  // the form says what the chat holds.
+  let virtualModels = [];
+  function renderChatModels(chosen = "") {
+    const option = (value, text) => {
+      const element = document.createElement("option");
+      element.value = value;
+      element.textContent = text;
+      return element;
+    };
+    const options = [option("", "This server's model")];
+    for (const { name, sources } of virtualModels) {
+      options.push(option(name, `${name} (${sources.join(", ")})`));
+    }
+    if (chosen && !virtualModels.some((model) => model.name === chosen)) {
+      options.push(option(chosen, `${chosen} (not served)`));
+    }
+    chatFields.model.replaceChildren(...options);
+    chatFields.model.value = chosen;
+    chatModelField.hidden = options.length === 1;
+  }
+
   function fillChatSettings(settings) {
+    renderChatModels(settings.model);
     chatFields.system_prompt.value = settings.system_prompt || "";
     for (const name of NUMBER_FIELDS) {
       chatFields[name].value = settings[name] ?? "";
@@ -4731,6 +4759,7 @@
 
   function chatSettingsFromForm() {
     const settings = {};
+    if (chatFields.model.value) settings.model = chatFields.model.value;
     const prompt = chatFields.system_prompt.value.trim();
     if (prompt) settings.system_prompt = prompt;
     for (const name of NUMBER_FIELDS) {
@@ -4787,6 +4816,7 @@
     if (!name) return;
     const settings = chatSettingsFromForm();
     delete settings.system_prompt;
+    delete settings.model;
     const presets = userPresets();
     presets[name] = settings;
     storeUserPresets(presets);

@@ -98,6 +98,15 @@ pub struct MessagesRequest {
     id_slot: Option<usize>,
 }
 
+/// What `POST /v1/messages/count_tokens` takes.
+#[derive(Deserialize)]
+pub struct CountRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(flatten)]
+    prompt: PromptFields,
+}
+
 /// The fields that decide the prompt — all `POST /v1/messages/count_tokens`
 /// takes, and the part of a `POST /v1/messages` request both share.
 #[derive(Deserialize)]
@@ -965,7 +974,7 @@ fn output_schema(
 }
 
 /// Adds `text` to the conversation's system message, or starts one.
-fn append_system(chat: &mut Vec<ChatMessage>, text: &str) {
+pub(super) fn append_system(chat: &mut Vec<ChatMessage>, text: &str) {
     match chat.first_mut().filter(|m| m.role == "system") {
         Some(system) => {
             system.content.push_str("\n\n");
@@ -1034,6 +1043,7 @@ fn place_uploads(messages: &mut [AnthropicMessage], paths: &HashMap<String, Stri
 async fn prepare(
     state: &AppState,
     headers: &HeaderMap,
+    model: Option<&str>,
     mut fields: PromptFields,
     open_container: bool,
 ) -> Result<Prompt, Box<Response>> {
@@ -1052,6 +1062,30 @@ async fn prepare(
     }
     check_tool_choice_shape(fields.tool_choice.as_ref())
         .map_err(|message| Box::new(error_response(StatusCode::BAD_REQUEST, message)))?;
+    // Before anything rewrites a message: what is remembered of a turn is
+    // found by the message as the client sends it.
+    let attached = match crate::http::attach::named(state, model) {
+        Some(served) => {
+            // A reply held to a format has nowhere to put a citation.
+            let cited = !matches!(output_schema(&fields), Ok(Some(_)));
+            let messages = fields
+                .messages
+                .iter_mut()
+                .map(|m| (m.role.as_str(), &mut m.content))
+                .collect();
+            let system = served
+                .attach_to_messages(&state.engine.tokenizer, messages, cited)
+                .await
+                .map_err(|refused| {
+                    Box::new(error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        refused.message(),
+                    ))
+                })?;
+            Some(system)
+        }
+        None => None,
+    };
     files::resolve_sources(state, &mut fields.messages).await?;
     files::resolve_document_urls(&mut fields.messages).await?;
     let resumed = resume_code(&mut fields.messages).await?;
@@ -1167,6 +1201,9 @@ async fn prepare(
     }
     place_uploads(&mut fields.messages, &upload_paths);
     let (mut chat, continue_from) = to_chat_messages(fields.system.as_ref(), &fields.messages);
+    if let Some(text) = &attached {
+        append_system(&mut chat, text);
+    }
     if citations.is_some() {
         append_system(&mut chat, citations::INSTRUCTION);
     }
@@ -1418,13 +1455,13 @@ async fn render_fitted(
 pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    req: Result<Json<PromptFields>, JsonRejection>,
+    req: Result<Json<CountRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match req {
         Ok(req) => req,
         Err(rejection) => return json_rejection(rejection),
     };
-    let rendered = match prepare(&state, &headers, req, false).await {
+    let rendered = match prepare(&state, &headers, req.model.as_deref(), req.prompt, false).await {
         Ok(prompt) => render_turn(&state, &prompt, true).await,
         Err(rejection) => Err(rejection),
     };
@@ -1458,7 +1495,7 @@ pub(crate) async fn start(
     if let Some(rejection) = reject_unknown_slot(state, req.id_slot) {
         return Err(Box::new(rewrap(rejection).await));
     }
-    let mut prompt = prepare(state, headers, req.prompt, true).await?;
+    let mut prompt = prepare(state, headers, req.model.as_deref(), req.prompt, true).await?;
     let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     let first = render_fitted(state, &mut prompt, true, max_tokens).await?;
     if let Some(rejection) = crate::http::reject_oversized_context(state, first.tokens.len()) {

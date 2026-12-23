@@ -19,6 +19,7 @@
 //! is handled here since it's none of them.
 
 pub mod anthropic;
+pub mod attach;
 pub mod audio;
 mod chat_choice;
 pub mod compaction;
@@ -94,6 +95,8 @@ pub struct AppState {
     /// (`batches/`), Skills (`skills/`) and code execution (`containers/`)
     /// APIs keep what they store — `[orangu-server].api_data`.
     pub api_data: PathBuf,
+    /// The virtual models served on this one, each under its own name.
+    pub virtual_models: Vec<Arc<attach::Virtual>>,
     /// The SearXNG instance the `web_search` server tool searches, by URL,
     /// or `off` — `[orangu-server].web_search`.
     pub web_search: String,
@@ -175,7 +178,8 @@ const ROUTED_TO_HEADER: &str = "x-orangu-routed-to";
 /// belong to (`crate::workers::node::route`). The model it names counts
 /// as the channel's unserved demand when no free node serves it
 /// (`crate::workers::node::note_request`).
-/// Otherwise turns the API away while this node's layers belong to a
+/// A request naming a virtual model stays: its data sources are this node's
+/// alone. Otherwise turns the API away while this node's layers belong to a
 /// parent's requests, so the parent's work has the whole machine — 503
 /// rather than a refusal: the node is unavailable for a while, not the
 /// wrong one.
@@ -188,6 +192,7 @@ async fn route_or_pause(
     if request.method() == axum::http::Method::POST && ROUTED.contains(&request.uri().path()) {
         let forwarded = request.headers().contains_key(FORWARDED_HEADER);
         let mut base = None;
+        let mut here = false;
         if !forwarded
             && (crate::workers::node::routes_by_model() || crate::workers::node::counts_demand())
         {
@@ -197,12 +202,17 @@ async fn route_or_pause(
                 Ok(request) => request,
                 Err(response) => return *response,
             };
-            if let Some(asked) = &named {
-                crate::workers::node::note_request(asked);
+            // A virtual model is this node's own: the data it reads is
+            // configured here, and no other node has it.
+            here = attach::named(&state, named.as_deref()).is_some();
+            if !here {
+                if let Some(asked) = &named {
+                    crate::workers::node::note_request(asked);
+                }
+                base = named.and_then(|asked| crate::workers::node::route_by_model(&asked, false));
             }
-            base = named.and_then(|asked| crate::workers::node::route_by_model(&asked, false));
         }
-        if base.is_none() {
+        if base.is_none() && !here {
             base = crate::workers::node::route_async(forwarded).await;
         }
         // An older node cannot keep or give up a stored response.
@@ -1092,6 +1102,9 @@ async fn shutdown(
     let _ = state.shutdown_tx.send(()).await;
     (StatusCode::OK, "shutting down\n")
 }
+
+#[cfg(test)]
+mod virtual_tests;
 
 #[cfg(test)]
 mod tests {

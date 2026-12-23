@@ -60,6 +60,8 @@ pub struct ExtraChunk {
 
 #[derive(Deserialize)]
 pub struct InfillRequest {
+    #[serde(default)]
+    model: Option<serde_json::Value>,
     input_prefix: String,
     input_suffix: String,
     /// Text the user typed after the prefix, which the completion continues.
@@ -206,6 +208,9 @@ pub async fn infill(
 ) -> axum::response::Response {
     if let Some(rejection) = super::audio::reject_text_endpoint(&state, "/infill") {
         return rejection;
+    }
+    if let Some(why) = super::attach::refusal(&state, req.model.as_ref(), "/infill") {
+        return (StatusCode::BAD_REQUEST, why).into_response();
     }
     if !state.engine.role.allows_generation() {
         return (

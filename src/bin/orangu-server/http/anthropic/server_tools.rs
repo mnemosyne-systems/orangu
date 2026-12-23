@@ -24,14 +24,7 @@
 //! the model reads on its next turn.
 
 use base64::Engine as _;
-use rmcp::{
-    RoleClient, ServiceExt,
-    model::{CallToolRequestParams, JsonObject},
-    service::RunningService,
-    transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
-    },
-};
+use orangu::mcp_http::{self, McpHttp};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -114,7 +107,7 @@ impl Limits {
 
 struct McpServer {
     name: String,
-    service: RunningService<RoleClient, ()>,
+    service: McpHttp,
 }
 
 /// Which server tool a name is, for the call the model made.
@@ -332,19 +325,9 @@ impl ServerTools {
                         .map(str::to_string)
                         .collect()
                 });
-            let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
-            if let Some(token) = server.get("authorization_token").and_then(Value::as_str) {
-                config = config.auth_header(token.to_string());
-            }
-            let transport = StreamableHttpClientTransport::from_config(config);
-            let service = tokio::time::timeout(CALL_TIMEOUT, ().serve(transport))
-                .await
-                .map_err(|_| format!("MCP server '{name}' did not answer in time"))?
-                .map_err(|err| format!("MCP server '{name}': {err}"))?;
-            let listed = tokio::time::timeout(CALL_TIMEOUT, service.list_all_tools())
-                .await
-                .map_err(|_| format!("MCP server '{name}' did not list its tools in time"))?
-                .map_err(|err| format!("MCP server '{name}': listing tools: {err}"))?;
+            let token = server.get("authorization_token").and_then(Value::as_str);
+            let service = McpHttp::connect(&name, url, token, CALL_TIMEOUT).await?;
+            let listed = service.tools(&name).await?;
             let index = self.mcp.len();
             for tool in listed {
                 let tool_name = tool.name.to_string();
@@ -812,30 +795,12 @@ impl ServerTools {
         input: Map<String, Value>,
     ) -> Ran {
         let server = &self.mcp[server];
-        let params =
-            CallToolRequestParams::new(tool.to_string()).with_arguments(input as JsonObject);
-        let outcome = tokio::time::timeout(CALL_TIMEOUT, server.service.call_tool(params)).await;
-        let (is_error, text) = match outcome {
-            Err(_) => (true, format!("MCP tool '{tool}' timed out")),
-            Ok(Err(err)) => (true, format!("MCP tool '{tool}' failed: {err}")),
-            Ok(Ok(result)) => {
-                let value = serde_json::to_value(&result).unwrap_or_default();
-                let text = value
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .map(|part| match part.get("text").and_then(Value::as_str) {
-                                Some(text) => text.to_string(),
-                                None => part.to_string(),
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
-                (result.is_error.unwrap_or(false), text)
-            }
+        let (is_error, text) = match server.service.call(tool, input).await {
+            Err(err) => (true, format!("MCP tool '{tool}' {err}")),
+            Ok(result) => (
+                result.is_error.unwrap_or(false),
+                mcp_http::result_text(&result),
+            ),
         };
         Ran {
             block: json!({"type": "mcp_tool_result", "tool_use_id": id, "is_error": is_error,

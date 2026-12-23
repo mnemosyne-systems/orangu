@@ -15,6 +15,7 @@ export const SYSTEM_REPLY = { text: "I was given a system prompt." };
 
 export const REPLIES = {
   file: { when: "'[file]' in q and 'FILE_NEEDLE' in q", text: "I can read the attached ledger." },
+  passage: { when: "'<passage' in q and '[data]' in q", text: "I was given a passage." },
   second: { when: "'[turn]' in q and turns == 2", text: "This is the second question." },
   third: { when: "'[turn]' in q and turns == 3", text: "This is the third question." },
   turn: { text: "This is the first question." },

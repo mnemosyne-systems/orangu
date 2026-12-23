@@ -228,6 +228,30 @@ export function writeModel(path) {
   writeFileSync(path, Buffer.concat(w.parts));
 }
 
+// A virtual model on `base`, reading a directory: metadata and no weights.
+export function writeVirtual(path, name, base) {
+  const w = new Writer();
+  const text = (key, value) => (w.string(key), w.u32(8), w.string(value));
+  const u32 = (key, value) => (w.string(key), w.u32(4), w.u32(value));
+  w.push(Buffer.from("GGUF"));
+  w.u32(3);
+  w.u64(0);
+  w.u64(7);
+  text("general.architecture", "orangu-virtual");
+  text("general.name", name);
+  u32("orangu.virtual.version", 1);
+  text("orangu.virtual.base_model", base);
+  u32("orangu.virtual.max_tokens", 2048);
+  w.string("orangu.virtual.sources");
+  w.u32(9);
+  w.u32(8);
+  w.u64(1);
+  w.string("directory");
+  u32("orangu.virtual.source.directory.limit", 5);
+  w.pad(32);
+  writeFileSync(path, Buffer.concat(w.parts));
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const path = process.argv[2] ?? "webtest.gguf";
   writeModel(path);

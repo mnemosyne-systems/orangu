@@ -2249,17 +2249,19 @@ shown.
 | `tls_ca`              | `tls_cert`                     | certificates trusted when dialing workers, which is then over TLS                                    |
 
 Every section that is none of the above — not `[orangu-server]`, `[web]`,
-`[prometheus]`, or `[workers]` — is read as an **MCP server**, named after
+`[prometheus]`, or `[workers]` — and no data source
+(`[virtual:<kind>:<name>]`) is read as an **MCP server**, named after
 the section. These are an inventory for the web console's **Settings › MCP**
 pane, which lists them and edits them — **Add**, and each row's **Edit** and
 **Delete**, each through a small form with its own **OK** and **Cancel**; the
 dialog's **Save** then writes the list to this file, one section at a time
 and nothing else touched (comments and spacing included), and says in a
-pop-up where it wrote and that a restart is what reads it. The server itself
-neither connects to them nor calls them, so an entry here changes nothing
-about inference. A section with no `endpoint` is rejected at startup, which
-is also what a misspelled section name looks like; the pane refuses the same
-things before writing. A name is the section header, so a renamed server is
+pop-up where it wrote and that a restart is what reads it. The server
+connects to one only when an `mcp` data source names it (see the *Virtual
+models* chapter); any other entry changes nothing about inference. A section
+with no `endpoint` is rejected at startup, which is also what a misspelled
+section name looks like. So are two MCP servers with the same name or the same
+`endpoint`. The pane refuses the same things before writing. A name is the section header, so a renamed server is
 a deleted one and an added one.
 
 | `[<mcp-name>]`  | default    | what it does                                                        |
@@ -2971,6 +2973,15 @@ allowed_hosts = metrics.example.com
   whose target is any other name — a DNS name, a container's service name —
   gets a `403` until that name is here. `[workers].advertise_host` is accepted
   without being listed. Names only, without `http://`, a port or wildcards.
+
+### The `[virtual:<kind>:<name>]` sections
+
+The data sources of virtual models. The kind is `directory` for documents,
+`postgresql` for a query on a database, `mcp` for a tool of an MCP server, or
+`prometheus` for the metrics of another program. Each names the virtual model's file it feeds, and that model is
+served under its own name beside the one the server loads. A kind may
+have several sections with a name each, such as `[virtual:directory:policies]`, that read
+from different places. The keys are in the *Virtual models* chapter.
 
 ### The `[workers]` section
 
@@ -4539,6 +4550,8 @@ regeneration before it finishes leaves the turn as it was.
 The **Chat** tab of **Settings** (or `Ctrl+.`) holds this chat's own
 settings, used from its next message on:
 
+- **Model** — who answers this chat: the server's model, or a virtual model with
+  its data (see the *Virtual models* chapter); shown when there is one
 - **System prompt** — sent ahead of the conversation on every turn of the chat
 - **Temperature**, **Top P**, **Min P** — how the answer is sampled
 - **Max tokens** — the longest an answer may be
@@ -4553,8 +4566,8 @@ model; picture, clip and speech models keep their own settings in the
 
 **Preset** fills the sampling fields: **Precise** (temperature 0.2) and
 **Creative** (temperature 1.1) are built in, and **Save as…** keeps the
-fields as a named preset of your own (the system prompt is not part of a
-preset). Your presets are kept in this browser; **Delete** forgets the
+fields as a named preset of your own (the model and the system prompt are not
+part of a preset). Your presets are kept in this browser; **Delete** forgets the
 selected one.
 
 Chat sessions persist as one directory per session at
@@ -5603,6 +5616,20 @@ a session is active when that process is still running, checked by pid _and_
 start time so that a reused pid does not count. The check runs against the
 process table each time `prune` runs, not from a snapshot taken at startup.
 Naming an active session explicitly refuses rather than deleting it. `-y`/`--yes` skips the confirmation prompt, the same flag `delete` uses.
+
+## Encrypting a password or token
+
+```sh
+orangu-server encrypt postgresql://reader@db.example.com/helpdesk
+orangu-server encrypt https://docs.example.com/mcp
+```
+
+`encrypt` asks for the password of a PostgreSQL URL and prints the `url` line of
+a `[virtual:postgresql:<name>]` section with the password encrypted. For the
+address of any other server, it asks for the bearer token and prints the `token` line.
+The key is
+`~/.orangu/server/secrets.key`, made at the first use. Needs no config file. See
+the *Virtual models* chapter for what this protects.
 
 ## Shutting it down
 

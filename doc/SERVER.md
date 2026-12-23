@@ -53,6 +53,7 @@ More in the manual's
 | Conversations longer than the context | [Context shift](manual/en/46-server.md#context-shift) |
 | Draft models and speculative decoding | [Speculative decoding](manual/en/46-server.md#speculative-decoding-draft_model) |
 | Workers on other machines | [The `[workers]` section](manual/en/46-server.md#the-workers-section) |
+| Models with documents, a database or metrics attached | [Virtual models](manual/en/55-virtual.md) |
 | What the file tools may touch | [Workspace](manual/en/46-server.md#workspace) |
 | `all`, `code`, `review` and the other roles | [Roles](manual/en/46-server.md#roles) |
 | Vulkan, Metal, CUDA, ROCm, OpenCL, NPU | [GPU backend](manual/en/46-server.md#gpu-backend) |

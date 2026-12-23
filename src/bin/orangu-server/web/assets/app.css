@@ -286,7 +286,8 @@ button:disabled {
   font: inherit;
 }
 
-#chat-preset {
+#chat-preset,
+#chat-model {
   min-width: 0;
   max-width: 12em;
 }

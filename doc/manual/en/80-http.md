@@ -159,11 +159,16 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 (`qwen3tts`) server answers `/v1/completions`, `/completion`,
 `/v1/embeddings` and `/v1/messages` with `501` the same way.
 
+`model` picks a virtual model on this server, and nothing else: a request
+naming one gets its data sources attached (the *Virtual models* chapter), and
+`503` when one of them does not answer. On a server without a channel, any
+other name is answered by the loaded model.
+
 ### Endpoints at a glance
 
 | Endpoint | |
 | :-- | :-- |
-| `GET /v1/models` | the one model this process serves, readable by OpenAI and Anthropic clients |
+| `GET /v1/models` | the model this process serves and the virtual models on it, readable by OpenAI and Anthropic clients |
 | `GET /v1/models/{id}` | that model, when `id` names it; `404` otherwise |
 | `POST /v1/chat/completions` | streaming (SSE) and non-streaming; `tools`/`tool_choice`/`tool_calls` with arguments streamed as they are written and held to each tool's schema; `grammar`; `stop`, `n`, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`; `response_format` (`json_object`, `json_schema`); `cache_prompt`/`id_slot`/`timings_per_token`/`return_progress`/`ignore_eos`; needs a chat template; disabled under `--embedding` |
 | `POST /v1/responses` | OpenAI's Responses API: streaming (SSE) and non-streaming; `input` items, function and custom tools with streamed calls, `web_search` and `mcp` tools, `reasoning.effort`, `text.format`, `previous_response_id`; needs a chat template |
@@ -233,9 +238,10 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 
 #### `GET /v1/models`
 
-The model this process serves. One entry, always — `orangu-server` loads
-exactly one model, and switching to another restarts the process (see
-**Loading a different model** in the *Inference server* chapter).
+The model this process serves — `orangu-server` loads exactly one model, and
+switching to another restarts the process (see **Loading a different model**
+in the *Inference server* chapter) — and then the virtual models on it, each
+with its `base_model` and `sources` (see the *Virtual models* chapter).
 
 The entry carries both OpenAI's fields (`object`, `created`, `owned_by`) and
 Anthropic's (`type`, `display_name`, `created_at`), and the listing both
@@ -258,7 +264,7 @@ model has a vision tower (see **Pictures**), and `speech` and `tts` as
 supported when the server has a speech-to-text or a text-to-speech model.
 
 `GET /v1/models/{id}` returns the same entry when `id` is the served model's
-id, and `404` otherwise.
+id or a virtual model's, and `404` otherwise.
 
 #### `POST /v1/chat/completions`
 
@@ -1469,7 +1475,7 @@ that call, streamed or not.
 
 #### `POST /v1/messages/count_tokens`
 
-Takes `messages`, `system`, `tools`, `tool_choice`, `thinking`,
+Takes `model`, `messages`, `system`, `tools`, `tool_choice`, `thinking`,
 `output_config` and `container` as `/v1/messages` does, renders them the
 same way, and answers `{"input_tokens": N}` without generating or opening a
 container.
@@ -2476,6 +2482,15 @@ section; the per-worker families carry a `worker` label, the address as
 | `orangu_server_worker_sent_bytes_total{worker}`, `orangu_server_worker_received_bytes_total{worker}` | bytes each way |
 | `orangu_server_worker_failures_total{worker}` | requests to the worker that failed: unreachable, closed, or timed out |
 
+**About data sources.** Present when the server has a virtual model; each
+carries a `model` label, the virtual model's name, and a `source` label.
+
+| metric | notes |
+| :-- | :-- |
+| `orangu_server_source_seconds{model,source}` | histogram: how long the source took to answer; its count is the calls made |
+| `orangu_server_source_failures_total{model,source}` | calls that failed or timed out, each a request answered with `503` |
+| `orangu_server_source_tokens_total{model,source}` | prompt tokens of the passages attached |
+
 **A second, unauthenticated copy of this endpoint.** Adding a `[prometheus]`
 section (or passing `--metrics`) binds this exact response on a port of
 its own, with no `api_key` check even when one is configured for
@@ -2629,13 +2644,14 @@ storage the server is serving with.
 
 #### `POST /apply-template`
 
-`{"messages": [...], "tools": [...], "reasoning_effort": "low"}` in,
+`{"model": …, "messages": [...], "tools": [...], "reasoning_effort": "low"}` in,
 `{"prompt": "…"}` out: exactly the string `/v1/chat/completions` would
 build from those messages, tool definitions and effort (`tools` and
 `reasoning_effort` are optional, and an empty tool list is none) and hand
 to the model, including the reasoning-suppression prefill of a
 `review`-role server or of `reasoning_effort: "none"`. An effort outside
-the chat endpoint's list is a `400`.
+the chat endpoint's list is a `400`. `model` matters when it names a virtual
+model, whose passages are then in the prompt.
 `/tokenize` on the result counts what a request's tools cost in tokens. Nothing is
 generated. `501` when the model carries no `tokenizer.chat_template`.
 

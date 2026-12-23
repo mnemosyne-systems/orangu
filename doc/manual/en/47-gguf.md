@@ -610,6 +610,18 @@ of hundreds of millions of tokens, which is a real training set for
 `smoke`, and short of the budget the `1b` size wants from a single pass
 (see **Sizes** below).
 
+## Virtual models
+
+`--virtual` writes a virtual model: a file without weights that names a base
+model and the data sources attached to its requests.
+
+```sh
+orangu-gguf --virtual handbook.json -o ~/models/handbook.gguf
+```
+
+Its manifest is not the one training reads. The fields are in the *Virtual model internals* chapter, and serving the file is the
+*Virtual models* chapter.
+
 ## The command line
 
 There is almost none of it, and that is the point. Training reads the
@@ -650,6 +662,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--split-max-size SIZE`, `--split-max-tensors N` | Write the model as shards; see [Shards and metadata](#shards-and-metadata) |
 | `--keep-split` | Write a shard set cut where the source set is cut |
 | `--merge FIRST` | Join a shard set into one file |
+| `--virtual MANIFEST` | Write the virtual model a JSON manifest describes to `-o`; see the *Virtual model internals* chapter |
 | `--set`, `--delete`, `--override-kv` | Change metadata, in place or in the file written |
 | `--pure` | Quantize every tensor that may be to the format's base type |
 | `--allow-requantize` | Accept a quantized source |

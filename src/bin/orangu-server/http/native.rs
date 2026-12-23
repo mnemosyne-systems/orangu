@@ -778,6 +778,7 @@ pub fn render_metrics_text(state: &AppState) -> String {
         state.engine.slots.queue_limit(),
     );
     body.push_str(&state.engine.metrics.render());
+    body.push_str(&super::attach::render_metrics(&state.virtual_models));
     body.push_str(&state.process_metrics.render(state.started_at.elapsed()));
     body.push_str(&crate::workers::node::render_metrics());
     body
@@ -946,6 +947,8 @@ pub async fn detokenize(
 
 #[derive(Deserialize)]
 pub struct CompletionRequest {
+    #[serde(default)]
+    model: Option<serde_json::Value>,
     prompt: String,
     #[serde(default = "default_n_predict")]
     n_predict: usize,
@@ -998,6 +1001,9 @@ pub async fn completion(
 ) -> axum::response::Response {
     if let Some(rejection) = super::audio::reject_text_endpoint(&state, "/completion") {
         return rejection;
+    }
+    if let Some(why) = super::attach::refusal(&state, req.model.as_ref(), "/completion") {
+        return (StatusCode::BAD_REQUEST, why).into_response();
     }
     if !state.engine.role.allows_generation() {
         return (
@@ -1211,6 +1217,10 @@ pub async fn embedding(
 
 #[derive(Deserialize)]
 pub struct ApplyTemplateRequest {
+    /// A virtual model's name attaches its data sources, as a chat request
+    /// naming it does.
+    #[serde(default)]
+    model: Option<serde_json::Value>,
     messages: Vec<ChatMessage>,
     /// A chat request's `tools`, rendered into the prompt as the chat
     /// endpoint renders them — without it this endpoint showed a tool
@@ -1232,7 +1242,7 @@ pub struct ApplyTemplateResponse {
 pub async fn apply_template(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<ApplyTemplateRequest>,
+    Json(mut req): Json<ApplyTemplateRequest>,
 ) -> axum::response::Response {
     // Same role as a real request would be served under, or this endpoint
     // would report a prompt the server does not build.
@@ -1244,6 +1254,15 @@ pub async fn apply_template(
         )
             .into_response();
     };
+    let model = req.model.as_ref().and_then(|model| model.as_str());
+    if let Some(served) = super::attach::named(&state, model)
+        && let Err(refused) = served
+            .attach_to_chat(&state.engine.tokenizer, &mut req.messages)
+            .await
+    {
+        let message = refused.message().to_string();
+        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+    }
     // As `openai::chat_completions` treats it: an empty array is no tools.
     let tools = req
         .tools

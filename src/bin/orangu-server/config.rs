@@ -21,12 +21,13 @@ use crate::engine::placement::SplitMode;
 use crate::engine::prefill_backend::PrefillBackend;
 use anyhow::{Context, Result, anyhow, bail};
 use orangu::config::parse_ini_sections;
+use orangu::datasource::{self, SourceConfiguration, SourceKind, SourceSection};
 pub use orangu::engine::settings::{
     DEFAULT_READ_SIZE, KvCache, MAX_IMAGE_SIDE, MIN_IMAGE_SIDE, Role, parse_image_size,
 };
 use orangu::logging::LogTarget;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -452,6 +453,7 @@ pub fn bundled_configuration(
         log: LogTarget::Console,
         workers: None,
         mcp_servers: Vec::new(),
+        data_sources: Vec::new(),
     }
 }
 
@@ -1171,9 +1173,13 @@ pub struct ServerConfiguration {
     /// Read-only HTTP MCP profiles exposed by the web console. Changing this
     /// list requires restarting `orangu-server`.
     pub mcp_servers: Vec<McpConfiguration>,
+    /// The `[virtual:<kind>:<name>]` sections, in the file's order: what the
+    /// virtual models served on this server's model read. See
+    /// `crate::virtual_models`.
+    pub data_sources: Vec<SourceSection>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpConfiguration {
     pub name: String,
     pub endpoint: String,
@@ -1401,6 +1407,16 @@ pub fn load_server_configuration(
     let mut metrics_access = MetricsAccess::default();
     let (metrics, metrics_host, metrics_host_explicit) = match sections.remove(PROMETHEUS_SECTION) {
         Some(prometheus_section) => {
+            if let Some(key) = ["model", "url"]
+                .iter()
+                .find(|key| prometheus_section.contains_key(**key))
+            {
+                bail!(
+                    "[{PROMETHEUS_SECTION}].{key} is not a setting of this section, which serves \
+                     this server's own metrics; to read the metrics of another program, write \
+                     [virtual:prometheus:<name>]"
+                );
+            }
             let port = match prometheus_section.get("port") {
                 Some(value) => value.trim().parse::<u16>().map_err(|err| {
                     anyhow!("invalid value for [{PROMETHEUS_SECTION}].port: {err}")
@@ -1979,11 +1995,27 @@ pub fn load_server_configuration(
         section.get("log_path").map(String::as_str),
     )?;
 
-    let mut mcp_servers = sections
-        .into_iter()
-        .map(|(name, values)| parse_mcp_configuration(name, values))
-        .collect::<Result<Vec<_>>>()?;
-    mcp_servers.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut data_sources = take_data_sources(&contents, &mut sections)?;
+    let mcp_servers = parse_mcp_servers(&contents, sections)?;
+    for source in &mut data_sources {
+        find_mcp_server(source, &mcp_servers)?;
+    }
+    for (at, source) in data_sources.iter().enumerate() {
+        let same = |other: &&SourceSection| other.configuration.reads_same(&source.configuration);
+        if let Some(other) = data_sources[..at].iter().find(same) {
+            let differ = match source.kind() {
+                SourceKind::Directory => "path",
+                SourceKind::Postgresql => "database URL",
+                SourceKind::Mcp => "MCP server",
+                SourceKind::Prometheus => "url",
+            };
+            bail!(
+                "[{}] and [{}] read from the same place: give each its own {differ}",
+                other.header(),
+                source.header()
+            );
+        }
+    }
 
     Ok(ServerConfiguration {
         models: expand_tilde(&models),
@@ -2056,6 +2088,7 @@ pub fn load_server_configuration(
         log,
         workers,
         mcp_servers,
+        data_sources,
     })
 }
 
@@ -2394,6 +2427,7 @@ impl McpConfiguration {
             WORKERS_SECTION,
         ]
         .contains(&name)
+            || datasource::is_section(name)
         {
             bail!("'{name}' is the server's own section, not an MCP server");
         }
@@ -2505,6 +2539,48 @@ pub fn rewrite_mcp_section(
     Ok(())
 }
 
+/// The data source sections of `contents`, in its order, taken out of what is
+/// left for MCP servers.
+fn take_data_sources(
+    contents: &str,
+    sections: &mut HashMap<String, HashMap<String, String>>,
+) -> Result<Vec<SourceSection>> {
+    let headers = headers(contents).filter(|header| datasource::is_section(header));
+    let mut out: Vec<SourceSection> = Vec::new();
+    for header in headers {
+        // The parser has merged the keys of a header that is there twice.
+        let Some(values) = sections.remove(header) else {
+            bail!("there are two [{header}] sections: give each its own name");
+        };
+        let section = SourceSection::parse(header, values)?;
+        if out.iter().any(|other| other.name == section.name) {
+            bail!("there are two [{}] sections", section.header());
+        }
+        out.push(section);
+    }
+    Ok(out)
+}
+
+/// Gives an `mcp` data source the endpoint of the server it names.
+fn find_mcp_server(source: &mut SourceSection, servers: &[McpConfiguration]) -> Result<()> {
+    let name = source.header();
+    let SourceConfiguration::Mcp {
+        server, endpoint, ..
+    } = &mut source.configuration
+    else {
+        return Ok(());
+    };
+    let found = servers
+        .iter()
+        .find(|s| s.name == *server)
+        .ok_or_else(|| anyhow!("[{name}].server: there is no MCP server section [{server}]"))?;
+    if !found.enabled || found.approval_mode == "deny" {
+        bail!("[{name}].server: [{server}] is not enabled, or its approval_mode is deny");
+    }
+    *endpoint = found.endpoint.clone();
+    Ok(())
+}
+
 /// The MCP sections of a configuration file, as [`load_server_configuration`]
 /// reads them — for the console to show what the file holds after an edit.
 pub fn load_mcp_servers(path: &Path) -> Result<Vec<McpConfiguration>> {
@@ -2515,12 +2591,57 @@ pub fn load_mcp_servers(path: &Path) -> Result<Vec<McpConfiguration>> {
     sections.remove(WEB_SECTION);
     sections.remove(PROMETHEUS_SECTION);
     sections.remove(WORKERS_SECTION);
+    sections.retain(|name, _| !datasource::is_section(name));
+    parse_mcp_servers(&contents, sections)
+}
+
+/// The headers of `contents`, in its order.
+fn headers(contents: &str) -> impl Iterator<Item = &str> {
+    contents
+        .lines()
+        .filter_map(|line| Some(line.trim().strip_prefix('[')?.strip_suffix(']')?.trim()))
+}
+
+/// The MCP servers of `contents`, whose other sections are no longer in
+/// `sections`.
+fn parse_mcp_servers(
+    contents: &str,
+    sections: HashMap<String, HashMap<String, String>>,
+) -> Result<Vec<McpConfiguration>> {
+    // The parser has merged the keys of a header that is there twice.
+    let mut seen = HashSet::new();
+    for header in headers(contents).filter(|header| sections.contains_key(*header)) {
+        if !seen.insert(header) {
+            bail!("there are two [{header}] sections: give each MCP server its own name");
+        }
+    }
     let mut mcp_servers = sections
         .into_iter()
         .map(|(name, values)| parse_mcp_configuration(name, values))
         .collect::<Result<Vec<_>>>()?;
     mcp_servers.sort_by(|left, right| left.name.cmp(&right.name));
+    check_mcp_servers(&mcp_servers)?;
     Ok(mcp_servers)
+}
+
+/// Refuses two MCP servers of one name or one endpoint.
+pub fn check_mcp_servers(servers: &[McpConfiguration]) -> Result<()> {
+    let place = |mcp: &McpConfiguration| mcp.endpoint.trim_end_matches('/').to_string();
+    for (at, mcp) in servers.iter().enumerate() {
+        for other in &servers[..at] {
+            if other.name == mcp.name {
+                bail!("two MCP servers named '{}'", mcp.name);
+            }
+            if place(other) == place(mcp) {
+                bail!(
+                    "[{}] and [{}] are the same MCP server: give each its own endpoint",
+                    other.name,
+                    mcp.name
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Why a stdio MCP server is refused: the server never starts processes for
@@ -2542,7 +2663,13 @@ fn parse_mcp_configuration(
         .get("endpoint")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow!("[{name}].endpoint must be set for an MCP server"))?;
+        .ok_or_else(|| match datasource::intended_section(&name) {
+            Some(header) => anyhow!(
+                "[{name}] has no endpoint, so it is no MCP server; a data source is written \
+                 [{header}]"
+            ),
+            None => anyhow!("[{name}].endpoint must be set for an MCP server"),
+        })?;
     let enabled = values
         .get("enabled")
         .map(|value| parse_bool(&name, "enabled", value))
@@ -2639,6 +2766,227 @@ pub fn with_draft_model(contents: &str, repo: &str, draft: &str) -> Result<Draft
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_mcp_servers_have_two_names_and_two_endpoints() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let load = |servers: &str| {
+            let text = format!("[orangu-server]\nmodels = /m\n{servers}");
+            std::fs::write(file.path(), text).unwrap();
+            let read =
+                load_server_configuration(file.path(), None, false).map(|conf| conf.mcp_servers);
+            let console = load_mcp_servers(file.path());
+            match (read, console) {
+                (Ok(read), Ok(console)) => {
+                    assert_eq!(read, console);
+                    Ok(read.len())
+                }
+                (Err(read), Err(console)) => {
+                    assert_eq!(read.to_string(), console.to_string());
+                    Err(read.to_string())
+                }
+                (read, console) => panic!("{read:?} {console:?}"),
+            }
+        };
+        let docs = "[docs]\nendpoint = http://localhost:1/mcp\n";
+        assert_eq!(
+            load(&format!(
+                "{docs}[wiki]\nendpoint = http://localhost:2/mcp\n"
+            )),
+            Ok(2)
+        );
+        let name = load(&format!(
+            "{docs}[ docs ]\nendpoint = http://localhost:2/mcp\n"
+        ));
+        assert!(name.unwrap_err().contains("two [docs] sections"));
+        let place = load(&format!(
+            "{docs}[wiki]\nendpoint = http://localhost:1/mcp/\n"
+        ));
+        assert!(
+            place
+                .unwrap_err()
+                .contains("[docs] and [wiki] are the same")
+        );
+    }
+
+    /// A data source section is this server's and no MCP server, wherever
+    /// the MCP servers are read.
+    #[test]
+    fn data_source_sections_are_not_mcp_servers() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            b"[orangu-server]\nmodels = /m\n[virtual:directory:docs]\nmodel = h.gguf\npath = /srv\n\
+              [virtual:postgresql:main]\nmodel = t.gguf\nurl = postgresql://r@db/x\n\
+              query = SELECT source, title, body FROM f($1, $2) WHERE a = 'b'\n\
+              [docs]\nendpoint = http://localhost:1/mcp\n",
+        )
+        .unwrap();
+        let conf = load_server_configuration(file.path(), None, false).unwrap();
+        assert_eq!(conf.data_sources.len(), 2);
+        assert_eq!(conf.data_sources[0].configuration.model(), "h.gguf");
+        let SourceConfiguration::Postgresql { query, .. } = &conf.data_sources[1].configuration
+        else {
+            panic!("{:?}", conf.data_sources[1]);
+        };
+        assert!(query.ends_with("($1, $2) WHERE a = 'b'"), "{query}");
+        assert_eq!(conf.mcp_servers.len(), 1);
+        let mut servers = load_mcp_servers(file.path()).unwrap();
+        assert_eq!(servers.len(), 1);
+        for (name, free) in [
+            ("virtual", false),
+            ("virtual:mcp:docs", false),
+            ("virtual:other", false),
+            ("mcp", true),
+        ] {
+            servers[0].name = name.to_string();
+            assert_eq!(servers[0].validate().is_ok(), free, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_kind_has_as_many_sections_as_have_names() {
+        let load = |sections: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            let text = format!("[orangu-server]\nmodels = /m\n{sections}");
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+            let conf = load_server_configuration(file.path(), None, false);
+            assert!(conf.is_err() || load_mcp_servers(file.path()).unwrap().is_empty());
+            conf.map(|conf| conf.data_sources)
+                .map_err(|err| format!("{err:#}"))
+        };
+        let section = |name: &str| format!("[{name}]\nmodel = h.gguf\npath = /{name}\n");
+        let three = ["z", "m", "a"].map(|name| section(&format!("virtual:directory:{name}")));
+        let read = load(&three.concat()).unwrap();
+        let names: Vec<_> = read.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["directory:z", "directory:m", "directory:a"]);
+        let twice = load(&section("virtual:directory:a").repeat(2)).unwrap_err();
+        assert!(
+            twice.contains("two [virtual:directory:a] sections"),
+            "{twice}"
+        );
+        let spaced = ["virtual:directory:a", "virtual:directory: a"]
+            .map(section)
+            .concat();
+        let spaced = load(&spaced).unwrap_err();
+        assert!(spaced.contains("two [virtual:directory:a]"), "{spaced}");
+        let typo = load(&section("virtual:postgres:main")).unwrap_err();
+        assert!(typo.contains("unknown data source 'postgres'"), "{typo}");
+        for (bare, written) in [
+            ("directory", "[virtual:directory:main]"),
+            ("postgresql:b", "[virtual:postgresql:b]"),
+        ] {
+            let error = load(&section(bare)).unwrap_err();
+            assert!(error.contains(written), "{error}");
+        }
+        let same = "[virtual:directory:a]\nmodel = a.gguf\npath = /srv\n\
+                    [virtual:directory:b]\nmodel = b.gguf\npath = /srv/\n";
+        let same = load(same).unwrap_err();
+        assert!(
+            same.contains("[virtual:directory:a] and [virtual:directory:b]"),
+            "{same}"
+        );
+        assert!(same.contains("own path"), "{same}");
+        let query = |name: &str| {
+            format!(
+                "[{name}]\nmodel = {name}.gguf\nurl = postgresql://r@db/x\nquery = SELECT '{name}'\n"
+            )
+        };
+        let same = load(
+            &["virtual:postgresql:a", "virtual:postgresql:b"]
+                .map(query)
+                .concat(),
+        )
+        .unwrap_err();
+        assert!(same.contains("own database URL"), "{same}");
+        let plain = query("virtual:postgresql:a").replace("r@db", "r:walnut@db");
+        let plain = load(&plain).unwrap_err();
+        assert!(plain.contains("[virtual:postgresql:a]"), "{plain}");
+        assert!(plain.contains("orangu-server encrypt"), "{plain}");
+        assert!(!plain.contains("walnut"), "{plain}");
+    }
+
+    #[test]
+    fn an_mcp_source_takes_its_endpoint_from_the_server_it_names() {
+        let load = |server: &str, section: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            let text = format!(
+                "[orangu-server]\nmodels = /m\n[virtual:mcp:docs]\nmodel = h.gguf\nserver = {server}\n\
+                 tool = find\n[docs]\nendpoint = http://localhost:1/mcp\n{section}"
+            );
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+            load_server_configuration(file.path(), None, false).map_err(|err| format!("{err:#}"))
+        };
+        let conf = load("docs", "").unwrap();
+        let SourceConfiguration::Mcp { endpoint, .. } = &conf.data_sources[0].configuration else {
+            panic!("{:?}", conf.data_sources);
+        };
+        assert_eq!(endpoint, "http://localhost:1/mcp");
+        assert_eq!(conf.mcp_servers.len(), 1);
+        assert!(load("other", "").unwrap_err().contains("[other]"));
+        assert!(load("docs", "enabled = no\n").is_err());
+        assert!(load("docs", "approval_mode = deny\n").is_err());
+    }
+
+    #[test]
+    fn an_mcp_source_has_a_name_and_a_server_of_its_own() {
+        let load = |sources: [(&str, &str, &str); 2]| {
+            let mut text = "[orangu-server]\nmodels = /m\n\
+                            [docs]\nendpoint = http://localhost:1/mcp\n\
+                            [wiki]\nendpoint = http://localhost:2/mcp\n"
+                .to_string();
+            for (name, server, tool) in sources {
+                text.push_str(&format!(
+                    "[virtual:mcp:{name}]\nmodel = {name}.gguf\nserver = {server}\ntool = {tool}\n"
+                ));
+            }
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+            load_server_configuration(file.path(), None, false)
+                .map(|conf| conf.data_sources.len())
+                .map_err(|err| format!("{err:#}"))
+        };
+        assert_eq!(load([("a", "docs", "find"), ("b", "wiki", "find")]), Ok(2));
+        let name = load([("a", "docs", "find"), ("a", "wiki", "find")]).unwrap_err();
+        assert!(name.contains("two [virtual:mcp:a] sections"), "{name}");
+        // Another tool of the same server.
+        let error = load([("a", "docs", "find"), ("b", "docs", "list")]).unwrap_err();
+        assert!(error.contains("own MCP server"), "{error}");
+    }
+
+    /// The server's own metrics listener and the metrics a virtual model
+    /// reads are two things, and both may be there.
+    #[test]
+    fn a_metrics_source_stands_beside_the_metrics_listener() {
+        let load = |sections: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            let text = format!("[orangu-server]\nmodels = /m\n{sections}");
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+            load_server_configuration(file.path(), None, false).map_err(|err| format!("{err:#}"))
+        };
+        let source = "model = ops.gguf\nurl = http://db1:9100/metrics\n";
+        let both = format!("[prometheus]\nport = 8301\n[virtual:prometheus:db1]\n{source}");
+        let conf = load(&both).unwrap();
+        assert_eq!(conf.metrics, 8301);
+        assert_eq!(conf.data_sources[0].name, "prometheus:db1");
+        let mixed = load(&format!("[prometheus]\n{source}")).unwrap_err();
+        assert!(mixed.contains("[virtual:prometheus:<name>]"), "{mixed}");
+    }
+
+    #[test]
+    fn a_data_source_section_without_a_key_is_refused_by_name() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            b"[orangu-server]\nmodels = /m\n[virtual:directory:docs]\nmodel = h.gguf\n",
+        )
+        .unwrap();
+        let error = load_server_configuration(file.path(), None, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("[virtual:directory:docs].path"),
+            "{error:#}"
+        );
+    }
     use crate::engine::image::Variant;
     use std::io::Write;
 

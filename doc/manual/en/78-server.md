@@ -164,6 +164,9 @@ dependency on any C or C++ inference library.
   which side of the boundary generation resumes on. Inert for a vocabulary
   with none of the four, which is every other model here.
 - `http/{mod,openai,native}.rs` — the HTTP surface.
+- `virtual_models.rs`, `http/attach.rs` — virtual models: matched to their
+  configuration at startup, and their passages attached to each request (see the
+  *Virtual model internals* chapter).
 - `web/{mod,auth,render,sessions,models,attachments}.rs` — the built-in chat UI.
   `render.rs` repairs two things about the markdown a model actually writes,
   rather than rendering it strictly and losing content. A fenced block whose

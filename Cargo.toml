@@ -152,6 +152,9 @@ httparse = "1"
 chrono-tz = "0.10.4"
 hmac = "0.13.0"
 libreoffice-pure = "0.8.1"
+tokio-postgres = "0.7.19"
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc"] }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
 
 [features]
 rocm = ["dep:cubecl-hip-sys"]

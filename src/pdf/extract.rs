@@ -14,6 +14,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use super::ocr::{LocalOcr, PageOcr};
+use super::tables::PageContent;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -240,9 +241,6 @@ fn extract_with_window(
     ocr: &mut impl PageOcr,
     default_window: usize,
 ) -> Result<ExtractedPdf> {
-    if bytes.len() > MAX_FILE_BYTES {
-        bail!("PDF exceeds the 64 MiB input limit");
-    }
     if options
         .query
         .as_ref()
@@ -250,18 +248,9 @@ fn extract_with_window(
     {
         bail!("PDF query must contain at least one word");
     }
-    let mut document = pdf_extract::Document::load_mem(bytes)
-        .context("Cannot open PDF; the document may be damaged")?;
-    if document.is_encrypted() {
-        document
-            .decrypt("")
-            .context("Cannot read password-protected PDF without its password")?;
-    }
+    let document = open(bytes)?;
     let page_ids = document.get_pages();
     let total_pages = page_ids.len();
-    if total_pages == 0 {
-        bail!("PDF has no pages");
-    }
     let start = options.start_page.unwrap_or(1);
     let window = if options.query.is_some() {
         MAX_QUERY_PAGES
@@ -289,62 +278,33 @@ fn extract_with_window(
             });
             continue;
         }
-        // The by-pages convenience API stops at the first failed page. Use
-        // the library's page API to retain later readable pages and failures.
-        let embedded = catch_unwind(AssertUnwindSafe(|| {
-            super::layout::extract_page(&document, number)
-        }))
-        .unwrap_or_else(|_| Err(anyhow!("Embedded text parser failed on this page")));
-        let mut warning = embedded.as_ref().err().map(|e| format!("{e:#}"));
-        let embedded = embedded.unwrap_or_default();
-        if embedded.warning.is_some() {
-            warning = embedded.warning;
-        }
-        let mut text = embedded.text;
-        let mut tables = embedded.tables;
-        let mut body_text = embedded.body_text;
+        let (embedded, wants_ocr) = embedded_page(&document, number, id);
+        let PageContent {
+            mut text,
+            mut tables,
+            mut body_text,
+            mut warning,
+        } = embedded;
         let mut source = if text.is_empty() {
             PageSource::Unreadable
         } else {
             PageSource::EmbeddedText
         };
-        let has_images = catch_unwind(AssertUnwindSafe(|| {
-            document
-                .get_page_images(id)
-                .is_ok_and(|images| !images.is_empty())
-        }))
-        .unwrap_or(false);
-        if text.is_empty()
-            || (text.chars().filter(|ch| ch.is_alphanumeric()).count() < 32
-                && has_images
-                && tables.is_empty())
-        {
+        if wants_ocr {
             let recognized = if ocr_pages >= MAX_OCR_PAGES {
                 Err(anyhow!(
                     "OCR page limit reached; read a narrower page range to process this page"
                 ))
             } else {
                 ocr_pages += 1;
-                catch_unwind(AssertUnwindSafe(|| ocr.recognize_layout(number as usize)))
-                    .unwrap_or_else(|_| Err(anyhow!("OCR failed on this page")))
+                recognize(ocr, number)
             };
             match recognized {
                 Ok(recognized) if !recognized.text.trim().is_empty() => {
-                    // Sparse native text may just be the footer on a scan.
-                    // Keep it too if the OCR result did not recover it.
-                    let recognized_text = recognized.text.trim();
-                    body_text = recognized.body_text;
-                    tables = recognized.tables;
-                    if !text.is_empty() && !recognized_text.contains(&text) {
-                        if let Some(body) = &mut body_text {
-                            body.push_str(&format!("\n[Additional embedded text]\n{text}"));
-                        }
-                        text = format!("{recognized_text}\n[Additional embedded text]\n{text}");
-                    } else {
-                        text = recognized_text.to_owned();
-                    }
+                    let merged = with_embedded(recognized, &text, "[Additional embedded text]\n");
+                    (text, tables, body_text, warning) =
+                        (merged.text, merged.tables, merged.body_text, merged.warning);
                     source = PageSource::Ocr;
-                    warning = recognized.warning;
                 }
                 Ok(_) if text.is_empty() => {
                     source = PageSource::Empty;
@@ -436,6 +396,131 @@ fn extract_with_window(
     })
 }
 
+fn open(bytes: &[u8]) -> Result<pdf_extract::Document> {
+    if bytes.len() > MAX_FILE_BYTES {
+        bail!("PDF exceeds the 64 MiB input limit");
+    }
+    let mut document = pdf_extract::Document::load_mem(bytes)
+        .context("Cannot open PDF; the document may be damaged")?;
+    if document.is_encrypted() {
+        document
+            .decrypt("")
+            .context("Cannot read password-protected PDF without its password")?;
+    }
+    if document.get_pages().is_empty() {
+        bail!("PDF has no pages");
+    }
+    Ok(document)
+}
+
+/// The text a page holds as text, and whether the page looks like a scan.
+fn embedded_page(
+    document: &pdf_extract::Document,
+    number: u32,
+    id: pdf_extract::ObjectId,
+) -> (PageContent, bool) {
+    // The by-pages convenience API stops at the first failed page. Use the
+    // library's page API to retain later readable pages and failures.
+    let page = catch_unwind(AssertUnwindSafe(|| {
+        super::layout::extract_page(document, number)
+    }))
+    .unwrap_or_else(|_| Err(anyhow!("Embedded text parser failed on this page")))
+    .unwrap_or_else(|error| PageContent {
+        warning: Some(format!("{error:#}")),
+        ..PageContent::default()
+    });
+    let has_images = || {
+        catch_unwind(AssertUnwindSafe(|| {
+            document
+                .get_page_images(id)
+                .is_ok_and(|images| !images.is_empty())
+        }))
+        .unwrap_or(false)
+    };
+    let sparse = page.text.chars().filter(|ch| ch.is_alphanumeric()).count() < 32;
+    let wants_ocr = page.text.is_empty() || (sparse && page.tables.is_empty() && has_images());
+    (page, wants_ocr)
+}
+
+fn recognize(ocr: &mut impl PageOcr, number: u32) -> Result<PageContent> {
+    catch_unwind(AssertUnwindSafe(|| ocr.recognize_layout(number as usize)))
+        .unwrap_or_else(|_| Err(anyhow!("OCR failed on this page")))
+}
+
+/// What OCR read on a page. Sparse native text may just be the footer on a
+/// scan: it is kept too, after `note`, if OCR did not recover it.
+fn with_embedded(recognized: PageContent, embedded: &str, note: &str) -> PageContent {
+    let mut page = recognized;
+    page.text = page.text.trim().to_owned();
+    if !embedded.is_empty() && !page.text.contains(embedded) {
+        let more = format!("\n{note}{embedded}");
+        if let Some(body) = &mut page.body_text {
+            body.push_str(&more);
+        }
+        page.text.push_str(&more);
+    }
+    page
+}
+
+/// A PDF read for an index: every page, whole, with nothing said about it.
+pub struct WholePdf {
+    /// `(page number, text)` of each page that has any, its tables as
+    /// Markdown after the rest.
+    pub pages: Vec<(usize, String)>,
+    /// The pages that look like scans and were not read by OCR.
+    pub scans: usize,
+}
+
+/// Reads all of a PDF, its scanned pages too with `ocr`, which takes seconds
+/// for each.
+pub fn extract_whole(bytes: &[u8], ocr: bool) -> Result<WholePdf> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut local = ocr.then(|| LocalOcr::new(bytes));
+        whole_with(bytes, local.as_mut())
+    }))
+    .map_err(|_| anyhow!("PDF parser failed while reading this document"))?
+}
+
+fn whole_with(bytes: &[u8], mut ocr: Option<&mut impl PageOcr>) -> Result<WholePdf> {
+    use rayon::prelude::*;
+
+    let document = open(bytes)?;
+    let ids: Vec<_> = document.get_pages().into_iter().collect();
+    let read: Vec<(u32, (PageContent, bool))> = ids
+        .into_par_iter()
+        .map(|(number, id)| (number, embedded_page(&document, number, id)))
+        .collect();
+    let mut whole = WholePdf {
+        pages: Vec::new(),
+        scans: 0,
+    };
+    for (number, (mut page, wants_ocr)) in read {
+        if wants_ocr {
+            match ocr.as_mut().map(|ocr| recognize(*ocr, number)) {
+                Some(Ok(found)) if !found.text.trim().is_empty() => {
+                    page = with_embedded(found, &page.text, "");
+                }
+                // A blank page.
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    log::debug!("PDF page {number}: {error:#}");
+                    whole.scans += 1;
+                }
+                None => whole.scans += 1,
+            }
+        }
+        let mut text = page.body_text.unwrap_or(page.text);
+        for table in &page.tables {
+            text.push_str("\n\n");
+            text.push_str(&table.markdown());
+        }
+        if !text.trim().is_empty() {
+            whole.pages.push((number as usize, text.trim().to_owned()));
+        }
+    }
+    Ok(whole)
+}
+
 fn add_warning(warning: &mut Option<String>, message: String) {
     if let Some(existing) = warning {
         existing.push_str("; ");
@@ -518,6 +603,57 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn a_whole_document_has_every_page_and_nothing_else() {
+        // More than one page window, and more text than a context takes.
+        let text: Vec<String> = (0..2000)
+            .map(|line| format!("Line {line} {}", "of a long document ".repeat(4)))
+            .collect();
+        let long = crate::pdf::encode_text("Long", &text.join("\n")).unwrap();
+        let whole = whole_with(&long, None::<&mut StubOcr>).unwrap();
+        assert!(
+            whole.pages.len() > DEFAULT_PAGE_WINDOW,
+            "{}",
+            whole.pages.len()
+        );
+        assert_eq!(whole.scans, 0);
+        let numbers: Vec<usize> = whole.pages.iter().map(|(number, _)| *number).collect();
+        assert_eq!(numbers, (1..=numbers.len()).collect::<Vec<_>>());
+        assert!(
+            whole
+                .pages
+                .iter()
+                .map(|(_, text)| text.len())
+                .sum::<usize>()
+                > MAX_CONTEXT_CHARS
+        );
+        assert!(
+            whole.pages[0].1.starts_with("Line 0 "),
+            "{}",
+            whole.pages[0].1
+        );
+        assert!(whole.pages.last().unwrap().1.contains("Line 1999 "));
+
+        let without = whole_with(&mixed_document(), None::<&mut StubOcr>).unwrap();
+        assert_eq!((without.pages.len(), without.scans), (1, 1));
+        let mut ocr = StubOcr {
+            calls: Vec::new(),
+            fail: false,
+        };
+        let with = whole_with(&mixed_document(), Some(&mut ocr)).unwrap();
+        assert_eq!(ocr.calls, [2]);
+        assert_eq!(with.scans, 0);
+        assert_eq!(
+            with.pages[1],
+            (2, "Scanned content from page 2".to_string())
+        );
+        ocr.fail = true;
+        assert_eq!(
+            whole_with(&mixed_document(), Some(&mut ocr)).unwrap().scans,
+            1
+        );
     }
 
     #[test]

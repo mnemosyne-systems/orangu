@@ -24,7 +24,7 @@ use hayro::{
 use ocrs::TextItem as _;
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -76,10 +76,24 @@ impl<'a> LocalOcr<'a> {
     }
 }
 
-fn load_engine() -> Result<Arc<OcrEngine>> {
-    let directory = std::env::var_os("ORANGU_OCR_MODEL_DIR")
+fn directory() -> Option<PathBuf> {
+    std::env::var_os("ORANGU_OCR_MODEL_DIR")
         .map(PathBuf::from)
         .or_else(|| home::home_dir().map(|p| p.join(".orangu/ocr")))
+}
+
+/// The detection and the recognition model in `directory`.
+fn models(directory: &Path) -> [PathBuf; 2] {
+    ["text-detection.onnx", "text-recognition.onnx"].map(|name| directory.join(name))
+}
+
+/// Whether the models OCR needs are on this machine.
+pub fn installed() -> bool {
+    directory().is_some_and(|directory| models(&directory).iter().all(|model| model.is_file()))
+}
+
+fn load_engine() -> Result<Arc<OcrEngine>> {
+    let directory = directory()
         .ok_or_else(|| anyhow!("OCR model directory is unavailable; set ORANGU_OCR_MODEL_DIR"))?;
     let mut cache = ENGINE
         .get_or_init(|| Mutex::new(None))
@@ -90,8 +104,7 @@ fn load_engine() -> Result<Arc<OcrEngine>> {
     {
         return Ok(engine.clone());
     }
-    let detection = directory.join("text-detection.onnx");
-    let recognition = directory.join("text-recognition.onnx");
+    let [detection, recognition] = models(&directory);
     if !detection.is_file() || !recognition.is_file() {
         bail!(
             "OCR models are missing in {}. Install text-detection.onnx and text-recognition.onnx there, or set ORANGU_OCR_MODEL_DIR. See the PDF section of the tools manual",

@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { test, expect } from "../lib/console.js";
 
 test.describe("the dialog", () => {
@@ -356,5 +357,52 @@ test.describe("Monitor", () => {
     await page.route("**/api/monitor", (route) => route.fulfill({ status: 500, body: "no sensors" }));
     await ui.openSettings("monitor");
     await expect(page.locator("#monitor-body")).toHaveText("no sensors");
+  });
+});
+
+test.describe("a chat's model", () => {
+  test.describe("with a virtual model", () => {
+    test.use({ serverOptions: { documents: { "codes.md": "# Codes\n\nThe gate opens to walnut.\n" } } });
+
+    test("answers from its data, on every later turn too", async ({ ui, page }) => {
+      await ui.ask("[data] What opens the gate?");
+      await expect(ui.text).toHaveText("Hello from the test model.");
+      await ui.openSettings("chat");
+      await expect(page.locator("#chat-model option")).toHaveText(["This server's model", "handbook (directory:handbook)"]);
+      await page.locator("#chat-model").selectOption("handbook");
+      await ui.saveSettings();
+      await expect(ui.settings).toBeHidden();
+      await ui.ask("[data] What opens the gate?");
+      await expect(ui.text).toHaveText("I was given a passage.");
+      await expect(ui.questions.last()).not.toContainText("walnut");
+
+      await page.reload();
+      await ui.openSettings("chat");
+      await expect(page.locator("#chat-model")).toHaveValue("handbook");
+      await page.locator("#chat-preset").selectOption("Precise");
+      await expect(page.locator("#chat-model")).toHaveValue("handbook");
+      await page.locator("#chat-settings-reset").click();
+      await ui.saveSettings();
+      await expect(ui.settings).toBeHidden();
+      await ui.ask("[data] What opens the gate?");
+      await expect(ui.text).toHaveText("Hello from the test model.");
+    });
+
+    test("gives an error, not an answer, when its data cannot be read", async ({ ui, page, server }) => {
+      await ui.openSettings("chat");
+      await page.locator("#chat-model").selectOption("handbook");
+      await ui.saveSettings();
+      await expect(ui.settings).toBeHidden();
+      rmSync(server.documents, { recursive: true });
+      const failed = page.waitForResponse((response) => response.url().endsWith("/messages"));
+      await ui.start("[data] What opens the gate?");
+      expect(await (await failed).text()).toBe("the directory:handbook data source of 'handbook' is not available");
+      await expect(page.locator(".message.error")).toBeVisible();
+    });
+  });
+
+  test("is not offered by a server that has only one", async ({ ui, page }) => {
+    await ui.openSettings("chat");
+    await expect(page.locator("#chat-model")).toBeHidden();
   });
 });

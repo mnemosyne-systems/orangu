@@ -253,12 +253,14 @@ pub struct WebState {
     /// The MCP servers the configuration names, as this process came up
     /// with them and as the console's Settings › MCP pane has since written
     /// them (`web::mcp`) — the file's inventory, which orangu clients read;
-    /// this server never connects to one.
+    /// this server connects to one only for an `mcp` data source.
     pub mcp_servers: std::sync::Mutex<Vec<crate::config::McpConfiguration>>,
     /// The configuration file this server was started from — `--config`,
     /// or the one the default search found — which the MCP pane writes.
     /// `None` for a bundled binary running on its built-in answers.
     pub config_file: Option<PathBuf>,
+    /// The virtual models a chat can be answered by, beside the served model.
+    pub virtual_models: Vec<Arc<crate::http::attach::Virtual>>,
     /// Who may use this console — see [`auth`].
     pub access: Arc<auth::Access>,
     /// Whether other machines can reach a console that asks for no password
@@ -277,6 +279,24 @@ impl WebState {
         }
         *loading = Some(label.to_string());
         true
+    }
+
+    /// The virtual model a chat's settings name, if they name one.
+    fn virtual_model(
+        &self,
+        settings: &sessions::ChatSettings,
+    ) -> Result<Option<&Arc<crate::http::attach::Virtual>>, String> {
+        if settings.model.is_empty() {
+            return Ok(None);
+        }
+        let named = |v: &&Arc<crate::http::attach::Virtual>| v.model.name == settings.model;
+        match self.virtual_models.iter().find(named) {
+            Some(found) => Ok(Some(found)),
+            None => Err(format!(
+                "this server does not serve '{}': choose another model in Settings › Chat",
+                settings.model
+            )),
+        }
     }
 
     /// The model this process is about to be replaced by, if any.
@@ -547,6 +567,12 @@ fn props_view(state: &WebState) -> serde_json::Value {
         "languages": speech::languages_json(),
         // What a chat's own settings fall back to.
         "chat": chat_defaults(),
+        // What a chat can be answered by, beside the model itself.
+        "virtual_models": state
+            .virtual_models
+            .iter()
+            .map(|v| json!({"name": v.model.name, "sources": v.source_names()}))
+            .collect::<Vec<_>>(),
         // The context one request gets, for the console's context gauge.
         "context": crate::http::native::served_context(&state.engine),
     })
@@ -1008,10 +1034,14 @@ struct SessionView {
 /// `PUT /api/sessions/{id}/settings`: the chat's own system prompt and
 /// sampling settings, used from its next message on. Answers with them.
 async fn set_session_settings(
+    State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
     Json(settings): Json<sessions::ChatSettings>,
 ) -> axum::response::Response {
     if let Err(err) = settings.check(MAX_TOKENS) {
+        return (StatusCode::BAD_REQUEST, err).into_response();
+    }
+    if let Err(err) = state.virtual_model(&settings) {
         return (StatusCode::BAD_REQUEST, err).into_response();
     }
     match sessions::set_settings(&id, settings) {
@@ -1235,14 +1265,28 @@ async fn send_message(
             .into_response();
     };
 
-    let (prompt, head, pictures) = match render_prompt(
+    let mut turn = conversation(
         &state,
-        &template,
         &session,
         &req.content,
         &extracted,
         req.reply_language.as_deref(),
-    ) {
+    );
+    match state.virtual_model(&session.settings) {
+        Ok(Some(served)) => {
+            let attached = served
+                .attach_to_session(&state.engine.tokenizer, &mut turn.messages, &turn.written)
+                .await;
+            if let Err(refused) = attached {
+                let message = refused.message().to_string();
+                return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+            }
+        }
+        Ok(None) => {}
+        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+    let pictures = turn.pictures;
+    let (prompt, head) = match render_prompt(&state, &template, &turn.messages, &pictures) {
         Ok(rendered) => rendered,
         // {err:#} (anyhow's "alternate" chain format) rather than {err} —
         // the latter only prints the outermost context, losing exactly the
@@ -1901,19 +1945,24 @@ fn turn_route(
     })
 }
 
-/// The prompt for this turn and, for a model whose state cannot be rewound,
-/// the same conversation rendered without the generation prompt when that
-/// is a prefix of it — the end of the turn the next one repeats. With a
-/// vision tower, also the session's stored pictures in the order their
-/// sentinels stand in the prompt.
-fn render_prompt(
+/// A chat with its new question, before it is a prompt.
+struct Conversation {
+    /// What the model reads, attached files included.
+    messages: Vec<ChatMessage>,
+    /// The same messages as they were typed.
+    written: Vec<ChatMessage>,
+    /// With a vision tower, the stored pictures in the order their sentinels
+    /// stand in `messages`.
+    pictures: Vec<String>,
+}
+
+fn conversation(
     state: &WebState,
-    template: &ChatTemplate,
     session: &Session,
     new_message: &str,
     new_attachments: &[Attachment],
     reply_language: Option<&str>,
-) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
+) -> Conversation {
     let mut pictures = Vec::new();
     let seen = state.engine.vision.is_some();
     // Each message's stored attachments (with their extracted text) are
@@ -1935,6 +1984,11 @@ fn render_prompt(
             )
         })
         .collect();
+    let mut written: Vec<ChatMessage> = session
+        .messages
+        .iter()
+        .map(|m| ChatMessage::text(&m.role, &m.content))
+        .collect();
     // The chat's own system prompt comes first.
     let system_prompt = match reply_language {
         Some(code) => {
@@ -1943,13 +1997,31 @@ fn render_prompt(
         None => session.settings.system_prompt.trim().to_string(),
     };
     if !system_prompt.is_empty() {
-        messages.insert(0, ChatMessage::text("system", &system_prompt));
+        let system = ChatMessage::text("system", &system_prompt);
+        messages.insert(0, system.clone());
+        written.insert(0, system);
     }
     messages.push(ChatMessage::text(
         "user",
         &attachments::compose_content(new_message, new_attachments, seen.then_some(&mut pictures)),
     ));
+    written.push(ChatMessage::text("user", new_message));
+    Conversation {
+        messages,
+        written,
+        pictures,
+    }
+}
 
+/// The prompt for `messages` and, for a model whose state cannot be rewound,
+/// the same conversation rendered without the generation prompt when that
+/// is a prefix of it — the end of the turn the next one repeats.
+fn render_prompt(
+    state: &WebState,
+    template: &ChatTemplate,
+    messages: &[ChatMessage],
+    pictures: &[String],
+) -> anyhow::Result<(String, Option<String>)> {
     let bos = state
         .engine
         .tokenizer
@@ -1973,7 +2045,7 @@ fn render_prompt(
     // reach the stream regardless (the generate loop drops special tokens),
     // so a suppressing role gives a direct answer and a thinking role shows
     // its reasoning prose without the literal tags.
-    let mut prompt = template.render(&messages, true, bos, eos, state.engine.reasoning())?;
+    let mut prompt = template.render(messages, true, bos, eos, state.engine.reasoning())?;
     crate::http::openai::append_reasoning_suppression(
         &mut prompt,
         state.engine.role,
@@ -1984,13 +2056,13 @@ fn render_prompt(
         .recurrent
         .then(|| {
             template
-                .render(&messages, false, bos, eos, state.engine.reasoning())
+                .render(messages, false, bos, eos, state.engine.reasoning())
                 .ok()
         })
         .flatten()
         .filter(|head| prompt.starts_with(head.as_str()) && head.len() < prompt.len())
         .filter(|_| pictures.is_empty());
-    Ok((prompt, head, pictures))
+    Ok((prompt, head))
 }
 
 #[cfg(test)]

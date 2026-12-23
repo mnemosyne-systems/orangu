@@ -82,7 +82,7 @@ as `convert_document`.
 | :-- | :-- | :-- |
 | Text | `.odt`, `.docx`, `.doc` | Markdown, with headings, lists and tables; a `.docx` with its tracked changes accepted |
 | Spreadsheet | `.ods`, `.xlsx`, `.xls` | a Markdown table per sheet, under the sheet's name when there are several |
-| Presentation | `.odp`, `.pptx`, `.ppt` | the text of each slide under a heading |
+| Presentation | `.odp`, `.pptx` | the text of each slide under a heading |
 | Drawing | `.odg` | the text of each page under a heading |
 
 A spreadsheet shows the values the file stores, which for a file saved by
@@ -94,8 +94,10 @@ A document is recognised by its extension, or by its content when the name
 has none, but only when the file really is a document package: a text file
 called `notes.doc` still reads as text. Line ranges refer to the lines of
 the Markdown. `fetch_url` reads a document it downloads the same way, and
-the web console reads uploaded `.odt`, `.odp`, `.odg`, `.doc` and `.ppt`
-files with it.
+the web console reads uploaded `.odt`, `.odp`, `.odg` and `.doc` files with
+it.
+
+Presentations in the older format `.ppt` cannot be read: save them as `.pptx`.
 
 A document cannot be edited as text: `modify_file` refuses one, since
 writing text into the package would break it. Write a new one with
@@ -1029,7 +1031,7 @@ workspace file, `source`, or text, `content`, in a `format`:
 | `latex`, `mathml` | a formula | `odf`, `pdf` |
 
 Existing documents (`odt`, `docx`, `doc`, `ods`, `xlsx`, `xls`, `odp`, `pptx`,
-`ppt`, `odg`, `odb`, and PDF as a source) convert by extension; `format`
+`odg`, `odb`, and PDF as a source) convert by extension; `format`
 overrides the source's extension.
 
 Behavior:

@@ -127,7 +127,7 @@ _orangu_server() {
     fi
 
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "$(_orangu_server_models) system suggest list show plan download delete refresh verify bundle prune help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "$(_orangu_server_models) system suggest list show plan download delete refresh verify bundle prune encrypt help" -- "$cur") )
         return 0
     fi
 }
@@ -178,6 +178,7 @@ _orangu_server_commands() {
         'verify[Check a model on disk against its published digests]' \
         'bundle[Write a self-contained executable carrying the server and a model]' \
         'prune[Delete chat sessions]' \
+        'encrypt[Encrypt a password or token of a data source]' \
         'help[Print this message or the help of the given subcommand(s)]'
 }
 
@@ -272,6 +273,7 @@ complete -c orangu-server -n '__fish_use_subcommand' -a refresh  -d 'Delete a GG
 complete -c orangu-server -n '__fish_use_subcommand' -a verify   -d 'Check a model on disk against its published digests'
 complete -c orangu-server -n '__fish_use_subcommand' -a bundle   -d 'Write a self-contained executable carrying the server and a model'
 complete -c orangu-server -n '__fish_use_subcommand' -a prune    -d 'Delete chat sessions'
+complete -c orangu-server -n '__fish_use_subcommand' -a encrypt  -d 'Encrypt a password or token of a data source'
 complete -c orangu-server -n '__fish_use_subcommand' -a help     -d 'Print this message or the help of the given subcommand(s)'
 complete -c orangu-server -n '__fish_seen_subcommand_from show' -a '(__orangu_server_models)'
 complete -c orangu-server -n '__fish_seen_subcommand_from plan' -a '(__orangu_server_models)'
@@ -374,6 +376,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-server' -ScriptBlock {
         @('verify', 'Check a model on disk against its published digests'),
         @('bundle', 'Write a self-contained executable carrying the server and a model'),
         @('prune', 'Delete chat sessions'),
+        @('encrypt', 'Encrypt a password or token of a data source'),
         @('help', 'Print this message or the help of the given subcommand(s)')
     )
 

@@ -1038,7 +1038,7 @@ and `Tab` completes either one.
 | :-- | :-- |
 | `.md`, `.html`, `.txt`, `.odt`, `.docx`, `.doc`, `.pdf` | `.odt`, `.docx`, `.pdf`, `.html`, `.md`, `.txt` |
 | `.csv`, `.ods`, `.xlsx`, `.xls` | `.ods`, `.xlsx`, `.csv`, `.pdf`, `.html`, `.md` |
-| `.odp`, `.pptx`, `.ppt` | `.odp`, `.pptx`, `.pdf`, `.html`, `.md`, `.svg` |
+| `.odp`, `.pptx` | `.odp`, `.pptx`, `.pdf`, `.html`, `.md`, `.svg` |
 | `.svg`, `.odg` | `.odg`, `.pdf`, `.svg` |
 | `.tex`, `.mml`, `.odf` | `.odf`, `.pdf`, `.svg`, `.mml` |
 
@@ -1071,7 +1071,7 @@ correspond to binary Git blame lines. Scanned pages use local OCR when its
 models are installed. The tools chapter documents model setup and limits.
 
 A LibreOffice or Office document (`.odt`, `.docx`, `.ods`, `.xlsx`, `.odp`,
-`.pptx`, `.odg` and the older `.doc`, `.xls`, `.ppt`) is shown as the
+`.pptx`, `.odg` and the older `.doc` and `.xls`) is shown as the
 Markdown it reads as, in the workspace or at a Git ref, and is added to the
 conversation the same way. `--hash` and `--author` are unavailable for the
 same reason as for a PDF. The tools chapter lists what each kind reads as.

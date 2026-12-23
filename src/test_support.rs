@@ -162,3 +162,94 @@ pub(crate) async fn serve_mcp(tools: Vec<(&'static str, bool)>) -> String {
     });
     format!("http://{address}/mcp")
 }
+
+/// An MCP server with one tool, whose calls `answer` gives the result of.
+#[derive(Clone)]
+pub(crate) struct McpFake {
+    tool: &'static str,
+    schema: serde_json::Value,
+    answer: std::sync::Arc<dyn Fn(&serde_json::Value) -> serde_json::Value + Send + Sync>,
+    seen: std::sync::Arc<std::sync::Mutex<McpSeen>>,
+}
+
+#[derive(Default)]
+struct McpSeen {
+    calls: usize,
+    token: String,
+    broken: bool,
+}
+
+impl McpFake {
+    pub(crate) fn new(
+        tool: &'static str,
+        schema: serde_json::Value,
+        answer: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            tool,
+            schema,
+            answer: std::sync::Arc::new(answer),
+            seen: Default::default(),
+        }
+    }
+
+    /// The calls answered.
+    pub(crate) fn calls(&self) -> usize {
+        self.seen.lock().unwrap().calls
+    }
+
+    /// The `Authorization` header last sent.
+    pub(crate) fn token(&self) -> String {
+        self.seen.lock().unwrap().token.clone()
+    }
+
+    /// Fails the next call as a server that lost its state would.
+    pub(crate) fn break_next_call(&self) {
+        self.seen.lock().unwrap().broken = true;
+    }
+}
+
+/// Serves `fake` over Streamable HTTP; returns its endpoint.
+pub(crate) async fn serve_mcp_fake(fake: McpFake) -> String {
+    use axum::{Json, Router, http::HeaderMap, http::StatusCode, response::IntoResponse};
+    use serde_json::{Value, json};
+
+    let handler = move |headers: HeaderMap, Json(request): Json<Value>| {
+        let fake = fake.clone();
+        async move {
+            let Some(id) = request.get("id").cloned() else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            let mut seen = fake.seen.lock().unwrap();
+            if let Some(token) = headers.get("authorization") {
+                seen.token = token.to_str().unwrap().to_string();
+            }
+            let result = match request["method"].as_str().unwrap_or_default() {
+                "initialize" => json!({
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake", "version": "1"}
+                }),
+                "tools/list" => json!({
+                    "tools": [{"name": fake.tool, "inputSchema": fake.schema}]
+                }),
+                _ if std::mem::take(&mut seen.broken) => {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                _ => {
+                    seen.calls += 1;
+                    (fake.answer)(&request["params"]["arguments"])
+                }
+            };
+            Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+        }
+    };
+    let app = Router::new().route(
+        "/mcp",
+        axum::routing::post(handler).get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{address}/mcp")
+}

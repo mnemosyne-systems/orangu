@@ -257,6 +257,7 @@ Additional documentation and guides:
 - [Coordinator Guide](doc/COORDINATOR.md) · [Coordinator Manual](doc/manual/en/44-coordinator.md) · [Coordinator Internals](doc/manual/en/76-coordinator.md)
 - [Container Image Manual](doc/manual/en/53-container.md): the coordinator, the server and your models in one Podman or Docker image
 - [IDE Manual](doc/manual/en/54-ide.md): orangu in Visual Studio, VS Code, IntelliJ and Emacs
+- [Virtual Models Manual](doc/manual/en/55-virtual.md): a directory, a PostgreSQL database, an MCP server's search or Prometheus metrics attached to every request · [Internals](doc/manual/en/82-virtual.md)
 - [Model Building & Quantization](doc/BUILD_MODEL.md) · [GGUF Manual](doc/manual/en/47-gguf.md) · [Corpus Manifest](contrib/orangu-model/README.md)
 - [Core Tools Reference](doc/manual/en/41-core_tools.md) · [Git Tools](doc/manual/en/42-git_tools.md) · [Workspaces](doc/manual/en/31-workspaces.md) · [Skills](doc/manual/en/32-skills.md) · [Knowledge](doc/manual/en/33-knowledge.md)
 - [Context Compression Details](doc/manual/en/75-compression.md)

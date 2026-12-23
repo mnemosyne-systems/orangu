@@ -50,6 +50,29 @@ impl PageContent {
 }
 
 impl PdfTable {
+    /// The table in Markdown, its first row as the header. A cell that spans
+    /// others has its text in the first of them.
+    pub(super) fn markdown(&self) -> String {
+        let mut out = String::new();
+        for row in 1..=self.rows {
+            let mut texts = vec![String::new(); self.columns];
+            for cell in self.cells.iter().filter(|cell| cell.row == row) {
+                if let Some(text) = texts.get_mut(cell.column.wrapping_sub(1)) {
+                    *text = cell
+                        .text
+                        .trim()
+                        .replace('|', "\\|")
+                        .replace(['\n', '\r'], " ");
+                }
+            }
+            out.push_str(&format!("| {} |\n", texts.join(" | ")));
+            if row == 1 {
+                out.push_str(&format!("|{}\n", " --- |".repeat(self.columns)));
+            }
+        }
+        out
+    }
+
     pub fn context_html(&self, number: usize) -> String {
         let mut out = format!(
             "<table>\n<caption>Table {number}: {} rows, {} columns</caption>\n",

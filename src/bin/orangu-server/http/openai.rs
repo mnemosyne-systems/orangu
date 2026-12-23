@@ -217,6 +217,17 @@ fn reasons_apart(tokenizer: &crate::engine::tokenizer::Tokenizer) -> bool {
         || tokenizer.content_kinds().is_some()
 }
 
+/// A virtual model in the shape of the model it runs on, whose context and
+/// capabilities it has, with what it is made of.
+fn virtual_model_json(state: &AppState, served: &super::attach::Virtual) -> serde_json::Value {
+    let mut model = model_json(state);
+    model["id"] = json!(served.model.name);
+    model["display_name"] = json!(served.model.name);
+    model["base_model"] = json!(state.model_label);
+    model["sources"] = json!(served.source_names());
+    model
+}
+
 /// A model another node of this node's workers channel serves
 /// (`crate::workers::node::channel_models`), in the shape [`model_json`]
 /// gives this node's own, marked as the channel's: a request naming it here
@@ -240,11 +251,18 @@ fn channel_model_json(model: &crate::workers::node::ChannelModel) -> serde_json:
 }
 
 /// `GET /v1/models`, with Anthropic's pagination fields beside OpenAI's
-/// `object: "list"`: the served model first, then the other models the
+/// `object: "list"`: the served model first, then the virtual models on it,
+/// then the other models the
 /// nodes of its workers channel serve, each once — every one is listed, so
 /// there is never a next page.
 pub async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut data = vec![model_json(&state)];
+    data.extend(
+        state
+            .virtual_models
+            .iter()
+            .map(|served| virtual_model_json(&state, served)),
+    );
     data.extend(
         crate::workers::node::channel_models()
             .iter()
@@ -273,6 +291,9 @@ pub async fn retrieve_model(
     if id == state.model_label {
         return Json(model_json(&state)).into_response();
     }
+    if let Some(served) = super::attach::named(&state, Some(&id)) {
+        return Json(virtual_model_json(&state, served)).into_response();
+    }
     if let Some(model) = crate::workers::node::channel_models()
         .iter()
         .find(|m| m.id == id)
@@ -300,7 +321,6 @@ pub(crate) fn unix_now() -> u64 {
 /// platform behind OpenAI's own API should treat it. Everything else a request
 /// names is a field the request's struct has, or it is refused.
 const NO_EFFECT_FIELDS: &[&str] = &[
-    "model",
     "user",
     "metadata",
     "store",
@@ -334,6 +354,20 @@ pub(crate) fn invalid_request(message: impl Into<String>) -> axum::response::Res
         Json(json!({"error": {
             "message": message.into(),
             "type": "invalid_request_error",
+            "param": null,
+            "code": null,
+        }})),
+    )
+        .into_response()
+}
+
+/// OpenAI's shape for a request whose data source did not answer.
+fn source_unavailable(refused: &super::attach::Unavailable) -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": {
+            "message": refused.message(),
+            "type": "unavailable",
             "param": null,
             "code": null,
         }})),
@@ -713,6 +747,10 @@ impl OpenAiRequest for CompletionsRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatCompletionRequest {
+    /// Read for a virtual model's name; any other is served by the model
+    /// this server has.
+    #[serde(default)]
+    model: Option<serde_json::Value>,
     #[serde(default)]
     messages: Vec<ChatMessage>,
     #[serde(default)]
@@ -1408,7 +1446,7 @@ pub(crate) fn reasoning_of<'a>(
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    OpenAiBody(req): OpenAiBody<ChatCompletionRequest>,
+    OpenAiBody(mut req): OpenAiBody<ChatCompletionRequest>,
 ) -> axum::response::Response {
     let role = request_role(&state, &headers);
     if !state.engine.role.allows_generation() {
@@ -1577,6 +1615,14 @@ pub async fn chat_completions(
         Ok(on) => on,
         Err(message) => return invalid_request(message),
     };
+    let served = super::attach::named(&state, req.model.as_ref().and_then(|m| m.as_str()));
+    if let Some(served) = served
+        && let Err(refused) = served
+            .attach_to_chat(&state.engine.tokenizer, &mut req.messages)
+            .await
+    {
+        return source_unavailable(&refused);
+    }
     let options = || RenderOptions {
         reasoning,
         suffix: prefix.as_deref(),
@@ -1629,7 +1675,7 @@ pub async fn chat_completions(
         state.engine.tokenizer.stop_token_ids()
     };
     let created = unix_now();
-    let model = state.model_label.clone();
+    let model = served.map_or_else(|| state.model_label.clone(), |v| v.model.name.clone());
     let mut stop = StopRules {
         strings: StopField::strings(req.stop),
         infill: None,
@@ -2273,6 +2319,8 @@ pub(crate) fn sampling_for(role: crate::config::Role, req: RequestSampling) -> S
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletionsRequest {
+    #[serde(default)]
+    model: Option<serde_json::Value>,
     prompt: String,
     #[serde(default)]
     max_tokens: Option<usize>,
@@ -2341,6 +2389,9 @@ pub async fn completions(
     let role = request_role(&state, &headers);
     if let Some(rejection) = super::audio::reject_text_endpoint(&state, "/v1/completions") {
         return rejection;
+    }
+    if let Some(why) = super::attach::refusal(&state, req.model.as_ref(), "/v1/completions") {
+        return invalid_request(why);
     }
     if !state.engine.role.allows_generation() {
         return (

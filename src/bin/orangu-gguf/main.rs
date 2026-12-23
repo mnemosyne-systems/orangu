@@ -88,6 +88,7 @@ mod stages;
 mod state;
 mod train;
 mod vector;
+mod virtual_model;
 mod vocab;
 mod wikipedia;
 mod windows;
@@ -134,6 +135,7 @@ Options:
        --split-max-tensors <N> Write the model as shards of at most N tensors each
        --keep-split            Write a shard set as the source set is cut
        --merge <FILE>          Join a shard set, named by its first shard, into one file
+       --virtual <MANIFEST>    Write the virtual model this JSON manifest describes to -o
        --set <KEY=TYPE:VALUE>  Set a metadata key, in place when no format is given (repeatable)
        --delete <KEY>          Delete a metadata key, in place when no format is given (repeatable)
        --override-kv <KEY=TYPE:VALUE>
@@ -275,6 +277,10 @@ struct Args {
     /// Join a shard set, named by its first shard, into one file.
     #[arg(long, value_name = "FILE")]
     merge: Option<PathBuf>,
+
+    /// Write the virtual model this JSON manifest describes to `-o`.
+    #[arg(long = "virtual", value_name = "MANIFEST", requires = "output", conflicts_with_all = ["manifest", "model"])]
+    virtual_model: Option<PathBuf>,
 
     /// Set a metadata key, in place when no format is given (repeatable).
     #[arg(long, value_name = "KEY=TYPE:VALUE")]
@@ -440,6 +446,9 @@ fn main() -> Result<()> {
     }
     if let Some(path) = &args.dump {
         return inspect::dump(&listed(path)?);
+    }
+    if let Some(manifest) = &args.virtual_model {
+        return virtual_model::write(manifest, args.output.as_deref());
     }
     if let Some(path) = &args.hash {
         return inspect::hash(&listed(path)?);
@@ -792,7 +801,7 @@ fn finish_checkpoint(written: &Path, layout: &Layout) -> Result<()> {
 
 /// A model file named by path, or by the name or NR `orangu-server list`
 /// shows for it in the configured models directory.
-fn listed(model: &Path) -> Result<PathBuf> {
+pub(crate) fn listed(model: &Path) -> Result<PathBuf> {
     if model.is_file() {
         return Ok(model.to_path_buf());
     }

@@ -25,8 +25,10 @@ pub(crate) use tables::truncate_context;
 pub use tables::{PdfTable, PdfTableCell};
 
 pub use extract::{
-    ExtractedPdf, PageSource, PdfPageText, PdfReadOptions, extract_document, extract_upload,
+    ExtractedPdf, PageSource, PdfPageText, PdfReadOptions, WholePdf, extract_document,
+    extract_upload, extract_whole,
 };
+pub use ocr::installed as ocr_installed;
 
 use anyhow::{Context, Result, anyhow, bail};
 use printpdf::{

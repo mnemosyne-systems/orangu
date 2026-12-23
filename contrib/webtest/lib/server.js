@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeVirtual } from "./model.js";
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -21,13 +22,14 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class Server {
   // `web` and `sections` are lines of the configuration file; `models` names
-  // the copies of the test model its models directory holds.
-  static async start({ web = [], sections = [], models = ["webtest.gguf"] } = {}) {
+  // the copies of the test model its models directory holds; `documents` maps
+  // file names to texts, which a virtual model called handbook reads.
+  static async start({ web = [], sections = [], models = ["webtest.gguf"], documents = null } = {}) {
     // Another program can take a port between finding it free and using it.
     for (let attempt = 1; ; attempt++) {
       const server = new Server();
       try {
-        await server.#start({ web, sections, models });
+        await server.#start({ web, sections, models, documents });
         return server;
       } catch (err) {
         await server.stop();
@@ -36,13 +38,20 @@ export class Server {
     }
   }
 
-  async #start({ web, sections, models }) {
+  async #start({ web, sections, models, documents }) {
     this.home = mkdtempSync(join(tmpdir(), "orangu-webtest-"));
     this.models = join(this.home, "models");
     this.config = join(this.home, "orangu-server.conf");
     mkdirSync(this.models);
     for (const name of models) {
       copyFileSync(join(process.env.ORANGU_WEBTEST_MODELS, "webtest.gguf"), join(this.models, name));
+    }
+    if (documents) {
+      this.documents = join(this.home, "documents");
+      mkdirSync(this.documents);
+      for (const [name, text] of Object.entries(documents)) writeFileSync(join(this.documents, name), text);
+      writeVirtual(join(this.models, "handbook.gguf"), "handbook", models[0]);
+      sections = [...sections, "[virtual:directory:handbook]", "model = handbook.gguf", `path = ${this.documents}`];
     }
     const [api, port] = [await freePort(), await freePort()];
     this.port = port;

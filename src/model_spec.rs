@@ -1979,6 +1979,10 @@ pub struct ModelSupport {
     /// than a model — `Some("qwen3tts")` for the speech codec and a voice
     /// pack. Never served on its own; the cell says what it belongs to.
     pub companion_of: Option<&'static str>,
+    /// The base model a virtual model names, for a file that is one
+    /// (`crate::virtual_model`): it is served beside its base, and is
+    /// nothing to load.
+    pub virtual_on: Option<String>,
 }
 
 impl ModelSupport {
@@ -2008,6 +2012,9 @@ impl ModelSupport {
     /// from ever disagreeing about the same file.
     pub fn cell(&self) -> String {
         let arch = self.architecture.as_deref().unwrap_or("unknown");
+        if let Some(base) = &self.virtual_on {
+            return format!("Virtual ({base})");
+        }
         if let Some(model) = self.companion_of {
             return format!("Companion ({model})");
         }
@@ -2033,6 +2040,7 @@ mod support_cell_tests {
             video: arch == "ltxv",
             audio: arch == "qwen3tts",
             companion_of: super::companion_of(arch),
+            virtual_on: None,
         }
     }
 
@@ -2049,6 +2057,17 @@ mod support_cell_tests {
             "No (llama, TQ1_0)"
         );
         assert_eq!(support("glm4moe", false, None).cell(), "No (glm4moe)");
+    }
+
+    /// A virtual model is listed with its base and offered nowhere as a
+    /// model to load.
+    #[test]
+    fn a_virtual_model_names_its_base_and_is_not_loadable() {
+        let mut virtual_model = support(crate::virtual_model::ARCHITECTURE, false, None);
+        virtual_model.virtual_on = Some("user/base:Q4_K_M".to_string());
+        assert_eq!(virtual_model.cell(), "Virtual (user/base:Q4_K_M)");
+        assert!(!virtual_model.selectable(super::Dimming::Unsupported));
+        assert!(!virtual_model.selectable(super::Dimming::TextModels));
     }
 
     /// A role picker offers a row only when it is both loadable and of the
@@ -3539,6 +3558,7 @@ mod tests {
             video: false,
             audio: false,
             companion_of: None,
+            virtual_on: None,
         }];
         let output = format_groups_with_last_used(
             &groups,

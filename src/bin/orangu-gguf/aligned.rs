@@ -169,6 +169,7 @@ fn give(buffer: Vec<Line>) {
 mod map {
     use std::ptr::NonNull;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     /// The smallest buffer mapped, and the alignment of every mapping: one
     /// huge page.
@@ -302,8 +303,16 @@ mod map {
         }
     }
 
-    /// The pooled mappings and their total size.
-    static FREE: Mutex<(Vec<Mapping>, usize)> = Mutex::new((Vec::new(), 0));
+    /// The pool of the process.
+    pub static FREE: Pool = Pool::new();
+
+    /// Freed mappings waiting to be used again.
+    pub struct Pool {
+        /// The mappings and their total size.
+        free: Mutex<(Vec<Mapping>, usize)>,
+        /// Whether freed mappings are kept: not while the machine is short.
+        pub keep: AtomicBool,
+    }
 
     /// `ORANGU_GGUF_MAPPED_POOL_MIB`, or half the machine's memory: a
     /// training step frees and maps again most of what it holds, and the
@@ -330,51 +339,57 @@ mod map {
         2 << 30
     }
 
-    /// The pooled mapping that fits `bytes` best, if one is no more than
-    /// twice as large.
-    pub fn take(bytes: usize) -> Option<Mapping> {
-        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        let best = free
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.bytes >= bytes && m.bytes <= 2 * bytes.max(BYTES))
-            .min_by_key(|(_, m)| m.bytes)
-            .map(|(at, _)| at)?;
-        let mapping = free.0.swap_remove(best);
-        free.1 -= mapping.bytes;
-        Some(mapping)
-    }
-
-    /// Whether freed mappings are kept: not while the machine is short.
-    pub static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-    /// Keeps `mapping` for another buffer, or unmaps it when the pool is
-    /// full or the machine is short of memory.
-    pub fn give(mapping: Mapping) {
-        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        if KEEP.load(std::sync::atomic::Ordering::Relaxed) && free.1 + mapping.bytes <= budget() {
-            free.1 += mapping.bytes;
-            free.0.push(mapping);
-        } else {
-            drop(free);
-            drop(mapping);
+    impl Pool {
+        pub const fn new() -> Pool {
+            Pool {
+                free: Mutex::new((Vec::new(), 0)),
+                keep: AtomicBool::new(true),
+            }
         }
-    }
 
-    /// Unmaps every pooled mapping.
-    pub fn empty() {
-        let pooled = {
-            let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-            free.1 = 0;
-            std::mem::take(&mut free.0)
-        };
-        drop(pooled);
-    }
+        /// The pooled mapping that fits `bytes` best, if one is no more than
+        /// twice as large.
+        pub fn take(&self, bytes: usize) -> Option<Mapping> {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            let best = free
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.bytes >= bytes && m.bytes <= 2 * bytes.max(BYTES))
+                .min_by_key(|(_, m)| m.bytes)
+                .map(|(at, _)| at)?;
+            let mapping = free.0.swap_remove(best);
+            free.1 -= mapping.bytes;
+            Some(mapping)
+        }
 
-    #[cfg(test)]
-    pub fn held() -> usize {
-        FREE.lock().unwrap_or_else(|e| e.into_inner()).1
+        /// Keeps `mapping` for another buffer, or unmaps it when the pool is
+        /// full or the machine is short of memory.
+        pub fn give(&self, mapping: Mapping) {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            if self.keep.load(Relaxed) && free.1 + mapping.bytes <= budget() {
+                free.1 += mapping.bytes;
+                free.0.push(mapping);
+            } else {
+                drop(free);
+                drop(mapping);
+            }
+        }
+
+        /// Unmaps every pooled mapping.
+        pub fn empty(&self) {
+            let pooled = {
+                let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+                free.1 = 0;
+                std::mem::take(&mut free.0)
+            };
+            drop(pooled);
+        }
+
+        #[cfg(test)]
+        pub fn held(&self) -> usize {
+            self.free.lock().unwrap_or_else(|e| e.into_inner()).1
+        }
     }
 
     #[cfg(test)]
@@ -512,21 +527,7 @@ impl Aligned {
         let lines = len.div_ceil(Line::FLOATS);
         #[cfg(unix)]
         if lines * size_of::<Line>() >= map::BYTES {
-            let bytes = lines * size_of::<Line>();
-            let (mapping, fresh) = match map::take(bytes) {
-                Some(mapping) => (mapping, false),
-                None => (map::Mapping::new(bytes), true),
-            };
-            let ptr = mapping.ptr.cast();
-            let mut out = Aligned {
-                ptr,
-                len,
-                store: Store::Mapped(mapping),
-            };
-            if zero && !fresh {
-                fill_zero(&mut out);
-            }
-            return out;
+            return Aligned::mapped(&map::FREE, len, zero);
         }
         let mut buffer = take(lines).unwrap_or_else(|| Vec::with_capacity(lines));
         if zero || buffer.len() < lines {
@@ -555,6 +556,25 @@ impl Aligned {
         }
     }
 
+    // A buffer of `len` floats from `pool`, or a mapping of its own.
+    #[cfg(unix)]
+    fn mapped(pool: &map::Pool, len: usize, zero: bool) -> Self {
+        let bytes = len.div_ceil(Line::FLOATS) * size_of::<Line>();
+        let (mapping, fresh) = match pool.take(bytes) {
+            Some(mapping) => (mapping, false),
+            None => (map::Mapping::new(bytes), true),
+        };
+        let mut out = Aligned {
+            ptr: mapping.ptr.cast(),
+            len,
+            store: Store::Mapped(mapping),
+        };
+        if zero && !fresh {
+            fill_zero(&mut out);
+        }
+        out
+    }
+
     // Copies an existing buffer into an aligned one.
     pub fn from_slice(values: &[f32]) -> Self {
         let mut out = Aligned::to_overwrite(values.len());
@@ -566,15 +586,15 @@ impl Aligned {
 /// Gives the memory of freed buffers kept for reuse back to the machine.
 pub fn give_back_pooled() {
     #[cfg(unix)]
-    map::empty();
+    map::FREE.empty();
 }
 
 /// Whether freed buffers of the mapped pool's size are kept for reuse;
 /// stopping gives back what the pool holds.
 pub fn keep_freed(keep: bool) {
     #[cfg(unix)]
-    if map::KEEP.swap(keep, Relaxed) && !keep {
-        map::empty();
+    if map::FREE.keep.swap(keep, Relaxed) && !keep {
+        map::FREE.empty();
     }
     #[cfg(not(unix))]
     let _ = keep;
@@ -667,7 +687,7 @@ impl Drop for Aligned {
         match std::mem::replace(&mut self.store, Store::Lines(Vec::new())) {
             Store::Lines(buffer) => give(buffer),
             #[cfg(unix)]
-            Store::Mapped(mapping) => map::give(mapping),
+            Store::Mapped(mapping) => map::FREE.give(mapping),
             #[cfg(unix)]
             Store::File(mapping) => drop(mapping),
         }
@@ -814,7 +834,7 @@ mod tests {
                 });
             }
             ready.wait();
-            let held = map::held();
+            let held = map::FREE.held();
             assert!(held <= budget, "the pool holds {held} bytes");
             done.wait();
         });
@@ -825,16 +845,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_recycled_mapping_comes_back_zeroed_on_any_thread() {
-        // A size no other test asks for, so the pool's answer is this one.
+        // A pool of its own: other tests fill and use up the process's.
+        let pool = map::Pool::new();
         let len = (37 << 20) / size_of::<f32>() + 5;
-        let first = std::thread::spawn(move || {
-            let mut first = Aligned::zeros(len);
-            first.fill(7.0);
-            first.as_ptr() as usize
-        })
-        .join()
-        .unwrap();
-        let second = Aligned::zeros(len);
+        let first = std::thread::scope(|scope| {
+            let freed = scope.spawn(|| {
+                let mut first = Aligned::mapped(&pool, len, true);
+                first.fill(7.0);
+                let start = first.as_ptr() as usize;
+                let store = std::mem::replace(&mut first.store, Store::Lines(Vec::new()));
+                let Store::Mapped(mapping) = store else {
+                    panic!("a buffer of this size is a mapping");
+                };
+                pool.give(mapping);
+                start
+            });
+            freed.join().unwrap()
+        });
+        assert!(pool.held() > 0, "not kept");
+        let second = Aligned::mapped(&pool, len, true);
+        assert_eq!(pool.held(), 0);
         assert_eq!(second.as_ptr() as usize, first, "not recycled");
         assert!(second.iter().all(|&v| v == 0.0), "kept its old contents");
         assert_eq!(second.as_ptr() as usize % (2 << 20), 0, "huge-page aligned");

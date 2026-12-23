@@ -152,6 +152,9 @@ pub struct AnswerStats {
 /// each unset value takes the server's default.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct ChatSettings {
+    /// The virtual model that answers, by name; none is the served model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1081,6 +1084,7 @@ mod tests {
         with_temp_home(|| {
             let mut session = create_session().unwrap();
             let settings = ChatSettings {
+                model: "handbook".into(),
                 system_prompt: "Answer in French.".into(),
                 temperature: Some(0.2),
                 max_tokens: Some(512),
