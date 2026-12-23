@@ -191,36 +191,66 @@ pub fn strip_command_prefix(command: &str) -> &str {
 /// return `None`.
 fn strip_env_assignment(s: &str) -> Option<&str> {
     // Key: starts with [A-Za-z_], followed by [A-Za-z0-9_]*
+    let first = *s.as_bytes().first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+
     let key_len = s
         .bytes()
         .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_')
         .count();
-
-    if key_len == 0 {
-        return None;
-    }
 
     let after_key = &s[key_len..];
     if !after_key.starts_with('=') {
         return None;
     }
 
-    // Value extends until the next whitespace.
+    // Value extends until the next whitespace outside quotes.
     let value_start = key_len + 1; // skip the '='
-    let value_len = s[value_start..]
-        .bytes()
-        .take_while(|b| !b.is_ascii_whitespace())
-        .count();
+    let bytes = s.as_bytes();
+    let mut idx = value_start;
+    let mut quote: Option<u8> = None;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match quote {
+            Some(q) => {
+                if b == b'\\' && q == b'"' && idx + 1 < bytes.len() {
+                    idx += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                    continue;
+                }
+                if b.is_ascii_whitespace() {
+                    break;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                }
+            }
+        }
+        idx += 1;
+    }
 
-    Some(&s[value_start + value_len..])
+    Some(&s[idx..])
 }
 
 /// Strip a single well-known runner prefix from `s`, returning the remainder.
 /// Returns `s` unchanged if no runner was recognised.
 fn strip_runner_prefix(s: &str) -> &str {
     // `watch` may be followed by flags such as `-n1` or `-n 1` before the
-    // real command.
-    if let Some(rest) = s.strip_prefix("watch") {
+    // real command, but must end on a word boundary so commands like
+    // `watchman` are not stripped.
+    if let Some(rest) = s.strip_prefix("watch")
+        && (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()))
+    {
         let rest = rest.trim_start();
         // Consume optional flag groups like `-n1` or `-n 1`.
         let rest = if let Some(r) = rest.strip_prefix("-n") {
@@ -1133,6 +1163,27 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n
     #[test]
     fn strip_prefix_watch() {
         assert_eq!(strip_command_prefix("watch -n1 cargo check"), "cargo check");
+        assert_eq!(
+            strip_command_prefix("watchman watch-project ."),
+            "watchman watch-project ."
+        );
+    }
+
+    #[test]
+    fn strip_prefix_quoted_and_invalid_env_var() {
+        assert_eq!(
+            strip_command_prefix(r#"RUSTFLAGS="-C target-cpu=native" cargo test"#),
+            "cargo test"
+        );
+        assert_eq!(
+            strip_command_prefix(r#"FILTER=foo\"bar git diff"#),
+            "git diff"
+        );
+        assert_eq!(
+            strip_command_prefix(r"FILTER=foo\'bar git diff"),
+            "git diff"
+        );
+        assert_eq!(strip_command_prefix("1=2 cargo test"), "1=2 cargo test");
     }
 
     #[test]
