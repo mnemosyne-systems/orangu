@@ -141,7 +141,7 @@ impl ExpertStoreStats {
     /// were — never `0.0`, which would read as "never hit".
     pub fn hit_rate(&self) -> Option<f64> {
         let measured = self.hits + self.misses;
-        (measured > 0).then(|| self.hits as f64 / measured as f64)
+        (measured > 0).then_some(self.hits as f64 / measured as f64)
     }
 
     pub fn to_json(self) -> serde_json::Value {

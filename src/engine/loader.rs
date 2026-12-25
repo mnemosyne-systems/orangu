@@ -2110,7 +2110,7 @@ impl LoadedModel {
             resident += super::page_cache::resident_bytes_of(bytes)?;
             total += loc.len as u64;
         }
-        (total > 0).then(|| resident as f64 / total as f64)
+        (total > 0).then_some(resident as f64 / total as f64)
     }
 
     /// Reads the tensors `keep` names into the page cache, in file order,

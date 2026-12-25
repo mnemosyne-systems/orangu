@@ -2745,7 +2745,7 @@ fn conditioning(path: &Path, name: &str) -> Option<f32> {
     let mean = w.iter().sum::<f32>() / w.len() as f32;
     let variance = w.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / w.len() as f32;
     let sigma = variance.sqrt();
-    (sigma > 0.0).then(|| (hi - lo) / 255.0 / sigma)
+    (sigma > 0.0).then_some((hi - lo) / 255.0 / sigma)
 }
 
 /// How far off `f32` a block may come back and still be worth running on

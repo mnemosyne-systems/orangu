@@ -837,7 +837,7 @@ fn refit_1bit(
             sumq2 += w * q * q;
         }
     }
-    (sumqx > 0.0 && sumq2 > 0.0).then(|| sumqx / sumq2)
+    (sumqx > 0.0 && sumq2 > 0.0).then_some(sumqx / sumq2)
 }
 
 /// Each value's column importance times its size against the block's

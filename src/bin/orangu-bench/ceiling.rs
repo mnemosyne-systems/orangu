@@ -78,7 +78,7 @@ pub fn host_read_gib_s() -> Option<f64> {
             std::hint::black_box(sum);
             best = best.min(start.elapsed().as_secs_f64());
         }
-        (best > 0.0 && best.is_finite()).then(|| PROBE_BYTES as f64 / best / (1u64 << 30) as f64)
+        (best > 0.0 && best.is_finite()).then_some(PROBE_BYTES as f64 / best / (1u64 << 30) as f64)
     })
 }
 

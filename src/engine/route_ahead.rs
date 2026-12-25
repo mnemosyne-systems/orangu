@@ -178,7 +178,7 @@ impl RouteAheadStats {
     /// `None` when nothing was predicted — never `0.0`, which would read as
     /// "predicted everything wrong" rather than "did not predict".
     pub fn accuracy(&self) -> Option<f64> {
-        (self.selections > 0).then(|| self.matched as f64 / self.selections as f64)
+        (self.selections > 0).then_some(self.matched as f64 / self.selections as f64)
     }
 
     /// Of the first `k` predictions per position, the share that were
@@ -188,7 +188,7 @@ impl RouteAheadStats {
         let k = k.min(RANKS);
         let issued: u64 = self.issued_by_rank[..k].iter().sum();
         let used: u64 = self.used_by_rank[..k].iter().sum();
-        (issued > 0).then(|| used as f64 / issued as f64)
+        (issued > 0).then_some(used as f64 / issued as f64)
     }
 
     pub fn to_json(self) -> serde_json::Value {

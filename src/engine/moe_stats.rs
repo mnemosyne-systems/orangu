@@ -266,7 +266,7 @@ impl MoeStats {
     /// own redundancy, which no implementation changes, is
     /// [`Self::selection_ratio`].
     pub fn union_ratio(&self) -> Option<f64> {
-        (self.bytes_unique > 0).then(|| self.bytes_dequantized as f64 / self.bytes_unique as f64)
+        (self.bytes_unique > 0).then_some(self.bytes_dequantized as f64 / self.bytes_unique as f64)
     }
 
     /// `visits / distinct` — how many times the average expert was *selected*
@@ -274,20 +274,20 @@ impl MoeStats {
     /// so it is the ceiling on what grouping by expert can save, and it does
     /// not move when an implementation reaches that ceiling.
     pub fn selection_ratio(&self) -> Option<f64> {
-        (self.distinct > 0).then(|| self.visits as f64 / self.distinct as f64)
+        (self.distinct > 0).then_some(self.visits as f64 / self.distinct as f64)
     }
 
     /// Experts routed per position per MoE layer — `expert_used_count` when
     /// every position routes a full selection.
     pub fn experts_per_token(&self) -> Option<f64> {
-        (self.token_slots > 0).then(|| self.visits as f64 / self.token_slots as f64)
+        (self.token_slots > 0).then_some(self.visits as f64 / self.token_slots as f64)
     }
 
     /// Distinct experts touched by the average layer call. On a decode step
     /// this is at most `expert_used_count`; during prefill it grows with the
     /// batch until it saturates at `expert_count`.
     pub fn distinct_per_layer_call(&self) -> Option<f64> {
-        (self.layer_calls > 0).then(|| self.distinct as f64 / self.layer_calls as f64)
+        (self.layer_calls > 0).then_some(self.distinct as f64 / self.layer_calls as f64)
     }
 
     pub fn to_json(self) -> serde_json::Value {
