@@ -72,7 +72,7 @@ impl Pace {
         self.seconds += seconds;
     }
     fn rate(&self) -> Option<f64> {
-        (self.seconds > 0.0).then(|| self.elements / self.seconds)
+        (self.seconds > 0.0).then_some(self.elements / self.seconds)
     }
 }
 

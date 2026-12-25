@@ -321,160 +321,6 @@ fn split_key(name: &str) -> Option<(&str, &'static str)> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keys_split_into_the_linear_and_the_half() {
-        assert_eq!(
-            split_key("transformer_blocks.7.attn.to_q.lora_down.weight"),
-            Some(("transformer_blocks.7.attn.to_q", "down"))
-        );
-        assert_eq!(
-            split_key("transformer.transformer_blocks.0.img_mlp.net.2.lora_B.weight"),
-            Some(("transformer.transformer_blocks.0.img_mlp.net.2", "up"))
-        );
-        assert_eq!(split_key("transformer_blocks.7.attn.to_q.alpha"), None);
-    }
-
-    /// A rank-2 adapter on a 3→2 linear, applied by hand: `y += (alpha /
-    /// rank) · (x · Aᵀ) · Bᵀ`.
-    #[test]
-    fn a_pair_adds_the_scaled_low_rank_product() {
-        let down = QuantMatrix::from_f32_rows(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 3, 2);
-        let up = QuantMatrix::from_f32_rows(vec![1.0, 2.0, 3.0, 4.0], 2, 2);
-        let pair = LoraPair {
-            down,
-            up,
-            rank: 2,
-            scale: 0.5,
-        };
-        let x = [1.0f32, 2.0, 3.0];
-        let mut out = [10.0f32, 20.0];
-        pair.apply(&crate::engine::backend::CpuBackend, &x, 1, &mut out);
-        // h = [1, 2]; delta = [1*1 + 2*2, 1*3 + 2*4] = [5, 11]; scaled by 0.5.
-        assert!(
-            (out[0] - 12.5).abs() < 1e-5 && (out[1] - 25.5).abs() < 1e-5,
-            "{out:?}"
-        );
-    }
-
-    /// A merged matrix answers as the base matrix plus the adapter, within
-    /// the weight type's own rounding — here `Q6_K`, six bits, whose error
-    /// is small enough to check against a few percent of the largest
-    /// output. (`Q4_K` merges the same way; its rounding is the picture's
-    /// to judge.)
-    #[test]
-    fn merging_matches_applying_within_the_weights_rounding() {
-        use crate::engine::backend::CpuBackend;
-        use crate::engine::loader::test_quant_matrix;
-        use crate::engine::quant::GGML_TYPE_Q6_K;
-        let (in_dim, out_dim, rank, n) = (256usize, 8usize, 4usize, 3usize);
-        let value = |i: usize| ((i * 7 % 13) as f32 - 6.0) * 0.05;
-        let base: Vec<f32> = (0..out_dim * in_dim).map(value).collect();
-        let bytes = crate::quantize::encode(GGML_TYPE_Q6_K, &base, in_dim);
-        let w = test_quant_matrix(&bytes, GGML_TYPE_Q6_K, in_dim, out_dim);
-        let pair = LoraPair {
-            down: QuantMatrix::from_f32_rows(
-                (0..rank * in_dim).map(|i| value(i + 5) * 0.2).collect(),
-                in_dim,
-                rank,
-            ),
-            up: QuantMatrix::from_f32_rows(
-                (0..out_dim * rank).map(|i| value(i + 9) * 0.2).collect(),
-                rank,
-                out_dim,
-            ),
-            rank,
-            scale: 1.5,
-        };
-        let merged = pair.merge_into(&w, "test").unwrap();
-        let x: Vec<f32> = (0..n * in_dim).map(|i| value(i + 2)).collect();
-        let mut want = CpuBackend.matmul_dequant(&x, n, &w);
-        pair.apply(&CpuBackend, &x, n, &mut want);
-        let got = CpuBackend.matmul_dequant(&x, n, &merged);
-        let scale = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        for (i, (g, e)) in got.iter().zip(&want).enumerate() {
-            assert!((g - e).abs() <= 0.03 * scale, "at {i}: {g} vs {e}");
-        }
-    }
-
-    /// A merged matrix written to the cache comes back byte-identical
-    /// through a mapping, keyed by both files' identities: the same pair
-    /// hits, a changed adapter misses.
-    #[test]
-    fn the_merged_cache_round_trips_and_keys_on_both_files() {
-        use crate::engine::loader::test_quant_matrix;
-        use crate::engine::quant::GGML_TYPE_Q6_K;
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("model.gguf");
-        let lora = dir.path().join("lora.safetensors");
-        std::fs::write(&model, b"model").unwrap();
-        std::fs::write(&lora, b"lora").unwrap();
-        let (in_dim, out_dim) = (256usize, 3usize);
-        let values: Vec<f32> = (0..in_dim * out_dim)
-            .map(|i| (i % 7) as f32 * 0.1)
-            .collect();
-        let bytes = crate::quantize::encode(GGML_TYPE_Q6_K, &values, in_dim);
-        let w = test_quant_matrix(&bytes, GGML_TYPE_Q6_K, in_dim, out_dim);
-        let merged = QuantMatrix::from_encoded_rows(
-            bytes.clone(),
-            GGML_TYPE_Q6_K,
-            in_dim,
-            out_dim,
-            Some(&w),
-        );
-
-        let mut cache = MergedCache::open(dir.path(), &model, &lora);
-        assert!(!cache.is_hit());
-        cache.put("blk.to_q", &merged);
-        assert!(cache.flush().unwrap() > 0);
-
-        let again = MergedCache::open(dir.path(), &model, &lora);
-        assert!(again.is_hit());
-        let back = again.get("blk.to_q", &w).expect("cached");
-        assert_eq!(back.raw_bytes(), merged.raw_bytes());
-        assert!(again.get("blk.to_k", &w).is_none());
-
-        std::fs::write(&lora, b"another lora").unwrap();
-        assert!(!MergedCache::open(dir.path(), &model, &lora).is_hit());
-    }
-
-    /// The token-blocked CPU path is the two-matmul form to `f32` rounding,
-    /// at a rank and width that are multiples of the tile and a token count
-    /// that leaves a short last block.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn the_blocked_cpu_path_matches_the_two_matmuls() {
-        let (in_dim, rank, out_dim, n) = (24usize, 8usize, 12usize, 53usize);
-        let value = |i: usize| ((i * 7 % 13) as f32 - 6.0) * 0.05;
-        let pair = LoraPair {
-            down: QuantMatrix::from_f32_rows((0..rank * in_dim).map(value).collect(), in_dim, rank),
-            up: QuantMatrix::from_f32_rows(
-                (0..out_dim * rank).map(|i| value(i + 3)).collect(),
-                rank,
-                out_dim,
-            ),
-            rank,
-            scale: 0.75,
-        };
-        let x: Vec<f32> = (0..n * in_dim).map(|i| value(i + 11)).collect();
-        let mut fast = vec![1.0f32; n * out_dim];
-        pair.apply_cpu(&x, n, &mut fast);
-        let backend = crate::engine::backend::CpuBackend;
-        let h = backend.matmul(&x, n, &pair.down);
-        let delta = backend.matmul(&h, n, &pair.up);
-        for (i, (f, d)) in fast.iter().zip(&delta).enumerate() {
-            let want = 1.0 + pair.scale * d;
-            assert!(
-                (f - want).abs() <= 1e-5 * want.abs().max(1.0),
-                "at {i}: {f} vs {want}"
-            );
-        }
-    }
-}
-
 /// The merged tensors of one (model, adapter) pair kept on disk, so the
 /// merge is paid once rather than at every start.
 ///
@@ -668,4 +514,158 @@ fn file_identity(path: &Path) -> serde_json::Value {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_split_into_the_linear_and_the_half() {
+        assert_eq!(
+            split_key("transformer_blocks.7.attn.to_q.lora_down.weight"),
+            Some(("transformer_blocks.7.attn.to_q", "down"))
+        );
+        assert_eq!(
+            split_key("transformer.transformer_blocks.0.img_mlp.net.2.lora_B.weight"),
+            Some(("transformer.transformer_blocks.0.img_mlp.net.2", "up"))
+        );
+        assert_eq!(split_key("transformer_blocks.7.attn.to_q.alpha"), None);
+    }
+
+    /// A rank-2 adapter on a 3→2 linear, applied by hand: `y += (alpha /
+    /// rank) · (x · Aᵀ) · Bᵀ`.
+    #[test]
+    fn a_pair_adds_the_scaled_low_rank_product() {
+        let down = QuantMatrix::from_f32_rows(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 3, 2);
+        let up = QuantMatrix::from_f32_rows(vec![1.0, 2.0, 3.0, 4.0], 2, 2);
+        let pair = LoraPair {
+            down,
+            up,
+            rank: 2,
+            scale: 0.5,
+        };
+        let x = [1.0f32, 2.0, 3.0];
+        let mut out = [10.0f32, 20.0];
+        pair.apply(&crate::engine::backend::CpuBackend, &x, 1, &mut out);
+        // h = [1, 2]; delta = [1*1 + 2*2, 1*3 + 2*4] = [5, 11]; scaled by 0.5.
+        assert!(
+            (out[0] - 12.5).abs() < 1e-5 && (out[1] - 25.5).abs() < 1e-5,
+            "{out:?}"
+        );
+    }
+
+    /// A merged matrix answers as the base matrix plus the adapter, within
+    /// the weight type's own rounding — here `Q6_K`, six bits, whose error
+    /// is small enough to check against a few percent of the largest
+    /// output. (`Q4_K` merges the same way; its rounding is the picture's
+    /// to judge.)
+    #[test]
+    fn merging_matches_applying_within_the_weights_rounding() {
+        use crate::engine::backend::CpuBackend;
+        use crate::engine::loader::test_quant_matrix;
+        use crate::engine::quant::GGML_TYPE_Q6_K;
+        let (in_dim, out_dim, rank, n) = (256usize, 8usize, 4usize, 3usize);
+        let value = |i: usize| ((i * 7 % 13) as f32 - 6.0) * 0.05;
+        let base: Vec<f32> = (0..out_dim * in_dim).map(value).collect();
+        let bytes = crate::quantize::encode(GGML_TYPE_Q6_K, &base, in_dim);
+        let w = test_quant_matrix(&bytes, GGML_TYPE_Q6_K, in_dim, out_dim);
+        let pair = LoraPair {
+            down: QuantMatrix::from_f32_rows(
+                (0..rank * in_dim).map(|i| value(i + 5) * 0.2).collect(),
+                in_dim,
+                rank,
+            ),
+            up: QuantMatrix::from_f32_rows(
+                (0..out_dim * rank).map(|i| value(i + 9) * 0.2).collect(),
+                rank,
+                out_dim,
+            ),
+            rank,
+            scale: 1.5,
+        };
+        let merged = pair.merge_into(&w, "test").unwrap();
+        let x: Vec<f32> = (0..n * in_dim).map(|i| value(i + 2)).collect();
+        let mut want = CpuBackend.matmul_dequant(&x, n, &w);
+        pair.apply(&CpuBackend, &x, n, &mut want);
+        let got = CpuBackend.matmul_dequant(&x, n, &merged);
+        let scale = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        for (i, (g, e)) in got.iter().zip(&want).enumerate() {
+            assert!((g - e).abs() <= 0.03 * scale, "at {i}: {g} vs {e}");
+        }
+    }
+
+    /// A merged matrix written to the cache comes back byte-identical
+    /// through a mapping, keyed by both files' identities: the same pair
+    /// hits, a changed adapter misses.
+    #[test]
+    fn the_merged_cache_round_trips_and_keys_on_both_files() {
+        use crate::engine::loader::test_quant_matrix;
+        use crate::engine::quant::GGML_TYPE_Q6_K;
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.gguf");
+        let lora = dir.path().join("lora.safetensors");
+        std::fs::write(&model, b"model").unwrap();
+        std::fs::write(&lora, b"lora").unwrap();
+        let (in_dim, out_dim) = (256usize, 3usize);
+        let values: Vec<f32> = (0..in_dim * out_dim)
+            .map(|i| (i % 7) as f32 * 0.1)
+            .collect();
+        let bytes = crate::quantize::encode(GGML_TYPE_Q6_K, &values, in_dim);
+        let w = test_quant_matrix(&bytes, GGML_TYPE_Q6_K, in_dim, out_dim);
+        let merged = QuantMatrix::from_encoded_rows(
+            bytes.clone(),
+            GGML_TYPE_Q6_K,
+            in_dim,
+            out_dim,
+            Some(&w),
+        );
+
+        let mut cache = MergedCache::open(dir.path(), &model, &lora);
+        assert!(!cache.is_hit());
+        cache.put("blk.to_q", &merged);
+        assert!(cache.flush().unwrap() > 0);
+
+        let again = MergedCache::open(dir.path(), &model, &lora);
+        assert!(again.is_hit());
+        let back = again.get("blk.to_q", &w).expect("cached");
+        assert_eq!(back.raw_bytes(), merged.raw_bytes());
+        assert!(again.get("blk.to_k", &w).is_none());
+
+        std::fs::write(&lora, b"another lora").unwrap();
+        assert!(!MergedCache::open(dir.path(), &model, &lora).is_hit());
+    }
+
+    /// The token-blocked CPU path is the two-matmul form to `f32` rounding,
+    /// at a rank and width that are multiples of the tile and a token count
+    /// that leaves a short last block.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_blocked_cpu_path_matches_the_two_matmuls() {
+        let (in_dim, rank, out_dim, n) = (24usize, 8usize, 12usize, 53usize);
+        let value = |i: usize| ((i * 7 % 13) as f32 - 6.0) * 0.05;
+        let pair = LoraPair {
+            down: QuantMatrix::from_f32_rows((0..rank * in_dim).map(value).collect(), in_dim, rank),
+            up: QuantMatrix::from_f32_rows(
+                (0..out_dim * rank).map(|i| value(i + 3)).collect(),
+                rank,
+                out_dim,
+            ),
+            rank,
+            scale: 0.75,
+        };
+        let x: Vec<f32> = (0..n * in_dim).map(|i| value(i + 11)).collect();
+        let mut fast = vec![1.0f32; n * out_dim];
+        pair.apply_cpu(&x, n, &mut fast);
+        let backend = crate::engine::backend::CpuBackend;
+        let h = backend.matmul(&x, n, &pair.down);
+        let delta = backend.matmul(&h, n, &pair.up);
+        for (i, (f, d)) in fast.iter().zip(&delta).enumerate() {
+            let want = 1.0 + pair.scale * d;
+            assert!(
+                (f - want).abs() <= 1e-5 * want.abs().max(1.0),
+                "at {i}: {f} vs {want}"
+            );
+        }
+    }
 }

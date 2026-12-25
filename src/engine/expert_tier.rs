@@ -120,7 +120,7 @@ impl ExpertTierPlan {
     /// The number the decision actually turns on. `None` when nothing was
     /// routed at all, which is not zero coverage — it is no evidence.
     pub fn coverage(&self) -> Option<f64> {
-        (self.total_heat > 0).then(|| self.resident_heat as f64 / self.total_heat as f64)
+        (self.total_heat > 0).then_some(self.resident_heat as f64 / self.total_heat as f64)
     }
 
     pub fn resident_bytes(&self) -> u64 {

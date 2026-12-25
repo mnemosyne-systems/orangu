@@ -262,127 +262,6 @@ fn parse_workspace_entries(contents: &str) -> Vec<(PathBuf, Option<String>)> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_workspace_entries_writes_two_fields_with_trailing_newline() {
-        let entries = vec![
-            (PathBuf::from("/home/user/project"), "uuid-1".to_string()),
-            (PathBuf::from("/home/user/other"), "uuid-2".to_string()),
-        ];
-        let body = format_workspace_entries(&entries);
-        assert_eq!(
-            body,
-            "/home/user/project\tuuid-1\n/home/user/other\tuuid-2\n"
-        );
-    }
-
-    #[test]
-    fn format_workspace_entries_empty_produces_empty_string() {
-        assert_eq!(format_workspace_entries(&[]), "");
-    }
-
-    #[test]
-    fn parse_workspace_entries_reads_two_field_format() {
-        let body = "/home/user/project\tuuid-1\n/home/user/other\tuuid-2\n";
-        let entries = parse_workspace_entries(body);
-        assert_eq!(
-            entries,
-            [
-                (
-                    PathBuf::from("/home/user/project"),
-                    Some("uuid-1".to_string())
-                ),
-                (
-                    PathBuf::from("/home/user/other"),
-                    Some("uuid-2".to_string())
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_workspace_entries_accepts_old_path_only_format() {
-        let body = "/a\n/b\n";
-        let entries = parse_workspace_entries(body);
-        assert_eq!(
-            entries,
-            [(PathBuf::from("/a"), None), (PathBuf::from("/b"), None),]
-        );
-    }
-
-    #[test]
-    fn parse_workspace_entries_skips_blank_lines() {
-        let body = "/a\tuuid-1\n\n  \n/b\tuuid-2\n";
-        let entries = parse_workspace_entries(body);
-        assert_eq!(
-            entries,
-            [
-                (PathBuf::from("/a"), Some("uuid-1".to_string())),
-                (PathBuf::from("/b"), Some("uuid-2".to_string())),
-            ]
-        );
-    }
-
-    #[test]
-    fn update_session_metadata_branch_persists_and_load_session_branch_retrieves() {
-        use tempfile::tempdir;
-        let dir = tempdir().expect("temp dir");
-        let meta_path = dir.path().join("metadata");
-
-        // Write a minimal metadata file so update/load have something to work with.
-        let initial = SessionMetadata {
-            started_at: 1_000_000,
-            last_updated_at: 1_000_000,
-            workspace: "/some/workspace".to_string(),
-            branch: String::new(),
-        };
-        save_session_metadata(&meta_path, &initial).expect("save initial");
-
-        // A session ID that resolves to our temp directory does not exist in the
-        // standard location, so load_session_branch can only be tested via the
-        // lower-level update/load pair here.
-        update_session_metadata_branch(&meta_path, Some("feature/test-branch"))
-            .expect("update branch");
-
-        let loaded = load_session_metadata(&meta_path)
-            .expect("read ok")
-            .expect("metadata present");
-        assert_eq!(loaded.branch, "feature/test-branch");
-        // last_updated_at must have been bumped.
-        assert!(loaded.last_updated_at >= initial.last_updated_at);
-
-        // Setting branch to None leaves the existing value unchanged.
-        update_session_metadata_branch(&meta_path, None).expect("no-op update");
-        let after_noop = load_session_metadata(&meta_path)
-            .expect("read ok")
-            .expect("metadata present");
-        assert_eq!(after_noop.branch, "feature/test-branch");
-
-        // An empty string branch via Some("") should still write an empty branch.
-        update_session_metadata_branch(&meta_path, Some("")).expect("clear branch");
-        let after_clear = load_session_metadata(&meta_path)
-            .expect("read ok")
-            .expect("metadata present");
-        assert_eq!(after_clear.branch, "");
-    }
-
-    #[test]
-    fn format_and_parse_round_trip() {
-        let original = vec![
-            (PathBuf::from("/workspace/alpha"), "aaa-111".to_string()),
-            (PathBuf::from("/workspace/beta"), "bbb-222".to_string()),
-        ];
-        let serialized = format_workspace_entries(&original);
-        let parsed = parse_workspace_entries(&serialized);
-        let expected: Vec<(PathBuf, Option<String>)> =
-            original.into_iter().map(|(p, id)| (p, Some(id))).collect();
-        assert_eq!(parsed, expected);
-    }
-}
-
 /// Resolve the path to exec when restarting.
 ///
 /// `std::env::current_exe()` reads `/proc/self/exe`, which keeps pointing at the
@@ -991,4 +870,125 @@ pub(crate) fn prune_sessions_output(target: &PruneTarget, active_session: &str) 
         lines.push(format!("Skipped active session: {active_session}"));
     }
     Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_workspace_entries_writes_two_fields_with_trailing_newline() {
+        let entries = vec![
+            (PathBuf::from("/home/user/project"), "uuid-1".to_string()),
+            (PathBuf::from("/home/user/other"), "uuid-2".to_string()),
+        ];
+        let body = format_workspace_entries(&entries);
+        assert_eq!(
+            body,
+            "/home/user/project\tuuid-1\n/home/user/other\tuuid-2\n"
+        );
+    }
+
+    #[test]
+    fn format_workspace_entries_empty_produces_empty_string() {
+        assert_eq!(format_workspace_entries(&[]), "");
+    }
+
+    #[test]
+    fn parse_workspace_entries_reads_two_field_format() {
+        let body = "/home/user/project\tuuid-1\n/home/user/other\tuuid-2\n";
+        let entries = parse_workspace_entries(body);
+        assert_eq!(
+            entries,
+            [
+                (
+                    PathBuf::from("/home/user/project"),
+                    Some("uuid-1".to_string())
+                ),
+                (
+                    PathBuf::from("/home/user/other"),
+                    Some("uuid-2".to_string())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_workspace_entries_accepts_old_path_only_format() {
+        let body = "/a\n/b\n";
+        let entries = parse_workspace_entries(body);
+        assert_eq!(
+            entries,
+            [(PathBuf::from("/a"), None), (PathBuf::from("/b"), None),]
+        );
+    }
+
+    #[test]
+    fn parse_workspace_entries_skips_blank_lines() {
+        let body = "/a\tuuid-1\n\n  \n/b\tuuid-2\n";
+        let entries = parse_workspace_entries(body);
+        assert_eq!(
+            entries,
+            [
+                (PathBuf::from("/a"), Some("uuid-1".to_string())),
+                (PathBuf::from("/b"), Some("uuid-2".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn update_session_metadata_branch_persists_and_load_session_branch_retrieves() {
+        use tempfile::tempdir;
+        let dir = tempdir().expect("temp dir");
+        let meta_path = dir.path().join("metadata");
+
+        // Write a minimal metadata file so update/load have something to work with.
+        let initial = SessionMetadata {
+            started_at: 1_000_000,
+            last_updated_at: 1_000_000,
+            workspace: "/some/workspace".to_string(),
+            branch: String::new(),
+        };
+        save_session_metadata(&meta_path, &initial).expect("save initial");
+
+        // A session ID that resolves to our temp directory does not exist in the
+        // standard location, so load_session_branch can only be tested via the
+        // lower-level update/load pair here.
+        update_session_metadata_branch(&meta_path, Some("feature/test-branch"))
+            .expect("update branch");
+
+        let loaded = load_session_metadata(&meta_path)
+            .expect("read ok")
+            .expect("metadata present");
+        assert_eq!(loaded.branch, "feature/test-branch");
+        // last_updated_at must have been bumped.
+        assert!(loaded.last_updated_at >= initial.last_updated_at);
+
+        // Setting branch to None leaves the existing value unchanged.
+        update_session_metadata_branch(&meta_path, None).expect("no-op update");
+        let after_noop = load_session_metadata(&meta_path)
+            .expect("read ok")
+            .expect("metadata present");
+        assert_eq!(after_noop.branch, "feature/test-branch");
+
+        // An empty string branch via Some("") should still write an empty branch.
+        update_session_metadata_branch(&meta_path, Some("")).expect("clear branch");
+        let after_clear = load_session_metadata(&meta_path)
+            .expect("read ok")
+            .expect("metadata present");
+        assert_eq!(after_clear.branch, "");
+    }
+
+    #[test]
+    fn format_and_parse_round_trip() {
+        let original = vec![
+            (PathBuf::from("/workspace/alpha"), "aaa-111".to_string()),
+            (PathBuf::from("/workspace/beta"), "bbb-222".to_string()),
+        ];
+        let serialized = format_workspace_entries(&original);
+        let parsed = parse_workspace_entries(&serialized);
+        let expected: Vec<(PathBuf, Option<String>)> =
+            original.into_iter().map(|(p, id)| (p, Some(id))).collect();
+        assert_eq!(parsed, expected);
+    }
 }

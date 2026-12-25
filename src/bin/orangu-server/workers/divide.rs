@@ -73,7 +73,7 @@ impl Mode {
 /// Milliseconds a decode step of `bytes` of layers takes at `rate` (GB a
 /// second) with `fixed_ms` on top; `None` when the rate is not known.
 pub fn step_ms(bytes: u64, rate: f64, fixed_ms: f64) -> Option<f64> {
-    (rate > 0.0 && rate.is_finite()).then(|| bytes as f64 / (rate * 1e9) * 1e3 + fixed_ms)
+    (rate > 0.0 && rate.is_finite()).then_some(bytes as f64 / (rate * 1e9) * 1e3 + fixed_ms)
 }
 
 /// A request's time a token on a node, weighed by how busy the node is:

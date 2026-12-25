@@ -6937,8 +6937,8 @@ impl ClockWatch {
                 .map(|(card, (peak_mhz, gsum, msum, n))| GpuActivity {
                     card,
                     peak_mhz,
-                    gpu_busy: (n > 0).then(|| gsum as f64 / n as f64),
-                    mem_busy: (n > 0).then(|| msum as f64 / n as f64),
+                    gpu_busy: (n > 0).then_some(gsum as f64 / n as f64),
+                    mem_busy: (n > 0).then_some(msum as f64 / n as f64),
                 })
                 .collect()
         });
