@@ -1379,6 +1379,20 @@ Patterns follow `.gitignore` rules: `*` and `?` never cross a `/` (`src/*.rs` is
 
 `/auto_review all` reviews every file `git` tracks in the project instead of the branch diff, a single file, or a pattern — the view, the categories, and the report are exactly the same, just with every tracked file in the checklist. Each file gets the same treatment as a single-file review on `main`/`master`: a full read of its current content, every line in scope, regardless of which branch you are on — `all` reviews what is actually on disk, not a diff, so a branch behind the default branch is reviewed anyway (the rebased-branch guard does not apply here). Untracked files and anything excluded by `.gitignore` are left out — the file list comes straight from `git ls-files`. If `all` is combined with a file or pattern argument, `all` wins and the file is ignored; combine it with `immediate` — `/auto_review all immediate` — to skip the pre-start phase and begin reviewing the whole project at once. The natural-language form takes it too: `auto review all`.
 
+### Reviewing in CI
+
+Three options fit `/auto_review` to a CI job. They combine with a file, a pattern, and `deep`:
+
+```text
+orangu -p "/auto_review --base origin/main --json review.json --comment 42"
+```
+
+- **`--base <ref>`** reviews against a branch, tag, or commit you name instead of the default branch. A name that does not exist locally is also looked up under `origin/`. The changes are taken from the merge base, so the branch need not be rebased, and `HEAD` may be detached. The merge base must be in the clone: with `actions/checkout`, set `fetch-depth: 0`. It cannot be combined with `all`. A pattern that matches no changed file is then nothing to review rather than an error.
+- **`--json <file>`** writes the report as JSON: `verdict` (`approved`, `rejected`, or `incomplete`), `files` with a `status` each, `findings` with `category`, `path`, `start_line`, `end_line`, `severity`, `needs_verification`, and `text`, and the requests that failed under `errors`. A file from an earlier run is removed first.
+- **`--comment <number>`** posts the report on that GitHub pull request through the `gh` CLI. Findings on lines in the diff become review comments; the rest go in one summary comment, which later runs update. A line that already has a comment for a category does not get another one on a later push, as long as its text is the same. The review is always a plain comment: it never approves the pull request or requests changes. The checked-out commit must be the head of the pull request, not the merge commit `actions/checkout` picks by default. Failed requests are listed without their error text, which can name your server. When no file could be reviewed, nothing is posted. GitLab is not supported yet.
+
+`--json` and `--comment` need a one-shot run (`-p`); `--base` also works in the terminal interface. The exit statuses are listed under *One-shot mode* in the Terminal chapter.
+
 ### Layout
 
 The view opens with the tool header row at the top and under it the two panes, exactly like `/review`; the **status area** is the first row of the left pane, so the file checklist on the right keeps its full height. The input window stays empty — auto review takes no typed request.

@@ -161,14 +161,25 @@ pub struct ReviewFileDiff {
 }
 
 pub fn collect_review_diff(workspace: &Path) -> Result<ReviewDiff> {
+    collect_review_diff_against(workspace, None)
+}
+
+/// [`collect_review_diff`] against `base` instead of the default branch.
+pub fn collect_review_diff_against(workspace: &Path, base: Option<&str>) -> Result<ReviewDiff> {
     let repo_root = discover_git_root(workspace)
         .ok_or_else(|| anyhow!("review is only available inside a Git repository"))?;
-    let base_ref = git_find_base_ref(&repo_root)?;
-
     // Diff against the merge base so we show what this branch adds (committed
     // and uncommitted) without reverse-diffing commits the base has but we do
     // not. Fall back to the base ref itself if no merge base can be found.
-    let merge_base = git_merge_base(&repo_root, &base_ref).unwrap_or_else(|| base_ref.clone());
+    let (base_ref, merge_base) = match base {
+        Some(base) => (base.to_string(), explicit_merge_base(&repo_root, base)?),
+        None => {
+            let base_ref = git_find_base_ref(&repo_root)?;
+            let merge_base =
+                git_merge_base(&repo_root, &base_ref).unwrap_or_else(|| base_ref.clone());
+            (base_ref, merge_base)
+        }
+    };
 
     // The changed files, in git's diff order.
     let names: Vec<String> = run_git_diff_capture(&repo_root, &["--name-only", &merge_base])?
@@ -334,6 +345,29 @@ fn parse_added_range(hunk: &str) -> Option<(usize, usize)> {
         return None;
     }
     Some((start, start + count - 1))
+}
+
+/// The merge base with a base the user named, also looked up under `origin/`
+/// since a CI checkout has no local branches.
+fn explicit_merge_base(repo_root: &Path, base: &str) -> Result<String> {
+    let commit = git_commit_id(repo_root, base)
+        .or_else(|| git_commit_id(repo_root, &format!("origin/{base}")))
+        .ok_or_else(|| anyhow!("no commit '{base}' in this repository; fetch it first"))?;
+    git_merge_base(repo_root, &commit).ok_or_else(|| {
+        anyhow!("'{base}' and HEAD have no common commit here; a shallow clone needs more history")
+    })
+}
+
+pub fn git_commit_id(repo_root: &Path, revision: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{revision}^{{commit}}"))
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !id.is_empty()).then_some(id)
 }
 
 fn git_merge_base(repo_root: &Path, base_ref: &str) -> Option<String> {
@@ -791,6 +825,49 @@ mod tests {
             "/usr/bin/delta --width=90 --side-by-side --dark"
         );
         assert_eq!(with_explicit_pager_width("less -FRX", 123), "less -FRX");
+    }
+
+    #[test]
+    fn collect_review_diff_against_a_named_base() {
+        let _env_lock = process_env_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let workspace = tempdir().expect("workspace");
+        let home = tempdir().expect("home");
+        let _home_guard = EnvVarGuard::set_path("HOME", home.path());
+        let dir = workspace.path();
+        init_git_for_test(dir);
+        let commit = |name: &str| {
+            std::fs::write(dir.join(name), "text\n").expect("write");
+            git_run(dir, &["add", "."]);
+            git_run(dir, &["commit", "--quiet", "-m", name]);
+        };
+        git_run(dir, &["checkout", "--quiet", "-B", "main"]);
+        commit("base.txt");
+        git_run(dir, &["checkout", "--quiet", "-b", "release"]);
+        commit("release.txt");
+        git_run(dir, &["checkout", "--quiet", "-b", "fix"]);
+        commit("fix.txt");
+        git_run(dir, &["checkout", "--quiet", "release"]);
+        commit("later.txt");
+        // A CI checkout: a detached HEAD, and the base only as a remote branch.
+        git_run(
+            dir,
+            &["update-ref", "refs/remotes/origin/release", "release"],
+        );
+        git_run(dir, &["checkout", "--quiet", "--detach", "fix"]);
+        git_run(dir, &["branch", "--quiet", "-D", "release"]);
+
+        let review = collect_review_diff_against(dir, Some("release")).expect("collect");
+        let paths: Vec<&str> = review.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["fix.txt"]);
+
+        git_run(dir, &["checkout", "--quiet", "--orphan", "unrelated"]);
+        commit("orphan.txt");
+        for base in ["missing", "--all", "release"] {
+            assert!(
+                collect_review_diff_against(dir, Some(base)).is_err(),
+                "{base}"
+            );
+        }
     }
 
     #[test]

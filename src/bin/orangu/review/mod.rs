@@ -17,12 +17,16 @@ use crate::*;
 
 mod auto;
 mod interactive;
+mod publish;
+mod report;
 mod sanitize;
 pub(crate) mod secrets;
 mod security;
 
 pub(crate) use auto::*;
 pub(crate) use interactive::*;
+pub(crate) use publish::*;
+pub(crate) use report::*;
 pub(crate) use security::*;
 
 use std::cell::RefCell;

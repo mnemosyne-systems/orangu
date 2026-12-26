@@ -692,12 +692,15 @@ pub(crate) fn run_duplicates_scan(
 /// run against stale code, so the command refuses and points at `/rebase`.
 pub(crate) fn review_outcome(
     workspace: &Path,
+    base: Option<&str>,
     launch_outcome: impl FnOnce(ReviewLaunch) -> CommandOutcome,
 ) -> CommandOutcome {
-    if let Some(refusal) = behind_default_branch_guard(workspace) {
+    if base.is_none()
+        && let Some(refusal) = behind_default_branch_guard(workspace)
+    {
         return refusal;
     }
-    match collect_review_diff(workspace) {
+    match collect_review_diff_against(workspace, base) {
         Ok(review) if review.files.is_empty() => CommandOutcome::Output(format!(
             "No changes to review against {}.",
             review.base_label
@@ -732,6 +735,7 @@ pub(crate) fn review_outcome(
 pub(crate) fn auto_review_file_outcome(
     workspace: &Path,
     file: &str,
+    base: Option<&str>,
     immediate: bool,
     deep: bool,
 ) -> CommandOutcome {
@@ -741,6 +745,7 @@ pub(crate) fn auto_review_file_outcome(
         );
     };
     let on_protected = match git::git_current_branch(&repo_root) {
+        _ if base.is_some() => false,
         Ok(branch) => git::is_protected_branch(&branch),
         Err(err) => return local_command_error(err),
     };
@@ -754,10 +759,12 @@ pub(crate) fn auto_review_file_outcome(
         // On a branch only the file's changes against main/master are reviewed,
         // and only a file that actually changed can be reviewed — the same
         // branch-must-be-rebased guard as a whole-branch run applies.
-        if let Some(refusal) = behind_default_branch_guard(workspace) {
+        if base.is_none()
+            && let Some(refusal) = behind_default_branch_guard(workspace)
+        {
             return refusal;
         }
-        match collect_review_diff(workspace) {
+        match collect_review_diff_against(workspace, base) {
             Ok(review) => {
                 let base_label = review.base_label.clone();
                 match review
@@ -844,6 +851,7 @@ pub(crate) fn auto_review_all_outcome(
 pub(crate) fn auto_review_pattern_outcome(
     workspace: &Path,
     pattern: &str,
+    base: Option<&str>,
     immediate: bool,
     deep: bool,
 ) -> CommandOutcome {
@@ -859,6 +867,7 @@ pub(crate) fn auto_review_pattern_outcome(
         }
     };
     let on_protected = match git::git_current_branch(&repo_root) {
+        _ if base.is_some() => false,
         Ok(branch) => git::is_protected_branch(&branch),
         Err(err) => return local_command_error(err),
     };
@@ -874,10 +883,12 @@ pub(crate) fn auto_review_pattern_outcome(
             .filter_map(|path| full_file_review_entry(workspace, &repo_root, &path).ok())
             .collect()
     } else {
-        if let Some(refusal) = behind_default_branch_guard(workspace) {
+        if base.is_none()
+            && let Some(refusal) = behind_default_branch_guard(workspace)
+        {
             return refusal;
         }
-        match collect_review_diff(workspace) {
+        match collect_review_diff_against(workspace, base) {
             Ok(review) => {
                 let files: Vec<ReviewEntry> = review
                     .files
@@ -891,10 +902,15 @@ pub(crate) fn auto_review_pattern_outcome(
                     })
                     .collect();
                 if files.is_empty() {
-                    return CommandOutcome::OutputError(format!(
+                    let message = format!(
                         "No changed file matches '{pattern}' against {}.",
                         review.base_label
-                    ));
+                    );
+                    return if base.is_some() {
+                        CommandOutcome::Output(message)
+                    } else {
+                        CommandOutcome::OutputError(message)
+                    };
                 }
                 files
             }
@@ -2143,22 +2159,34 @@ pub(crate) fn handle_command(
             }
             Err(err) => Ok(local_command_error(err)),
         },
-        LocalCommand::Review => Ok(review_outcome(workspace, CommandOutcome::Review)),
-        LocalCommand::AutoReview(AutoReviewTarget::Branch, immediate, deep) => {
-            Ok(review_outcome(workspace, |mut launch| {
-                launch.immediate = immediate;
-                launch.deep = deep;
-                CommandOutcome::AutoReview(launch)
-            }))
+        LocalCommand::Review => Ok(review_outcome(workspace, None, CommandOutcome::Review)),
+        LocalCommand::AutoReview(_, _, _, options) if options.error.is_some() => Ok(
+            CommandOutcome::OutputError(options.error.unwrap_or_default()),
+        ),
+        LocalCommand::AutoReview(_, _, _, options)
+            if (options.json.is_some() || options.comment.is_some())
+                && !crate::terminal::headless() =>
+        {
+            Ok(CommandOutcome::OutputError(
+                "--json and --comment are for one-shot runs: orangu -p \"/auto_review ...\"."
+                    .to_string(),
+            ))
         }
-        LocalCommand::AutoReview(AutoReviewTarget::File(file), immediate, deep) => Ok(
-            auto_review_file_outcome(workspace, file.trim(), immediate, deep),
-        ),
-        LocalCommand::AutoReview(AutoReviewTarget::Pattern(pattern), immediate, deep) => Ok(
-            auto_review_pattern_outcome(workspace, pattern.trim(), immediate, deep),
-        ),
-        LocalCommand::AutoReview(AutoReviewTarget::All, immediate, deep) => {
-            Ok(auto_review_all_outcome(workspace, immediate, deep))
+        LocalCommand::AutoReview(target, immediate, deep, AutoReviewOptions { base, .. }) => {
+            Ok(match target {
+                AutoReviewTarget::Branch => review_outcome(workspace, base, |mut launch| {
+                    launch.immediate = immediate;
+                    launch.deep = deep;
+                    CommandOutcome::AutoReview(launch)
+                }),
+                AutoReviewTarget::File(file) => {
+                    auto_review_file_outcome(workspace, file.trim(), base, immediate, deep)
+                }
+                AutoReviewTarget::Pattern(pattern) => {
+                    auto_review_pattern_outcome(workspace, pattern.trim(), base, immediate, deep)
+                }
+                AutoReviewTarget::All => auto_review_all_outcome(workspace, immediate, deep),
+            })
         }
         LocalCommand::CreatePatch => Ok(create_patch_outcome(
             workspace,
@@ -3905,7 +3933,7 @@ mod tests {
 
         // On main the whole file is reviewed: a one-file launch whose patch is
         // the file content as an all-added diff.
-        match auto_review_file_outcome(workspace.path(), "src/tui.rs", false, false) {
+        match auto_review_file_outcome(workspace.path(), "src/tui.rs", None, false, false) {
             CommandOutcome::AutoReview(launch) => {
                 assert_eq!(launch.files.len(), 1);
                 let entry = &launch.files[0];
@@ -3923,7 +3951,7 @@ mod tests {
 
         // An unknown file is refused.
         assert!(matches!(
-            auto_review_file_outcome(workspace.path(), "src/missing.rs", false, false),
+            auto_review_file_outcome(workspace.path(), "src/missing.rs", None, false, false),
             CommandOutcome::OutputError(_)
         ));
     }
@@ -3948,7 +3976,7 @@ mod tests {
 
         // The changed file is reviewed against the merge base: the patch shows
         // only the added line, not the whole file.
-        match auto_review_file_outcome(workspace.path(), "README.md", false, false) {
+        match auto_review_file_outcome(workspace.path(), "README.md", None, false, false) {
             CommandOutcome::AutoReview(launch) => {
                 assert_eq!(launch.files.len(), 1);
                 let patch = &launch.files[0].patch;
@@ -3961,7 +3989,7 @@ mod tests {
         // A file with no changes on the branch is refused.
         fs::write(workspace.path().join("other.txt"), "x\n").expect("other");
         assert!(matches!(
-            auto_review_file_outcome(workspace.path(), "other.txt", false, false),
+            auto_review_file_outcome(workspace.path(), "other.txt", None, false, false),
             CommandOutcome::OutputError(_)
         ));
     }
@@ -4037,7 +4065,7 @@ mod tests {
         )
         .expect("untracked");
 
-        match auto_review_pattern_outcome(workspace.path(), "src/main/java/**", true, true) {
+        match auto_review_pattern_outcome(workspace.path(), "src/main/java/**", None, true, true) {
             CommandOutcome::AutoReview(launch) => {
                 let paths: Vec<&str> = launch.files.iter().map(|f| f.path.as_str()).collect();
                 assert_eq!(
@@ -4053,7 +4081,7 @@ mod tests {
         }
 
         // A slash-less pattern matches by file name at any depth.
-        match auto_review_pattern_outcome(workspace.path(), "*.java", false, false) {
+        match auto_review_pattern_outcome(workspace.path(), "*.java", None, false, false) {
             CommandOutcome::AutoReview(launch) => {
                 assert_eq!(launch.files.len(), 3);
                 assert!(!launch.immediate);
@@ -4064,11 +4092,11 @@ mod tests {
 
         // A pattern matching nothing, and a malformed one, are refused.
         assert!(matches!(
-            auto_review_pattern_outcome(workspace.path(), "docs/**", false, false),
+            auto_review_pattern_outcome(workspace.path(), "docs/**", None, false, false),
             CommandOutcome::OutputError(msg) if msg.contains("No tracked file matches 'docs/**'")
         ));
         assert!(matches!(
-            auto_review_pattern_outcome(workspace.path(), "src/[a", false, false),
+            auto_review_pattern_outcome(workspace.path(), "src/[a", None, false, false),
             CommandOutcome::OutputError(msg) if msg.starts_with("Invalid pattern 'src/[a'")
         ));
     }
@@ -4106,7 +4134,8 @@ mod tests {
 
         // Only the changed file under the pattern is reviewed, as its diff —
         // the unchanged `Same.java` under the same directory is left out.
-        match auto_review_pattern_outcome(workspace.path(), "src/main/java/**", false, false) {
+        match auto_review_pattern_outcome(workspace.path(), "src/main/java/**", None, false, false)
+        {
             CommandOutcome::AutoReview(launch) => {
                 let paths: Vec<&str> = launch.files.iter().map(|f| f.path.as_str()).collect();
                 assert_eq!(paths, vec!["src/main/java/Foo.java"]);
@@ -4119,7 +4148,7 @@ mod tests {
 
         // A pattern with no changed file under it is refused.
         assert!(matches!(
-            auto_review_pattern_outcome(workspace.path(), "docs/**", false, false),
+            auto_review_pattern_outcome(workspace.path(), "docs/**", None, false, false),
             CommandOutcome::OutputError(msg) if msg.contains("No changed file matches 'docs/**'")
         ));
     }
