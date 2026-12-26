@@ -107,7 +107,8 @@ belongs to one section.
 
 All sources are asked at once, each with a timeout. Passages are kept in the
 file's order of sources, sections of one kind in turn, until `max_tokens`, counted with the model's own
-tokenizer; the one that crosses it is cut.
+tokenizer; the one that crosses it is cut. The model's special tokens in a passage are
+broken with a space first, so it cannot end the message it is put into.
 
 What a message was given is remembered under a hash of the conversation up to
 it, as the client sends it: without system messages and `cache_control`, which

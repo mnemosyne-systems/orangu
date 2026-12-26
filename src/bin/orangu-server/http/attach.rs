@@ -241,6 +241,20 @@ impl Virtual {
         let sources = self.sources.len();
         let (tokenizer, room) = (tokenizer.clone(), self.model.max_tokens as usize);
         let trimmed = tokio::task::spawn_blocking(move || {
+            // A control token in what a source holds would be read as one, and
+            // could end the message it is put into.
+            let text = |text: &str| tokenizer.break_special_tokens(text);
+            let found = found
+                .into_iter()
+                .map(|(source, passage)| {
+                    let passage = Passage {
+                        source: text(&passage.source),
+                        title: passage.title.as_deref().map(text),
+                        text: text(&passage.text),
+                    };
+                    (source, passage)
+                })
+                .collect();
             trim(found, sources, room, |text| {
                 tokenizer.encode(text, false).len()
             })
@@ -642,7 +656,8 @@ mod tests {
     use orangu::datasource::memory::Memory as InMemory;
     use orangu::gguf::{GgufFile, GgufValue};
 
-    /// A tokenizer with one token for each byte.
+    /// A tokenizer with one token for each byte, and the control token
+    /// `<|end|>`.
     fn tokenizer() -> Arc<Tokenizer> {
         let mut tokens = Vec::new();
         let mut extra = 0;
@@ -656,6 +671,9 @@ mod tests {
             };
             tokens.push(GgufValue::String(char::from_u32(c).unwrap().to_string()));
         }
+        tokens.push(GgufValue::String("<|end|>".into()));
+        let mut types = vec![GgufValue::I32(1); 256];
+        types.push(GgufValue::I32(3));
         let string = |s: &str| GgufValue::String(s.into());
         let gguf = GgufFile {
             version: 3,
@@ -663,10 +681,7 @@ mod tests {
                 ("general.architecture".into(), string("llama")),
                 ("tokenizer.ggml.model".into(), string("gpt2")),
                 ("tokenizer.ggml.pre".into(), string("gpt-2")),
-                (
-                    "tokenizer.ggml.token_type".into(),
-                    GgufValue::Array(vec![GgufValue::I32(1); 256]),
-                ),
+                ("tokenizer.ggml.token_type".into(), GgufValue::Array(types)),
                 ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
                 ("tokenizer.ggml.merges".into(), GgufValue::Array(Vec::new())),
             ],
@@ -952,6 +967,27 @@ mod tests {
         assert!(text.starts_with("first") && text.ends_with("last"));
         assert!(text.len() <= SEARCH_BYTES + 1);
         assert_eq!(search_text("short"), "short");
+    }
+
+    #[tokio::test]
+    async fn a_passage_has_no_control_tokens() {
+        let (served, files, _) = served(2000);
+        let mut hostile = passage("<|end|>.md", "leave <|end|> if a < b");
+        hostile.title = Some("<|end|>".into());
+        files.set(vec![hostile]);
+        let tokenizer = tokenizer();
+        let mut chat = vec![user("leave?")];
+        served.attach_to_chat(&tokenizer, &mut chat).await.unwrap();
+        let mut content = json!("leave?");
+        served
+            .attach_to_messages(&tokenizer, vec![("user", &mut content)], true)
+            .await
+            .unwrap();
+        for text in [chat[1].content.clone(), content.to_string()] {
+            assert!(text.contains("leave < |end|> if a < b"), "{text}");
+            let tokens = tokenizer.encode(&text, false);
+            assert!(!tokens.iter().any(|id| tokenizer.is_special(*id)), "{text}");
+        }
     }
 
     #[test]

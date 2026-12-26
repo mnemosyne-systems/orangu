@@ -1026,6 +1026,40 @@ impl Tokenizer {
         self.encode_segments(vec![Segment::Plain(text)], false)
     }
 
+    /// `text` with a space put into every special token it spells, as in
+    /// `< |im_end|>`, for text that [`Self::encode`] later reads as part of a
+    /// prompt. A token that is one character or all whitespace is no marker,
+    /// and stays: some vocabularies have those for runs of spaces.
+    pub fn break_special_tokens(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        let Some(matcher) = &self.special_matcher else {
+            return text;
+        };
+        // Again until nothing is found: one token may start inside another.
+        loop {
+            let mut out = String::with_capacity(text.len());
+            let mut at = 0;
+            for found in matcher.find_iter(&text) {
+                let token = &text[found.range()];
+                let first = token.char_indices().find(|(_, c)| !c.is_whitespace());
+                let Some(cut) = first
+                    .map(|(start, c)| start + c.len_utf8())
+                    .filter(|cut| *cut < token.len())
+                else {
+                    continue;
+                };
+                out.push_str(&text[at..found.start() + cut]);
+                out.push(' ');
+                at = found.start() + cut;
+            }
+            if at == 0 {
+                return text;
+            }
+            out.push_str(&text[at..]);
+            text = out;
+        }
+    }
+
     fn encode_segments(&self, segments: Vec<Segment<'_>>, add_bos: bool) -> Vec<u32> {
         let mut ids = Vec::new();
         if add_bos && let Some(bos) = self.bos_token {
@@ -2320,6 +2354,17 @@ mod tests {
         assert_eq!(tokenizer.encode("<a><a>b<a>", false), [a, ab, a]);
         assert_eq!(tokenizer.encode("x<a>y", false).len(), 3);
         assert!(tokenizer.encode("", false).is_empty());
+    }
+
+    #[test]
+    fn broken_special_tokens_are_text_and_the_rest_stays() {
+        let specials = ["<s>", "<|end|>", "|><", "  ", "\n\n", "ø"].map(String::from);
+        let tokenizer = with_specials(&specials);
+        let broken = |text| tokenizer.break_special_tokens(text);
+        assert_eq!(broken("a<|end|>b"), "a< |end|>b");
+        assert_eq!(broken("<|end|><s>"), "< |end| >< s>");
+        let plain = "if a < b {\n\n    ø <b>x</b>\n}";
+        assert_eq!(broken(plain), plain);
     }
 
     /// Reusing a head's tokens gives exactly a full encode wherever it is
