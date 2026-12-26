@@ -209,7 +209,10 @@ fn embed<'a>(semantic: &Semantic, files: impl Iterator<Item = &'a File>) {
         Some(title) => format!("{title}\n{}", chunk.text),
         None => chunk.text.clone(),
     };
-    semantic.request(files.map(|file| (file.key.as_str(), file.chunks.iter().map(texts))));
+    semantic.request(files.map(|file| {
+        let texts = file.chunks.iter().map(texts);
+        (file.key.as_str(), &*file.name, texts)
+    }));
 }
 
 /// Brings `files` up to date with the tree under `root`.
@@ -735,7 +738,15 @@ mod tests {
     /// An embeddings server that knows one thing: what is about time off.
     /// Returns its endpoint and the texts it was given.
     async fn embedder() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
-        use axum::{Json, Router, routing::post};
+        embedder_but(|_| false).await
+    }
+
+    /// [`embedder`], answering a request with an error when it `refuses` one
+    /// of its texts.
+    async fn embedder_but(
+        refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use axum::{Json, Router, http::StatusCode, routing::post};
         use serde_json::{Value, json};
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let texts = seen.clone();
@@ -749,7 +760,10 @@ mod tests {
             };
             let input = request["input"].as_array().unwrap();
             let data: Vec<Value> = input.iter().enumerate().map(vector).collect();
-            Json(json!({"data": data}))
+            match input.iter().any(|text| refuses(text.as_str().unwrap())) {
+                true => Err(StatusCode::BAD_REQUEST),
+                false => Ok(Json(json!({"data": data}))),
+            }
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -815,6 +829,92 @@ mod tests {
         assert_eq!(sources(&ask(&source, "vacation").await), ["b.md"]);
         let error = format!("{:#}", open().check().await.unwrap_err());
         assert!(error.contains("embeddings"), "{error}");
+    }
+
+    /// Asks about a holiday until `b.md` answers, which only its vector
+    /// makes it do.
+    async fn found_by_meaning(source: &Directory) {
+        for _ in 0..500 {
+            if sources(&ask(source, "holiday").await).contains(&"b.md") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("b.md has no vectors");
+    }
+
+    fn times(seen: &Mutex<Vec<String>>, part: &str) -> usize {
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|text| text.contains(part)).count()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_cannot_be_embedded_does_not_hold_up_the_others() {
+        let tree = Tree::new(&[
+            ("a.md", "The gate is unembeddable.\n"),
+            ("b.md", "Everyone has 25 vacation days.\n"),
+        ]);
+        let (endpoint, seen, _served) = embedder_but(|text| text.contains("unembeddable")).await;
+        let settings = Embeddings {
+            endpoint,
+            model: String::new(),
+            key: None,
+        };
+        let source = Directory::open(tree.root.path(), tree.data.path(), Some(&settings)).unwrap();
+        source.check().await.unwrap();
+        found_by_meaning(&source).await;
+        assert_eq!(sources(&ask(&source, "gate").await)[0], "a.md");
+
+        // It is not sent again for every question, and is once it changes.
+        tree.write("c.md", "Lunch is a vacation at noon.\n");
+        for _ in 0..500 {
+            if ask(&source, "holiday").await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(times(&seen, "at noon"), 1);
+        assert_eq!(times(&seen, "unembeddable"), 1);
+        tree.write("a.md", "The gate can be a holiday.\n");
+        for _ in 0..500 {
+            if ask(&source, "vacation").await.len() == 3 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the changed file has no vectors");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_met_by_an_outage_are_embedded_after_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tree = Tree::new(&[]);
+        let down = Arc::new(AtomicBool::new(false));
+        let is_down = down.clone();
+        let (endpoint, seen, _served) = embedder_but(move |_| is_down.load(Ordering::SeqCst)).await;
+        let settings = Embeddings {
+            endpoint,
+            model: String::new(),
+            key: None,
+        };
+        let source = Directory::open(tree.root.path(), tree.data.path(), Some(&settings)).unwrap();
+        source.check().await.unwrap();
+        down.store(true, Ordering::SeqCst);
+        tree.write("a.md", "The gate opens at eight.\n");
+        tree.write("b.md", "Everyone has 25 vacation days.\n");
+        ask(&source, "holiday").await;
+        for _ in 0..500 {
+            // The first is `check`'s own.
+            if times(&seen, "check") == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(times(&seen, "check"), 2);
+        assert_eq!(times(&seen, "gate"), 1);
+        assert_eq!(times(&seen, "vacation"), 0, "one file shows the outage");
+        down.store(false, Ordering::SeqCst);
+        found_by_meaning(&source).await;
     }
 
     #[test]

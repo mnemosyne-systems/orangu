@@ -314,6 +314,8 @@ well.
   documents takes a while to reach full quality.
 - When it does not answer later on, questions are searched for by words, and
   the log says so.
+- A file that server cannot embed is found by its words alone, and the log names
+  it. It is tried again after ten minutes, and at once when it changes.
 - Vectors are kept for the address and `embeddings_model`. After putting another
   model behind the same address, change `embeddings_model`, or delete the
   `datasource/` directory below.

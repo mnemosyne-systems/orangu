@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
@@ -37,6 +37,12 @@ const QUESTION_TIMEOUT_SECONDS: u64 = 3;
 
 /// How long one batch of passages may take.
 const BATCH_TIMEOUT_SECONDS: u64 = 300;
+
+/// How long the server may take to show that it still embeds.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a file the server does not embed is left alone.
+const RETRY: Duration = Duration::from_secs(600);
 
 /// The passages embedded in one request.
 const BATCH: usize = 8;
@@ -55,6 +61,8 @@ pub struct Embeddings {
 pub(super) struct Job {
     /// The file's cache key.
     pub key: String,
+    /// What the log calls the file.
+    pub name: String,
     pub texts: Vec<String>,
 }
 
@@ -114,10 +122,10 @@ impl Semantic {
         Ok(())
     }
 
-    /// Embeds what `files` (cache key and texts) has no vectors for.
+    /// Embeds what `files` (cache key, name and texts) has no vectors for.
     pub(super) fn request<'a, T: Iterator<Item = String>>(
         &self,
-        files: impl Iterator<Item = (&'a str, T)>,
+        files: impl Iterator<Item = (&'a str, &'a str, T)>,
     ) {
         if self.waiting.swap(true, Ordering::AcqRel) {
             return;
@@ -125,9 +133,10 @@ impl Semantic {
         let missing: Vec<Job> = {
             let known = self.vectors.lock().unwrap_or_else(|p| p.into_inner());
             files
-                .filter(|(key, _)| !known.contains_key(*key))
-                .map(|(key, texts)| Job {
+                .filter(|(key, _, _)| !known.contains_key(*key))
+                .map(|(key, name, texts)| Job {
                     key: key.to_string(),
+                    name: name.to_string(),
                     texts: texts.collect(),
                 })
                 .filter(|job| !job.texts.is_empty())
@@ -207,15 +216,27 @@ impl Worker {
                 return;
             }
         };
+        // The files the server did not embed, and when, by cache key: a file
+        // that changes is tried again at once.
+        let mut refused: HashMap<String, Instant> = HashMap::new();
         while let Ok(jobs) = work.recv() {
             self.waiting.store(false, Ordering::Release);
+            refused.retain(|_, at| at.elapsed() < RETRY);
             let mut embedded = 0;
             for job in jobs {
-                if self.known(&job.key) {
+                if self.known(&job.key) || refused.contains_key(&job.key) {
                     continue;
                 }
                 match self.embed(&runtime, &job) {
                     Ok(passages) => embedded += passages,
+                    // The file's own fault must not keep the others waiting.
+                    Err(err) if self.answers(&runtime) => {
+                        log::warn!(
+                            "data source directory: {} is found by its words alone: {err:#}",
+                            job.name
+                        );
+                        refused.insert(job.key, Instant::now());
+                    }
                     Err(err) => {
                         log::warn!(
                             "data source directory: embedding stopped until the next question: \
@@ -236,6 +257,14 @@ impl Worker {
     fn known(&self, key: &str) -> bool {
         let known = self.vectors.lock().unwrap_or_else(|p| p.into_inner());
         known.contains_key(key)
+    }
+
+    /// Whether the server embeds at all, asked when it did not embed a file.
+    fn answers(&self, runtime: &tokio::runtime::Runtime) -> bool {
+        let probe =
+            async { tokio::time::timeout(PROBE_TIMEOUT, self.client.embed_one("check")).await };
+        let answer = runtime.block_on(probe).ok().and_then(Result::ok);
+        answer.and_then(unit).is_some()
     }
 
     /// Gives a file its vectors, from the cache or the server; returns how
