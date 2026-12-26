@@ -168,6 +168,8 @@ theme = classic
 | `diagnostics` | No | After a round of tool calls that edited files, run the workspace's checker and show its errors to the model with that round's results. Defaults to `on`. Options: `on`, `true`, `1`, `off`, `false`, `0`. See [Diagnostics after edits](#diagnostics-after-edits) |
 | `diagnostics_command` | No | Command to run instead of the detected checkers, through the shell, in the workspace. Its output is read as `file:line[:column]: message` lines. Unset by default |
 | `diagnostics_timeout` | No | Seconds a check may take before it is stopped and the round reported as unchecked. Defaults to `120` |
+| `diagnostics_lsp` | No | Collect errors for edited files from language servers found on PATH. Defaults to `on` |
+| `diagnostics_lsp_<extension>` | No | Override a server executable for a supported extension, or set it to `off` |
 
 ### Diagnostics after edits
 
@@ -188,6 +190,53 @@ check. When the errors are the same as after the previous round, a one-line
 note says so instead of repeating them. A checker that is not installed is
 skipped. Set `diagnostics_command` to use your own checker (for example
 `make check`), or `diagnostics = off` to turn the feature off.
+
+Language server diagnostics supplement the compiler checks. Rust uses the
+existing incremental `cargo check`; Orangu does not start rust-analyzer.
+Orangu detects Python, Go, JavaScript, TypeScript, C and C++ by file extension
+and looks for `pyright-langserver`, `gopls`,
+`typescript-language-server` or `clangd` on PATH. Only errors for the edited
+file are reported. Missing servers are skipped. A server that times out,
+fails, or lacks the project's build context produces a `diagnostics
+unavailable; file not checked` note, rather than a clean result. The
+existing compiler checks still run.
+
+Each probe owns its server process, so a timed-out probe cannot contribute
+diagnostics to a later edit. Background indexing progress does not block
+diagnostics. JavaScript and TypeScript push reports wait for two seconds of
+silence after the last report and are
+marked potentially incomplete because the server does not signal completion.
+
+C and C++ checks require `compile_commands.json` beside the file, in a
+workspace ancestor, or in its `build` directory. `compile_flags.txt` beside
+the file or in an ancestor is also accepted. Without build flags, clangd
+is not started and missing-header diagnostics are not guessed.
+
+Python checks require a project `.venv` or `venv`, or an active
+`VIRTUAL_ENV` or `CONDA_PREFIX`. The environment is checked using its files and import directories. Its
+interpreter is never launched or passed to Pyright. An explicit `venv` and `venvPath` in
+a JSON `pyrightconfig.json` take precedence. Environment declarations that
+cannot be resolved, including extended or non-JSON configurations, leave
+the LSP check unavailable instead of falling back to a different environment.
+Pyright can use a host Python from PATH outside the workspace to find
+system paths. The existing Python syntax check still runs.
+
+Build-context and Python-environment discovery is cached for the conversation,
+including unavailable results, separately for each edited-file directory.
+It is refreshed when a tool edits `compile_commands.json`, `compile_flags.txt`,
+`pyrightconfig.json`, `pyproject.toml` or `pyvenv.cfg`. Changes made outside
+Orangu require a new conversation to refresh this metadata. File contents and
+diagnostic results are always checked again.
+
+The LSP round uses `diagnostics_timeout`, capped at twenty seconds and
+four server starts per round. Each file gets up to five seconds.
+The report counts errors beyond the display limit and identifies files
+skipped by these budgets.
+
+Set `diagnostics_lsp = off` to keep compiler checks only, or use a setting
+such as `diagnostics_lsp_py = off` to skip one extension. To replace a server,
+use its executable name or path, with the same stdio arguments as the
+default server. A custom `diagnostics_command` replaces both built-in checks.
 
 The first `cargo check` of a large workspace can take longer than
 `diagnostics_timeout`; later rounds are incremental.

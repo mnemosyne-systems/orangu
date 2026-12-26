@@ -17,11 +17,13 @@
 //! files, the workspace's own checker runs and its errors are shown to the
 //! model with that round's results.
 
+mod lsp;
+
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -44,6 +46,8 @@ pub struct DiagnosticsConfig {
     /// `file:line[:column]: message` lines.
     pub command: Option<String>,
     pub timeout_seconds: u64,
+    pub lsp_enabled: bool,
+    pub lsp_servers: BTreeMap<String, String>,
 }
 
 impl Default for DiagnosticsConfig {
@@ -52,6 +56,8 @@ impl Default for DiagnosticsConfig {
             enabled: true,
             command: None,
             timeout_seconds: default_timeout_seconds(),
+            lsp_enabled: true,
+            lsp_servers: BTreeMap::new(),
         }
     }
 }
@@ -67,6 +73,7 @@ pub struct Diagnostics {
     config: DiagnosticsConfig,
     workspace: PathBuf,
     state: Mutex<State>,
+    lsp_discovery: lsp::Discovery,
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +88,7 @@ impl Diagnostics {
             config,
             workspace: workspace.to_path_buf(),
             state: Mutex::default(),
+            lsp_discovery: lsp::Discovery::default(),
         }
     }
 
@@ -117,12 +125,38 @@ impl Diagnostics {
             return None;
         }
         let checks = plan(&self.workspace, &self.config, &edited);
-        if checks.is_empty() {
-            return None;
-        }
         let timeout = Duration::from_secs(self.config.timeout_seconds.max(1));
         let mut sections = Vec::new();
         let mut any_errors = false;
+        if self.config.lsp_enabled && self.config.command.is_none() {
+            let report = lsp::check(
+                &self.workspace,
+                &edited,
+                &self.config.lsp_servers,
+                timeout,
+                &self.lsp_discovery,
+            )
+            .await;
+            let found = report.errors;
+            if !found.is_empty() {
+                any_errors = true;
+                sections.push(render_error_count(
+                    "language server",
+                    found,
+                    &edited,
+                    report.error_count,
+                ));
+            }
+            let omitted = report
+                .unchecked_count
+                .saturating_sub(report.unchecked.len());
+            sections.extend(report.unchecked);
+            if omitted > 0 {
+                sections.push(format!(
+                    "language server: diagnostics unavailable or incomplete for {omitted} additional files."
+                ));
+            }
+        }
         for check in &checks {
             let outcome = run(check, &self.workspace, timeout, shell).await;
             any_errors |= matches!(&outcome, Outcome::Errors(found) if !found.is_empty())
@@ -468,20 +502,31 @@ fn render(
         )),
         Outcome::Failed(output) => Some(format!("{label} failed:\n{output}")),
         Outcome::Errors(found) if found.is_empty() => Some(format!("{label}: no errors.")),
-        Outcome::Errors(mut found) => {
-            found.sort_by_key(|d| !edited.contains(&d.file));
-            let count = found.len();
-            let mut lines = vec![format!(
-                "{label}: {count} error{}",
-                if count == 1 { "" } else { "s" }
-            )];
-            lines.extend(found.iter().take(MAX_SHOWN).map(format_diagnostic));
-            if count > MAX_SHOWN {
-                lines.push(format!("… and {} more", count - MAX_SHOWN));
-            }
-            Some(lines.join("\n"))
-        }
+        Outcome::Errors(found) => Some(render_errors(&label, found, edited)),
     }
+}
+
+fn render_errors(label: &str, found: Vec<Diagnostic>, edited: &BTreeSet<String>) -> String {
+    let count = found.len();
+    render_error_count(label, found, edited, count)
+}
+
+fn render_error_count(
+    label: &str,
+    mut found: Vec<Diagnostic>,
+    edited: &BTreeSet<String>,
+    count: usize,
+) -> String {
+    found.sort_by_key(|d| !edited.contains(&d.file));
+    let mut lines = vec![format!(
+        "{label}: {count} error{}",
+        if count == 1 { "" } else { "s" }
+    )];
+    lines.extend(found.iter().take(MAX_SHOWN).map(format_diagnostic));
+    if count > MAX_SHOWN {
+        lines.push(format!("… and {} more", count - MAX_SHOWN));
+    }
+    lines.join("\n")
 }
 
 fn format_diagnostic(diagnostic: &Diagnostic) -> String {
@@ -657,6 +702,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lsp_context_failures_are_reported_as_unchecked_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("demo.c"), "int main(void) {}").unwrap();
+        // No compilation database: the executable must never be started.
+        let config = DiagnosticsConfig {
+            lsp_servers: BTreeMap::from([(
+                "c".into(),
+                std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            )]),
+            ..DiagnosticsConfig::default()
+        };
+        let diagnostics = Diagnostics::new(config, workspace.path());
+        let shell = crate::shell_policy::ShellPolicy::default();
+        let arguments = Map::from_iter([("path".into(), json!("demo.c"))]);
+        diagnostics.record("modify_file", &arguments);
+        let report = diagnostics.check_edits(&shell).await.unwrap();
+        assert!(
+            report.contains("demo.c: diagnostics unavailable"),
+            "{report}"
+        );
+        assert!(report.contains("file not checked"), "{report}");
+        assert!(report.contains("compile_commands.json"), "{report}");
+        assert!(!report.contains("no errors"), "{report}");
+    }
+
+    #[tokio::test]
     async fn a_custom_command_reports_errors_then_an_unchanged_note() {
         let workspace = tempfile::tempdir().unwrap();
         let config = DiagnosticsConfig {
@@ -678,5 +752,77 @@ mod tests {
         diagnostics.record("modify_file", &arguments);
         let second = diagnostics.check_edits(&shell).await.unwrap();
         assert!(second.contains("Unchanged"), "{second}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_context_is_shared_across_rounds_and_refreshed_after_config_edits() {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = tempfile::tempdir().unwrap();
+        let programs = tempfile::tempdir().unwrap();
+        let program = programs.path().join("server");
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(workspace.path().join("demo.c"), "int main(void) {}\n").unwrap();
+        let config = DiagnosticsConfig {
+            lsp_servers: BTreeMap::from([("c".into(), program.to_string_lossy().into_owned())]),
+            ..DiagnosticsConfig::default()
+        };
+        let diagnostics = Diagnostics::new(config, workspace.path());
+        let shell = crate::shell_policy::ShellPolicy::default();
+        let edit = Map::from_iter([("path".into(), json!("demo.c"))]);
+        diagnostics.record("modify_file", &edit);
+        assert!(
+            diagnostics
+                .check_edits(&shell)
+                .await
+                .unwrap()
+                .contains("compile_commands.json")
+        );
+        std::fs::write(workspace.path().join("compile_flags.txt"), "-std=c11\n").unwrap();
+        diagnostics.record("modify_file", &edit);
+        assert!(
+            diagnostics
+                .check_edits(&shell)
+                .await
+                .unwrap()
+                .contains("compile_commands.json")
+        );
+        diagnostics.record(
+            "create_file",
+            &Map::from_iter([("path".into(), json!("compile_flags.txt"))]),
+        );
+        assert!(diagnostics.check_edits(&shell).await.is_none());
+        diagnostics.record("modify_file", &edit);
+        let report = diagnostics.check_edits(&shell).await.unwrap();
+        assert!(!report.contains("compile_commands.json"), "{report}");
+        assert!(report.contains("server failed"), "{report}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires cargo installed"]
+    async fn real_rust_edits_report_the_existing_compiler_errors() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("Cargo.toml"),
+            "[package]\nname = \"diagnostics_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(workspace.path().join("src")).unwrap();
+        std::fs::write(
+            workspace.path().join("src/lib.rs"),
+            "pub fn broken() -> u32 { \"wrong\" }\n",
+        )
+        .unwrap();
+        let diagnostics = Diagnostics::new(DiagnosticsConfig::default(), workspace.path());
+        let shell = crate::shell_policy::ShellPolicy::default();
+        diagnostics.record(
+            "modify_file",
+            &Map::from_iter([("path".into(), json!("src/lib.rs"))]),
+        );
+        let report = diagnostics.check_edits(&shell).await.unwrap();
+        assert!(report.contains("cargo check: 1 error"), "{report}");
+        assert!(report.contains("E0308"), "{report}");
+        assert!(!report.contains("language server"), "{report}");
     }
 }
