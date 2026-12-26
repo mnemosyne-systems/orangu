@@ -5678,117 +5678,50 @@ that apply to all of them.
 
 ## Scope
 
-Text-in/text-out GGUF chat, completion, and embedding models — and one
-text-to-image model, one text-to-video model and one text-to-speech model — for twenty-seven
-servable architecture families: Llama-style (`general.architecture` one of `llama`,
-`qwen2`, `qwen3`, `mistral`, `qwen3vl` — Qwen3-VL's text backbone,
-_text-only_ input — and `qwen2vl`, Qwen2.5-VL's, the same way; and
-`qwen3moe`, Qwen3-MoE (e.g. `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF`),
-which is the `qwen3` block with softmax top-k routed experts in place of
-the dense feed-forward and no shared expert), Gemma4 (`gemma`/`gemma2`/`gemma3`/`gemma4`, dense **and**
-the `gemma-4-26B-A4B` routed-expert MoE — a dense shared MLP plus softmax
-top-k experts per MoE layer — plus the bidirectional-attention,
-embeddings-only `gemma-embedding` and `gemma-embedding2`), Qwen3.5/3.6-MoE (`qwen35moe`, e.g.
-`unsloth/Qwen3.6-35B-A3B-GGUF`), Qwen3.5-family dense (`qwen35`, e.g.
-`unsloth/Qwen3.8-27B-GGUF` — the same hybrid full-attention/gated-DeltaNet
-layer shape as `qwen35moe`, plain SwiGLU FFN instead of MoE routing — and
-Prism's Hadamard-folded ternary `Ternary-Bonsai-2-27B`, see below),
-Qwen3-Next (`qwen3next`), the Qwen4 preview (`qwen4exp`, e.g.
-`unsloth/Qwen3.8-Flash-Next-GGUF` — the same hybrid
-full-attention/gated-DeltaNet sub-layers and routed-plus-shared-expert MoE
-as `qwen35moe`, but with no residual _vector_: the state between sub-layers
-is `hyper_connection.count` parallel streams, and every layer norm is
-replaced by the gate that mixes them; full-attention layers additionally
-attend only the blocks a small indexer picks, and the layers named by
-`ple.layers` inject a second embedding read from an n-gram hash table),
-DeepSeek-V4 (`deepseek4`, e.g.
-`unsloth/DeepSeek-V4-Flash-0731-GGUF` — four parallel residual streams mixed
-per token, one shared key/value vector serving every query head, compressed
-attention blocks on top of a sliding window, and hash-routed experts),
-DeepSeek-V4.1 (`deepseek41`, e.g. `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` —
-the DeepSeek-V4 block with its compressed keys and indexer choices shared
-across runs of layers, and an n-gram-hash Engram embedding),
-GLM-5 (`glm-dsa`, e.g. `unsloth/GLM-5.2-GGUF` — absorbed multi-head latent
-attention over a compressed key/value cache, with a lightning indexer
-choosing which positions each layer attends), GLM-5.3-Flash (`glm5-next`,
-e.g. `unsloth/GLM-5.3-Flash-GGUF` — three-in-four Kimi Delta Attention
-layers alternating with that same absorbed latent attention, on a
-`hyper_connection.count`-stream residual bundle rather than a residual
-vector, over sigmoid-routed experts with a shared one. Nothing in it
-rotates, and its lightning indexer scores fixed _pools_ of
-`attention.indexer.kpool` positions rather than single positions, so the
-cut lands on pool boundaries), Kimi-K3 (`kimi-k3`, e.g.
-`unsloth/Kimi-K3-GGUF` — three-in-four delta-net layers alternating with
-latent attention, cross-layer residuals, and experts running in a latent
-space), and
-Phi-3
-(`phi3`, covering Phi-3 and Phi-4-mini — Llama-style attention and SwiGLU,
-but with the query/key/value projections fused into one `attn_qkv` tensor,
-the FFN gate and up projections fused into one `ffn_up` tensor, and LongRoPE
-frequency factors on a partially-rotated head), and Mistral 3 (`mistral3`,
-e.g. Ministral-3 — `llama`'s block shape plus YaRN RoPE scaling, a head
-width read from `attention.key_length` rather than derived from
-`n_embd / n_head`, and an attention temperature scale), and Mistral Large 4
-(`mistral-large4`, e.g. `unsloth/Mistral-Large-4-1T-A52B-GGUF` — despite the
-name, GLM-5's block rather than Mistral 3's, plus a learned per-head query
-scale, unrotated layers, key/value rows shared between layers, learned
-rotary frequencies and a final logit softcap), and MiniMax-M3
-(`minimax-m3`, e.g. `unsloth/MiniMax-M3.1-Flash-GGUF` — grouped-query
-attention with per-head query/key norms and half-rotated heads, block-sparse
-attention chosen per key/value group by a small indexer, and a shared-expert
-mixture with the `swiglu_oai` activation and NVFP4 experts), and Flint
-(`flint`, e.g. `unsloth/flint-v1.1-GGUF` — grouped-query attention with
-per-head query/key norms and a learned attention sink per head, rotated
-sliding-window layers beside unrotated full-attention ones, and a dense
-lead before sigmoid-routed experts with a shared expert), and Muse-Glimmer
-(`muse-glimmer`, e.g. `unsloth/Muse-Glimmer-30B-GGUF` — a dense GQA block
-with a norm on both sides of each sub-layer, per-head query/key norms, a
-sigmoid gate on the attention output, three rotated sliding-window layers
-to every unrotated full-attention one, and both a logit scale and final
-logit softcapping on the output), and Muse-Spark (`muse-spark`, e.g.
-`unsloth/Muse-Spark-Open-816B-A42B-GGUF` — Muse-Glimmer's attention in
-front of a mixture of experts that runs in a narrower latent space, with
-weightless post-norms and a norm-preserving residual in place of the
-plain add), and Inkling (`inkling`, e.g.
-`unsloth/Inkling-Small-GGUF` — a mixture-of-experts decoder that rotates
-nothing at all: position arrives through a learned per-head
-relative-position bias and a causal short convolution on the key/value
-projections and on each sub-layer's output, layers alternate
-sliding-window and full attention, and the routed experts share their
-weight normalization with two always-on shared ones), and Inkling 2
-(`inkling2` and `inkling2_loop`, e.g. `unsloth/Inkling-2-Mini-GGUF` —
-Inkling's rotation-free attention with block attention residuals in place of
-the plain residual stream, norm-clipped queries and keys, a per-query
-attention sink, SiTU experts and, in the loop variant, a core of layers run
-several times), and Nemotron-H
-(`nemotron_h_moe`, e.g.
-`bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF` — a hybrid whose
-blocks are a _single_ sub-layer each rather than the usual
-attention-plus-FFN pair: a selective state-space mixer, an unrotated
-attention, or a squared-ReLU mixture-of-experts FFN), and NemoChonk
-(`nemochonk`, e.g. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` — a gated
-delta product beside an unrotated multi-query attention with a lightning
-indexer, a latent mixture of experts, and three hyper-connected residual
-streams), and Ling 3.0
-(`bailingmoe3`, e.g. `bartowski/Ling-3.0-tiny-GGUF` — three-in-four Kimi
-Delta Attention layers alternating with gated, _rotated_ absorbed latent
-attention, over sigmoid-routed experts whose selection is group-limited:
-the experts form `expert_group_count` groups and only the best
-`expert_group_used_count` of them may serve a token), and Qwen-Image
-(`qwen_image`, e.g. `unsloth/Qwen-Image-2512-GGUF`, `flux2_klein`,
-`unsloth/FLUX.2-klein-base-4B-GGUF` with a `qwen3` encoder, `moss_image`,
-`unsloth/MOSS-Image-Base-GGUF` with a `qwen35` encoder, `minimax_h3_image`,
-`unsloth/MiniMax-H3-Image-GGUF` with a `qwen3vl` encoder, and `qwen_image_2_1`,
-`unsloth/Qwen-Image-2.1-GGUF` with a `qwen3vl` encoder — not a language model:
-a dual-stream diffusion transformer that denoises a latent picture under a
-prompt's hidden states, served with a `qwen2vl` text encoder and the
-Qwen-Image VAE beside it; see **Image generation**), and LTX-2.5
-(`ltxv`, `unsloth/LTX-2.5-GGUF` — an audio-video diffusion transformer served
-with a Gemma 4 text encoder, a video VAE, an audio VAE and vocoder, and a
-latent upscaler; see **Video generation**), and Qwen3-TTS (`qwen3tts`,
-`cstr/qwen3-tts-1.7b-base-GGUF` — a Qwen3 decoder that writes a 12 Hz
-speech codec's codes one frame at a time, served with the codec and a
-voice pack beside it; see **Speech generation**) — using
+Orangu serves GGUF models for twenty-seven servable architecture families.
+Use the file's `general.architecture` value to find its family. Run
+`orangu-server list` to see the `SUPPORTED` result for your installed build
+and local model. The check covers the architecture and tensor types that
+can be inspected from the GGUF header. Backend limits and required companion
+files still apply.
+
+### Supported GGUF architectures
+
+| Family | `general.architecture` |
+| :--- | :--- |
+| Llama-style text models | `llama`, `mistral`, `qwen2`, `qwen2vl`, `qwen3`, `qwen3moe`, `qwen3vl` |
+| Gemma | `gemma`, `gemma2`, `gemma3`, `gemma4` |
+| Gemma embeddings | `gemma-embedding`, `gemma-embedding2` |
+| Qwen 3.5 / 3.6 | `qwen35`, `qwen35moe` |
+| Qwen3-Next | `qwen3next` |
+| Qwen4 preview | `qwen4exp` |
+| DeepSeek-V4 and V4.1 | `deepseek4`, `deepseek41` |
+| GLM-5 and GLM-5.3-Flash | `glm-dsa`, `glm5-next`, `glm5next` |
+| Kimi K3 | `kimi-k3` |
+| Phi-3 and Phi-4-mini | `phi3` |
+| Ministral 3 | `mistral3` |
+| Mistral Large 4 | `mistral-large4` |
+| MiniMax M3 | `minimax-m3` |
+| Flint | `flint` |
+| IBM Granite | `granite` |
+| Muse Glimmer and Muse Spark | `muse-glimmer`, `muse-spark` |
+| Inkling and Inkling 2 | `inkling`, `inkling2`, `inkling2_loop` |
+| Nemotron-H | `nemotron_h`, `nemotron_h_moe` |
+| NemoChonk | `nemochonk` |
+| Ling 3.0 | `bailingmoe3` |
+| [Image generation](#image-generation) | `qwen_image`, `qwen_image_2_1`, `flux2_klein`, `moss_image`, `minimax_h3_image` |
+| [Video generation](#video-generation) | `ltxv` |
+| [Speech generation](#speech-generation) | `qwen3tts` |
+
+The Llama-style `qwen2vl` and `qwen3vl` entries cover their text backbones
+with text-only input. The Gemma embedding entries are embeddings-only.
+`qwen4exp` runs on the CPU. [DFlash](#dflash-drafts) uses `dflash` for draft
+sidecars paired with a target model. See the [engine guide](../../ENGINE.md)
+for implementation details.
+
+### Model files and tensor types
+
+Supported tensor types include
 `F32`/`F16`/`BF16`/`F8_E4M3`/`MXFP8`/`Q8_0`/`Q4_0`/`Q5_0`/`MXFP4`/`NVFP4`/`Q2_0`/`PQ2_0`/`PTQ1_0`/`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` and the
 `IQ1_S`/`IQ1_M`/`IQ1_XS`/`IQ1_XXS`/`IQ1_XXXS`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_NL`/`IQ4_XS` tensors. Weight matrices and embedding tables are read lazily from the
 memory-mapped file (dequantized one row at a time, on demand) rather than
