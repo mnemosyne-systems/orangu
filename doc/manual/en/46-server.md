@@ -5661,7 +5661,7 @@ Naming an active session explicitly refuses rather than deleting it. `-y`/`--yes
 ## Encrypting a password or token
 
 ```sh
-orangu-server encrypt postgresql://reader@db.example.com/helpdesk
+orangu-server encrypt 'postgresql://reader@db.example.com/helpdesk?sslmode=require'
 orangu-server encrypt https://docs.example.com/mcp
 ```
 

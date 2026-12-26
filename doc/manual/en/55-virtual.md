@@ -134,7 +134,7 @@ path = /srv/handbook
 
 [virtual:postgresql:tickets]
 model = tickets.gguf
-url = postgresql://reader:enc-v1-8fJk2…@db.example.com/helpdesk
+url = postgresql://reader:enc-v1-8fJk2…@db.example.com/helpdesk?sslmode=require
 query = SELECT source, title, body FROM search_tickets($1, $2)
 ```
 
@@ -414,7 +414,9 @@ GRANT SELECT ON tickets TO reader;
 **TLS** is used when the URL has `sslmode=require` or the server offers it,
 and the server's certificate must be one the machine trusts. For a certificate
 of your own, set `SSL_CERT_FILE` to it, or use `sslmode=disable` on a
-connection that does not leave the machine.
+connection that does not leave the machine. Without `sslmode=require` a server
+that offers no TLS is used as it is, and can ask for the password in plain
+text: set it for every server that is not on this machine.
 
 **In the configuration file** ` #` and ` ;` (after a space) start a comment,
 also inside a query. Put a query that needs either into a function or a view.
