@@ -268,6 +268,42 @@ impl KvCache {
     }
 }
 
+/// How the values of the KV cache are stored, where that differs
+/// from the keys. Values take 4 bits with little loss. Keys do not, as they
+/// decide which rows attention reads at all, so `q4_0` is only offered here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvValues {
+    F32,
+    Q8_0,
+    /// 4-bit block-quantized. **Lossy**, and more so than `q8_0`.
+    Q4_0,
+}
+
+impl KvValues {
+    /// The accepted spellings, comma-separated.
+    pub const ACCEPTED: &'static str = "f32, q8_0, q4_0";
+
+    /// Parses one of the names, or `None` for anything else.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "f32" => Some(KvValues::F32),
+            "q8_0" | "q8" => Some(KvValues::Q8_0),
+            "q4_0" | "q4" => Some(KvValues::Q4_0),
+            _ => None,
+        }
+    }
+
+    /// This value as a row format.
+    pub fn row_format(self) -> crate::engine::kv_rows::RowFormat {
+        use crate::engine::kv_rows::RowFormat;
+        match self {
+            KvValues::F32 => RowFormat::F32,
+            KvValues::Q8_0 => RowFormat::Q8_0,
+            KvValues::Q4_0 => RowFormat::Q4_0,
+        }
+    }
+}
+
 /// The smallest and largest side a picture size may name. A size between
 /// them is drawn at the model's unit (rounded up, then cropped back) and
 /// capped to the largest area the model draws.

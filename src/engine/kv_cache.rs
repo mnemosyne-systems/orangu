@@ -21,6 +21,9 @@
 
 use std::sync::Mutex;
 
+use crate::engine::kv_pool::Side;
+use crate::engine::kv_rows::RowFormat;
+
 /// Converts a slice of `f32` KV values into little-endian `f16` bytes, for
 /// `LayerCache::sync_gpu`'s `f16` KV-mirror upload path — unlike the `f32`
 /// path, this genuinely *converts* values, not just reinterprets bytes.
@@ -95,33 +98,6 @@ pub fn f32_to_q8_0_bytes(data: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&q);
     }
     out
-}
-
-/// Rows in a device KV storage width back to `f32` — the inverse of
-/// [`f32_to_f16_bytes`] and [`f32_to_q8_0_bytes`] (a `Q8_0` block is an `f32`
-/// scale and 32 signed bytes).
-pub fn device_rows_to_f32(
-    raw: &[u8],
-    storage: crate::engine::backend::vulkan_shaders::KvStorage,
-) -> Vec<f32> {
-    use crate::engine::backend::vulkan_shaders::KvStorage;
-    match storage {
-        KvStorage::F32 => bytemuck::pod_collect_to_vec(raw),
-        KvStorage::F16 => raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| half::f16::from_le_bytes(b).to_f32())
-            .collect(),
-        KvStorage::Q8_0 => {
-            let mut out = Vec::with_capacity(raw.len() / 36 * 32);
-            for block in raw.as_chunks::<36>().0 {
-                let d = f32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-                out.extend(block[4..].iter().map(|&q| f32::from(q as i8) * d));
-            }
-            out
-        }
-    }
 }
 
 /// Rows `from..from + k.len() / kv_dim` as `f32`.
@@ -1027,14 +1003,10 @@ fn gpu_layer_bytes(
     kv_storage: crate::engine::backend::vulkan_shaders::KvStorage,
     align: u64,
 ) -> u64 {
-    let kv_bytes: u64 = match kv_storage {
-        crate::engine::backend::vulkan_shaders::KvStorage::F32 => (rows * kv_dim * 4) as u64,
-        crate::engine::backend::vulkan_shaders::KvStorage::F16 => (rows * kv_dim * 2) as u64,
-        crate::engine::backend::vulkan_shaders::KvStorage::Q8_0 => (rows * kv_dim / 32 * 36) as u64,
-    }
-    .max(1);
-    let v_off = kv_bytes.next_multiple_of(align.max(4));
-    v_off + kv_bytes + ((rows * n_head).max(1) * 4) as u64
+    let k_bytes = kv_storage.k.bytes_for(rows * kv_dim).max(1);
+    let v_bytes = kv_storage.v.bytes_for(rows * kv_dim).max(1);
+    let v_off = k_bytes.next_multiple_of(align.max(4));
+    v_off + v_bytes + ((rows * n_head).max(1) * 4) as u64
 }
 
 impl GpuLayerCache {
@@ -1071,38 +1043,22 @@ impl GpuLayerCache {
         kv_storage: crate::engine::backend::vulkan_shaders::KvStorage,
     ) -> Self {
         let capacity = rows;
-        // `Q8_0`'s 9-word (36-byte), 32-element blocks aren't expressible
-        // as a fixed per-element byte count the way `f32`/`f16` are — size
-        // by block count directly instead.
-        let kv_bytes: u64 = match kv_storage {
-            crate::engine::backend::vulkan_shaders::KvStorage::F32 => {
-                (capacity * kv_dim * 4) as u64
-            }
-            crate::engine::backend::vulkan_shaders::KvStorage::F16 => {
-                (capacity * kv_dim * 2) as u64
-            }
-            crate::engine::backend::vulkan_shaders::KvStorage::Q8_0 => {
-                debug_assert_eq!(
-                    (capacity * kv_dim) % 32,
-                    0,
-                    "q8_0 KV storage requires capacity * kv_dim to be a multiple of 32"
-                );
-                (capacity * kv_dim / 32 * 36) as u64
-            }
-        }
-        .max(1);
+        debug_assert!(
+            !kv_storage.has_blocks() || (capacity * kv_dim).is_multiple_of(32),
+            "block KV storage requires capacity * kv_dim to be a multiple of 32"
+        );
 
         // Pack k | v into one buffer, each region starting on a storage-
         // binding-aligned offset so a sub-range binding is valid.
         let align = (device.limits().min_storage_buffer_offset_alignment as u64).max(4);
         let k_off = 0u64;
-        let k_size = kv_bytes;
+        let k_size = kv_storage.k.bytes_for(capacity * kv_dim).max(1);
         let v_off = (k_off + k_size).next_multiple_of(align);
-        let v_size = kv_bytes;
+        let v_size = kv_storage.v.bytes_for(capacity * kv_dim).max(1);
         if crate::engine::env::flag_on("ORANGU_KV_TRACE") {
             eprintln!(
                 "[kv-trace] contiguous mirror for {capacity} positions x {kv_dim}: {:.1} MiB (backtrace: {})",
-                2.0 * kv_bytes as f64 / (1024.0 * 1024.0),
+                (k_size + v_size) as f64 / (1024.0 * 1024.0),
                 std::backtrace::Backtrace::force_capture()
                     .to_string()
                     .lines()
@@ -1162,16 +1118,8 @@ impl GpuLayerCache {
 ///
 /// The same arithmetic [`GpuLayerCache::new`] sizes a region with, named once
 /// so the grow-copy cannot disagree with the allocation it is copying between.
-fn row_bytes(
-    rows: usize,
-    kv_dim: usize,
-    kv_storage: crate::engine::backend::vulkan_shaders::KvStorage,
-) -> u64 {
-    match kv_storage {
-        crate::engine::backend::vulkan_shaders::KvStorage::F32 => (rows * kv_dim * 4) as u64,
-        crate::engine::backend::vulkan_shaders::KvStorage::F16 => (rows * kv_dim * 2) as u64,
-        crate::engine::backend::vulkan_shaders::KvStorage::Q8_0 => (rows * kv_dim / 32 * 36) as u64,
-    }
+fn row_bytes(rows: usize, kv_dim: usize, format: RowFormat) -> u64 {
+    format.bytes_for(rows * kv_dim)
 }
 
 fn mirror_rows_for(rows_needed: usize, capacity: usize) -> usize {
@@ -1490,7 +1438,6 @@ impl LayerCache {
     /// contiguous mirror in a storage this does not decode (`Q8_0`), or a
     /// paged layer whose pool keeps a ring.
     pub fn fetch_device_rows(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        use crate::engine::backend::vulkan_shaders::KvStorage;
         if self.pending_rows > 0 {
             return false;
         }
@@ -1506,16 +1453,15 @@ impl LayerCache {
         let Some(gpu) = self.gpu.as_ref() else {
             return false;
         };
-        if matches!(gpu.kv_storage, KvStorage::Q8_0)
-            || self.mirror_ring().is_some_and(|ring| missing > ring)
-        {
+        if gpu.kv_storage.has_blocks() || self.mirror_ring().is_some_and(|ring| missing > ring) {
             return false;
         }
         let storage = gpu.kv_storage;
-        let half = row_bytes(missing, self.kv_dim, storage);
+        let half = row_bytes(missing, self.kv_dim, storage.k);
+        let v_half = row_bytes(missing, self.kv_dim, storage.v);
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("orangu-server kv rows home"),
-            size: (2 * half).max(4),
+            size: (half + v_half).max(4),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1524,19 +1470,17 @@ impl LayerCache {
         });
         // The runs come in position order, so the staging holds the rows in
         // that order too: keys in its first half, values in its second.
-        let mut at = 0u64;
+        let (mut k_at, mut v_at) = (0u64, half);
         for run in self.mirror_write_runs(host_rows, missing) {
-            let from = row_bytes(run.dst_row as usize, self.kv_dim, storage);
-            let bytes = row_bytes(run.rows as usize, self.kv_dim, storage);
-            encoder.copy_buffer_to_buffer(&gpu.kv_buffer, gpu.k_off + from, &staging, at, bytes);
-            encoder.copy_buffer_to_buffer(
-                &gpu.kv_buffer,
-                gpu.v_off + from,
-                &staging,
-                half + at,
-                bytes,
-            );
-            at += bytes;
+            for (region, format, at) in [
+                (gpu.k_off, storage.k, &mut k_at),
+                (gpu.v_off, storage.v, &mut v_at),
+            ] {
+                let from = region + row_bytes(run.dst_row as usize, self.kv_dim, format);
+                let bytes = row_bytes(run.rows as usize, self.kv_dim, format);
+                encoder.copy_buffer_to_buffer(&gpu.kv_buffer, from, &staging, *at, bytes);
+                *at += bytes;
+            }
         }
         queue.submit(Some(encoder.finish()));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1557,18 +1501,9 @@ impl LayerCache {
                 .slice(..)
                 .get_mapped_range()
                 .unwrap_or_else(|err| crate::device_lost::fail(CONTEXT, err));
-            let decode = |bytes: &[u8]| -> Vec<f32> {
-                match storage {
-                    KvStorage::F32 => bytemuck::cast_slice(bytes).to_vec(),
-                    _ => bytemuck::cast_slice::<u8, u16>(bytes)
-                        .iter()
-                        .map(|&b| half::f16::from_bits(b).to_f32())
-                        .collect(),
-                }
-            };
             let half = half as usize;
-            let k = decode(&view[..half]);
-            let v = decode(&view[half..2 * half]);
+            let k = storage.k.to_f32(&view[..half]);
+            let v = storage.v.to_f32(&view[half..half + v_half as usize]);
             self.k.extend_from_slice(&k);
             self.v.extend_from_slice(&v);
         }
@@ -1579,7 +1514,6 @@ impl LayerCache {
     /// Whether [`Self::fetch_device_rows`] would bring this layer's
     /// device-only rows home, without fetching them.
     pub fn can_fetch_device_rows(&self) -> bool {
-        use crate::engine::backend::vulkan_shaders::KvStorage;
         let missing = self.len.saturating_sub(self.host_len());
         if missing == 0 {
             return true;
@@ -1596,8 +1530,7 @@ impl LayerCache {
                 && pool.device_pages().is_some();
         }
         self.gpu.as_ref().is_some_and(|gpu| {
-            !matches!(gpu.kv_storage, KvStorage::Q8_0)
-                && self.mirror_ring().is_none_or(|ring| missing <= ring)
+            !gpu.kv_storage.has_blocks() && self.mirror_ring().is_none_or(|ring| missing <= ring)
         })
     }
 
@@ -1639,14 +1572,18 @@ impl LayerCache {
             else {
                 return false;
             };
-            let at = row_bytes(in_page, kv_dim, storage);
-            runs.push((k_off + at, v_off + at, row_bytes(rows, kv_dim, storage)));
+            runs.push((
+                k_off + row_bytes(in_page, kv_dim, storage.k),
+                v_off + row_bytes(in_page, kv_dim, storage.v),
+                rows,
+            ));
             pos += rows;
         }
-        let half: u64 = runs.iter().map(|r| r.2).sum();
+        let half = row_bytes(missing, kv_dim, storage.k);
+        let v_half = row_bytes(missing, kv_dim, storage.v);
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("orangu-server kv page rows home"),
-            size: (2 * half).max(4),
+            size: (half + v_half).max(4),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1654,11 +1591,13 @@ impl LayerCache {
             label: Some("orangu-server kv page rows home"),
         });
         let buffer = &pages.layers[paged.layer];
-        let mut at = 0u64;
-        for &(k, v, bytes) in &runs {
-            encoder.copy_buffer_to_buffer(buffer, k, &staging, at, bytes);
-            encoder.copy_buffer_to_buffer(buffer, v, &staging, half + at, bytes);
-            at += bytes;
+        let (mut k_at, mut v_at) = (0u64, half);
+        for &(k, v, rows) in &runs {
+            for (from, format, at) in [(k, storage.k, &mut k_at), (v, storage.v, &mut v_at)] {
+                let bytes = row_bytes(rows, kv_dim, format);
+                encoder.copy_buffer_to_buffer(buffer, from, &staging, *at, bytes);
+                *at += bytes;
+            }
         }
         queue.submit(Some(encoder.finish()));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1681,8 +1620,8 @@ impl LayerCache {
                 .unwrap_or_else(|err| crate::device_lost::fail(CONTEXT, err));
             let half = half as usize;
             (
-                device_rows_to_f32(&view[..half], storage),
-                device_rows_to_f32(&view[half..2 * half], storage),
+                storage.k.to_f32(&view[..half]),
+                storage.v.to_f32(&view[half..half + v_half as usize]),
             )
         };
         staging.unmap();
@@ -1808,22 +1747,20 @@ impl LayerCache {
                 // possible again this copies a short prefix instead of reading
                 // off the end of a buffer.
                 let carried = old.synced_len.min(old.rows);
-                let synced_bytes = row_bytes(carried, kv_dim, kv_storage);
-                if synced_bytes > 0 {
-                    encoder.copy_buffer_to_buffer(
-                        &old.kv_buffer,
-                        old.k_off,
-                        &grown.kv_buffer,
-                        grown.k_off,
-                        synced_bytes,
-                    );
-                    encoder.copy_buffer_to_buffer(
-                        &old.kv_buffer,
-                        old.v_off,
-                        &grown.kv_buffer,
-                        grown.v_off,
-                        synced_bytes,
-                    );
+                for (from, to, format) in [
+                    (old.k_off, grown.k_off, kv_storage.k),
+                    (old.v_off, grown.v_off, kv_storage.v),
+                ] {
+                    let bytes = row_bytes(carried, kv_dim, format);
+                    if bytes > 0 {
+                        encoder.copy_buffer_to_buffer(
+                            &old.kv_buffer,
+                            from,
+                            &grown.kv_buffer,
+                            to,
+                            bytes,
+                        );
+                    }
                 }
                 queue.submit(std::iter::once(encoder.finish()));
                 grown.synced_len = carried;
@@ -1863,36 +1800,22 @@ impl LayerCache {
             .map(|run| {
                 let from = row_from + run.src_row as usize;
                 let to = from + run.rows as usize;
-                let k_rows = self.rows_between(from, to);
-                let v_rows = self.values_between(from, to);
-                let (k, v) = match storage.expect("mirror present when rows are pending") {
-                    crate::engine::backend::vulkan_shaders::KvStorage::F16 => {
-                        (f32_to_f16_bytes(&k_rows), f32_to_f16_bytes(&v_rows))
-                    }
-                    crate::engine::backend::vulkan_shaders::KvStorage::Q8_0 => {
-                        (f32_to_q8_0_bytes(&k_rows), f32_to_q8_0_bytes(&v_rows))
-                    }
-                    crate::engine::backend::vulkan_shaders::KvStorage::F32 => (
-                        bytemuck::cast_slice(&k_rows).to_vec(),
-                        bytemuck::cast_slice(&v_rows).to_vec(),
-                    ),
-                };
+                let storage = storage.expect("mirror present when rows are pending");
+                let k = self.device_rows_between(from, to, Side::Keys, storage);
+                let v = self.device_rows_between(from, to, Side::Values, storage);
                 (run.dst_row as u64, k, v)
             })
             .collect();
         let gpu = self.gpu.as_mut().expect("mirror present after growth");
         for (dst_row, k_bytes, v_bytes) in payload {
             let start = dst_row as usize * kv_dim;
-            // Local byte offset of `start` within each region, by storage
-            // format; `k_off`/`v_off` shift it to the region's base in the
-            // shared buffer.
-            let local = match gpu.kv_storage {
-                crate::engine::backend::vulkan_shaders::KvStorage::F16 => (start * 2) as u64,
-                crate::engine::backend::vulkan_shaders::KvStorage::Q8_0 => (start / 32 * 36) as u64,
-                crate::engine::backend::vulkan_shaders::KvStorage::F32 => (start * 4) as u64,
-            };
-            queue.write_buffer(&gpu.kv_buffer, gpu.k_off + local, &k_bytes);
-            queue.write_buffer(&gpu.kv_buffer, gpu.v_off + local, &v_bytes);
+            // `start` within each region, by its format; `k_off`/`v_off` shift
+            // it to the region's base in the shared buffer.
+            let storage = gpu.kv_storage;
+            let k_at = gpu.k_off + storage.k.bytes_for(start);
+            let v_at = gpu.v_off + storage.v.bytes_for(start);
+            queue.write_buffer(&gpu.kv_buffer, k_at, &k_bytes);
+            queue.write_buffer(&gpu.kv_buffer, v_at, &v_bytes);
         }
         if row_from < row_to {
             gpu.synced_len = self.len;
@@ -2012,6 +1935,21 @@ impl LayerCache {
     /// Appends one row behind the host's last, sealing the page it completes;
     /// `len` is untouched.
     fn append_host_row(&mut self, k: &[f32], v: &[f32]) {
+        self.join_sequence();
+        self.k.extend_from_slice(k);
+        self.v.extend_from_slice(v);
+        // A full tail becomes a page. Done here rather than lazily on the next
+        // read so that a page is sealed at the moment it stops changing, which
+        // is the property everything else about the pool is built on.
+        if let Some(paged) = self.paged.as_ref()
+            && self.k.len() / self.kv_dim == paged.rows_per_page
+        {
+            self.seal_tail();
+        }
+    }
+
+    /// Notes, before this layer's first row, that it writes rows.
+    fn join_sequence(&mut self) {
         if let Some(paged) = self.paged.as_mut()
             && !paged.joined
         {
@@ -2024,16 +1962,6 @@ impl LayerCache {
             // no prefix was ever reused.
             paged.joined = true;
             paged.seq.joins(paged.layer);
-        }
-        self.k.extend_from_slice(k);
-        self.v.extend_from_slice(v);
-        // A full tail becomes a page. Done here rather than lazily on the next
-        // read so that a page is sealed at the moment it stops changing, which
-        // is the property everything else about the pool is built on.
-        if let Some(paged) = self.paged.as_ref()
-            && self.k.len() / self.kv_dim == paged.rows_per_page
-        {
-            self.seal_tail();
         }
     }
 
@@ -2097,6 +2025,76 @@ impl LayerCache {
             self.deferred_rows = self.deferred_rows.saturating_sub(1);
             self.push_row(k, v);
         }
+    }
+
+    /// [`Self::fill_gpu_written`] with rows as the device stores them, for a
+    /// layer whose sealed pages are kept that way: a whole page is copied into
+    /// place, and only the rows of an unfinished one become `f32`.
+    pub fn fill_gpu_written_raw(&mut self, k_rows: &[u8], v_rows: &[u8]) {
+        let dim = self.kv_dim;
+        let Some((format_k, format_v, per_page)) = self.paged.as_ref().map(|paged| {
+            let pool = &paged.seq.pool;
+            (
+                pool.format_of(Side::Keys),
+                pool.format_of(Side::Values),
+                paged.rows_per_page,
+            )
+        }) else {
+            panic!("rows in a page's format for a layer without pages");
+        };
+        let (k_width, v_width) = (format_k.row_bytes(dim), format_v.row_bytes(dim));
+        assert!(
+            k_rows.len().is_multiple_of(k_width) && v_rows.len().is_multiple_of(v_width),
+            "filled rows are not whole positions"
+        );
+        let n = k_rows.len() / k_width;
+        assert_eq!(
+            n,
+            v_rows.len() / v_width,
+            "K and V must fill the same positions"
+        );
+        assert!(
+            n <= self.pending_rows,
+            "filling {n} positions when only {} were advanced unfilled",
+            self.pending_rows
+        );
+        let mut row = 0;
+        while row < n {
+            let held = self.k.len() / dim;
+            let take = (per_page - held).min(n - row);
+            let k = &k_rows[row * k_width..(row + take) * k_width];
+            let v = &v_rows[row * v_width..(row + take) * v_width];
+            self.pending_rows -= take;
+            self.deferred_rows = self.deferred_rows.saturating_sub(take);
+            if take == per_page {
+                self.join_sequence();
+                self.seal_page(|pool, layer, page, _, _| pool.fill_raw(layer, page, k, v));
+            } else {
+                let mut k_f32 = vec![0f32; take * dim];
+                let mut v_f32 = vec![0f32; take * dim];
+                format_k.decode(k, dim, &mut k_f32);
+                format_v.decode(v, dim, &mut v_f32);
+                for (k, v) in k_f32.chunks_exact(dim).zip(v_f32.chunks_exact(dim)) {
+                    self.append_host_row(k, v);
+                }
+            }
+            row += take;
+        }
+    }
+
+    /// Whether this layer's sealed pages hold rows as a device keeps `storage`
+    /// ones, so a device's rows need no conversion on their way into them.
+    pub fn pages_hold_device_rows(
+        &self,
+        storage: crate::engine::backend::vulkan_shaders::KvStorage,
+    ) -> bool {
+        self.paged.as_ref().is_some_and(|paged| {
+            let pool = &paged.seq.pool;
+            paged.compact
+                && self.stride == 1
+                && pool.format_of(Side::Keys) == storage.k
+                && pool.format_of(Side::Values) == storage.v
+        })
     }
 
     /// Records that every row the host now holds is already on the device
@@ -2265,7 +2263,6 @@ impl LayerCache {
         if paged.seq.pool.layers()[paged.layer].ring.is_some() {
             return;
         }
-        let rows = paged.rows_per_page;
         let kv_dim = self.kv_dim;
         // The tail needs a page too. The kernels resolve *every* position they
         // read through the block table, including the ones in a page that is
@@ -2315,17 +2312,7 @@ impl LayerCache {
             while i + n < paged.full_pages && paged.pages[i + n] == first + n as u32 {
                 n += 1;
             }
-            let per = rows * kv_dim;
-            let base = first as usize * per;
-            let span = n * per;
-            paged.seq.pool.fill_device_rows(
-                queue,
-                paged.layer,
-                first,
-                0,
-                &paged.seq.pool.page_k_all(paged.layer)[base..base + span],
-                &paged.seq.pool.page_v_all(paged.layer)[base..base + span],
-            );
+            paged.seq.pool.upload_pages(queue, paged.layer, first, n);
             i += n;
         }
         paged.device_synced = paged.full_pages;
@@ -2537,15 +2524,8 @@ impl LayerCache {
     /// the range — which is a copy the contiguous path does not pay, bounded by
     /// the range being uploaded (one row per decode step, one prefill's worth
     /// on the first sync).
-    fn rows_between(&self, from: usize, to: usize) -> std::borrow::Cow<'_, [f32]> {
-        self.rows_between_side(from, to, true)
-    }
-
-    fn values_between(&self, from: usize, to: usize) -> std::borrow::Cow<'_, [f32]> {
-        self.rows_between_side(from, to, false)
-    }
-
-    fn rows_between_side(&self, from: usize, to: usize, keys: bool) -> std::borrow::Cow<'_, [f32]> {
+    fn rows_between(&self, from: usize, to: usize, side: Side) -> std::borrow::Cow<'_, [f32]> {
+        let keys = side == Side::Keys;
         if self.paged.is_none() {
             let buf = if keys { &self.k } else { &self.v };
             assert!(
@@ -2560,10 +2540,107 @@ impl LayerCache {
             return std::borrow::Cow::Borrowed(&buf[from * self.kv_dim..to * self.kv_dim]);
         }
         let mut out = Vec::with_capacity((to - from) * self.kv_dim);
-        for r in from..to {
+        let sealed = if self.has_compact_rows() {
+            self.sealed_rows().clamp(from, to)
+        } else {
+            from
+        };
+        if sealed > from {
+            let dim = self.kv_dim;
+            out.resize((sealed - from) * dim, 0.0);
+            let paged = self.paged.as_ref().expect("a compact layer is paged");
+            let format = paged.seq.pool.format_of(side);
+            let mut rest = &mut out[..];
+            for (raw, rows) in self.sealed_runs(from, sealed, side) {
+                let (this, later) = rest.split_at_mut(rows * dim);
+                format.decode(raw, dim, this);
+                rest = later;
+            }
+        }
+        for r in sealed..to {
             out.extend_from_slice(if keys { self.row_k(r) } else { self.row_v(r) });
         }
         std::borrow::Cow::Owned(out)
+    }
+
+    /// The stored bytes of the sealed rows `from..to`, page by page, each with
+    /// the rows it covers.
+    fn sealed_runs(
+        &self,
+        from: usize,
+        to: usize,
+        side: Side,
+    ) -> impl Iterator<Item = (&[u8], usize)> {
+        let paged = self.paged.as_ref().expect("sealed rows are in pages");
+        let per_page = paged.rows_per_page;
+        let row_bytes = paged.seq.pool.format_of(side).row_bytes(self.kv_dim);
+        let mut row = from;
+        std::iter::from_fn(move || {
+            (row < to).then(|| {
+                let first = row % per_page;
+                let rows = (per_page - first).min(to - row);
+                let page =
+                    paged
+                        .seq
+                        .pool
+                        .pages_raw(paged.layer, paged.pages[row / per_page], 1, side);
+                row += rows;
+                (&page[first * row_bytes..][..rows * row_bytes], rows)
+            })
+        })
+    }
+
+    /// Rows `from..to` in a device's `storage`: sealed rows held that way go as
+    /// they are, the rest are converted.
+    fn device_rows_between(
+        &self,
+        from: usize,
+        to: usize,
+        side: Side,
+        storage: crate::engine::backend::vulkan_shaders::KvStorage,
+    ) -> Vec<u8> {
+        let format = storage.of(side);
+        let stored_alike = self
+            .paged
+            .as_ref()
+            .is_some_and(|paged| paged.compact && paged.seq.pool.format_of(side) == format);
+        if !stored_alike {
+            return format.to_bytes(&self.rows_between(from, to, side));
+        }
+        let sealed = self.sealed_rows().clamp(from, to);
+        let mut out = Vec::with_capacity(row_bytes(to - from, self.kv_dim, format) as usize);
+        for (raw, _) in self.sealed_runs(from, sealed, side) {
+            out.extend_from_slice(raw);
+        }
+        if sealed < to {
+            out.extend_from_slice(&format.to_bytes(&self.rows_between(sealed, to, side)));
+        }
+        out
+    }
+
+    /// How this layer's sealed rows are stored on the host.
+    fn host_format(&self, side: Side) -> RowFormat {
+        self.paged
+            .as_ref()
+            .map_or(RowFormat::F32, |paged| paged.seq.pool.format_of(side))
+    }
+
+    /// Appends one side of the first `rows` rows to `out` in this layer's own
+    /// `format`: sealed rows as they are stored, the tail encoded.
+    fn append_rows_in(&self, format: RowFormat, rows: usize, side: Side, out: &mut Vec<u8>) {
+        if self.kv_dim == 0 || rows == 0 {
+            return;
+        }
+        let sealed = self.sealed_rows().min(rows);
+        if sealed > 0 {
+            for (raw, _) in self.sealed_runs(0, sealed, side) {
+                out.extend_from_slice(raw);
+            }
+        }
+        let tail = self.rows_between(sealed, rows, side);
+        let at = out.len();
+        out.resize(at + (rows - sealed) * format.row_bytes(self.kv_dim), 0);
+        format.encode(&tail, self.kv_dim, &mut out[at..]);
     }
 
     /// The first `rows` rows as one contiguous buffer, whichever layout they
@@ -2629,14 +2706,24 @@ impl LayerCache {
     /// the pool: a page becomes shareable when it is sealed, and a page that is
     /// still being appended to is precisely what must not be shared.
     fn seal_tail(&mut self) {
+        debug_assert!(
+            self.paged
+                .as_ref()
+                .is_none_or(|paged| self.k.len() / self.kv_dim == paged.rows_per_page),
+            "only a full tail is sealed"
+        );
+        self.seal_page(|pool, layer, page, k, v| pool.fill(layer, page, k, v));
+    }
+
+    /// Completes this layer's next page, which `fill` writes from the tail or
+    /// from rows of its own, unless its content is resident already.
+    fn seal_page(
+        &mut self,
+        fill: impl FnOnce(&crate::engine::kv_pool::KvPool, usize, u32, &[f32], &[f32]),
+    ) {
         let Some(paged) = self.paged.as_mut() else {
             return;
         };
-        debug_assert_eq!(
-            self.k.len() / self.kv_dim,
-            paged.rows_per_page,
-            "only a full tail is sealed"
-        );
         // The page for this logical index, taken from the pool by whichever
         // layer reaches it first. Every layer writes its own region of the same
         // page, and the last one to do so seals it.
@@ -2646,7 +2733,7 @@ impl LayerCache {
             paged.pages.push(page);
         }
         if !already {
-            paged.seq.pool.fill(paged.layer, page, &self.k, &self.v);
+            fill(&paged.seq.pool, paged.layer, page, &self.k, &self.v);
             paged.seq.layer_filled(index);
         }
         // Complete now: the rows it covers are all written, so host reads move
@@ -3659,7 +3746,7 @@ impl KvCache {
             first: usize,
             rows: usize,
             at: u64,
-            bytes: u64,
+            bytes: [u64; 2],
         }
         let mut pulls = Vec::new();
         let mut total = 0u64;
@@ -3676,7 +3763,8 @@ impl KvCache {
                 continue;
             }
             let rows = last - first;
-            let bytes = row_bytes(rows, layer.kv_dim, gpu.kv_storage);
+            let bytes = [gpu.kv_storage.k, gpu.kv_storage.v]
+                .map(|format| row_bytes(rows, layer.kv_dim, format));
             pulls.push(Pull {
                 layer: i,
                 first,
@@ -3684,7 +3772,7 @@ impl KvCache {
                 at: total,
                 bytes,
             });
-            total += bytes * 2;
+            total += bytes[0] + bytes[1];
         }
         if pulls.is_empty() {
             return;
@@ -3700,30 +3788,22 @@ impl KvCache {
         for p in &pulls {
             let layer = &self.layers[p.layer];
             let gpu = layer.gpu.as_ref().expect("selected above");
-            let skip = row_bytes(p.first, layer.kv_dim, gpu.kv_storage);
-            encoder.copy_buffer_to_buffer(
-                &gpu.kv_buffer,
-                gpu.k_off + skip,
-                &staging,
-                p.at,
-                p.bytes,
-            );
-            encoder.copy_buffer_to_buffer(
-                &gpu.kv_buffer,
-                gpu.v_off + skip,
-                &staging,
-                p.at + p.bytes,
-                p.bytes,
-            );
+            for (region, format, at, bytes) in [
+                (gpu.k_off, gpu.kv_storage.k, p.at, p.bytes[0]),
+                (gpu.v_off, gpu.kv_storage.v, p.at + p.bytes[0], p.bytes[1]),
+            ] {
+                let from = region + row_bytes(p.first, layer.kv_dim, format);
+                encoder.copy_buffer_to_buffer(&gpu.kv_buffer, from, &staging, at, bytes);
+            }
         }
         let words = vulkan.submit_and_read_at(encoder, &staging, 0, (total / 4) as usize);
         let raw: &[u8] = bytemuck::cast_slice(&words);
         for p in &pulls {
             let layer = &mut self.layers[p.layer];
             let storage = layer.gpu.as_ref().expect("selected above").kv_storage;
-            let (at, n) = (p.at as usize, p.bytes as usize);
-            let k = device_rows_to_f32(&raw[at..at + n], storage);
-            let v = device_rows_to_f32(&raw[at + n..at + 2 * n], storage);
+            let (k_at, v_at) = (p.at as usize, (p.at + p.bytes[0]) as usize);
+            let k = storage.k.to_f32(&raw[k_at..v_at]);
+            let v = storage.v.to_f32(&raw[v_at..v_at + p.bytes[1] as usize]);
             debug_assert_eq!(k.len(), p.rows * layer.kv_dim);
             layer.k.extend_from_slice(&k);
             layer.v.extend_from_slice(&v);
@@ -3760,7 +3840,9 @@ impl KvCache {
         // for each contiguous stretch of rows.
         struct Source<'a> {
             buffer: &'a wgpu::Buffer,
-            runs: Vec<(u64, u64, u64)>,
+            /// Where a stretch's keys and its values start, and its rows.
+            runs: Vec<(u64, u64, usize)>,
+            kv_dim: usize,
             storage: crate::engine::backend::vulkan_shaders::KvStorage,
         }
         let mut sources: Vec<(usize, u32, Source<'_>)> = Vec::new();
@@ -3771,7 +3853,7 @@ impl KvCache {
                     return;
                 }
                 if pool.layers()[l].ring.is_none() {
-                    let Some((k, v, stride)) = pool.device_page_offsets(l, page) else {
+                    let Some((k, v, _)) = pool.device_page_offsets(l, page) else {
                         return;
                     };
                     sources.push((
@@ -3779,7 +3861,8 @@ impl KvCache {
                         page,
                         Source {
                             buffer: &device_pages.layers[l],
-                            runs: vec![(k, v, stride)],
+                            runs: vec![(k, v, page_tokens)],
+                            kv_dim: layer.kv_dim,
                             storage: device_pages.storage,
                         },
                     ));
@@ -3796,9 +3879,12 @@ impl KvCache {
                     .mirror_write_runs(first, page_tokens)
                     .iter()
                     .map(|run| {
-                        let at = row_bytes(run.dst_row as usize, layer.kv_dim, gpu.kv_storage);
-                        let len = row_bytes(run.rows as usize, layer.kv_dim, gpu.kv_storage);
-                        (gpu.k_off + at, gpu.v_off + at, len)
+                        let row = run.dst_row as usize;
+                        (
+                            gpu.k_off + row_bytes(row, layer.kv_dim, gpu.kv_storage.k),
+                            gpu.v_off + row_bytes(row, layer.kv_dim, gpu.kv_storage.v),
+                            run.rows as usize,
+                        )
                     })
                     .collect();
                 sources.push((
@@ -3807,6 +3893,7 @@ impl KvCache {
                     Source {
                         buffer: &gpu.kv_buffer,
                         runs,
+                        kv_dim: layer.kv_dim,
                         storage: gpu.kv_storage,
                     },
                 ));
@@ -3814,7 +3901,10 @@ impl KvCache {
         }
         let total: u64 = sources
             .iter()
-            .flat_map(|(_, _, s)| s.runs.iter().map(|r| r.2 * 2))
+            .map(|(_, _, s)| {
+                let rows = s.runs.iter().map(|r| r.2).sum();
+                row_bytes(rows, s.kv_dim, s.storage.k) + row_bytes(rows, s.kv_dim, s.storage.v)
+            })
             .sum();
         let (device, _) = vulkan.device_and_queue();
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3829,22 +3919,28 @@ impl KvCache {
         let mut placed = Vec::with_capacity(sources.len());
         for (_, _, src) in &sources {
             let k_at = at;
-            for &(k, _, len) in &src.runs {
+            for &(k, _, rows) in &src.runs {
+                let len = row_bytes(rows, src.kv_dim, src.storage.k);
                 encoder.copy_buffer_to_buffer(src.buffer, k, &staging, at, len);
                 at += len;
             }
             let v_at = at;
-            for &(_, v, len) in &src.runs {
+            for &(_, v, rows) in &src.runs {
+                let len = row_bytes(rows, src.kv_dim, src.storage.v);
                 encoder.copy_buffer_to_buffer(src.buffer, v, &staging, at, len);
                 at += len;
             }
-            placed.push((k_at as usize, v_at as usize, (v_at - k_at) as usize));
+            placed.push((k_at as usize..v_at as usize, v_at as usize..at as usize));
         }
         let words = vulkan.submit_and_read_at(encoder, &staging, 0, (total / 4) as usize);
         let raw: &[u8] = bytemuck::cast_slice(&words);
-        for ((l, page, src), (k_at, v_at, n)) in sources.iter().zip(placed) {
-            let k = device_rows_to_f32(&raw[k_at..k_at + n], src.storage);
-            let v = device_rows_to_f32(&raw[v_at..v_at + n], src.storage);
+        for ((l, page, src), (k, v)) in sources.iter().zip(placed) {
+            let (k, v) = (&raw[k], &raw[v]);
+            if self.layers[*l].pages_hold_device_rows(src.storage) {
+                pool.fill_raw(*l, *page, k, v);
+                continue;
+            }
+            let (k, v) = (src.storage.k.to_f32(k), src.storage.v.to_f32(v));
             pool.fill(*l, *page, &k, &v);
         }
         paged.seq.seal_filled(&todo);
@@ -4161,6 +4257,50 @@ impl KvCache {
         }
         self.recent_tokens.clone_from(&src.recent_tokens);
         true
+    }
+
+    /// This cache's first `len` positions without the `step` after `keep`, in
+    /// `into`, a fresh contiguous cache. The keys behind the gap go through
+    /// `move_back`, whole rows at a time, to stand at their new positions.
+    ///
+    /// The moved rows are not those of a fresh read, as their values were
+    /// computed with the dropped tokens in view. They may serve the reply
+    /// they came from and never be shared. `None` where rows are not one per
+    /// token in every layer, or the host does not hold them all.
+    pub fn without_span(
+        &self,
+        mut into: KvCache,
+        keep: usize,
+        step: usize,
+        len: usize,
+        move_back: impl Fn(&mut [f32]) + Sync,
+    ) -> Option<KvCache> {
+        if !self.recurrent.is_empty()
+            || self.remote.is_some()
+            || !self.recent_tokens.is_empty()
+            || self.layers.len() != into.layers.len()
+            || self.layers.iter().any(|l| l.stride != 1)
+            || len > self.host_committed_len()
+            || keep + step >= len
+        {
+            return None;
+        }
+        use rayon::prelude::*;
+        into.layers
+            .par_iter_mut()
+            .zip(self.layers.par_iter())
+            .filter(|(_, src)| src.len > 0)
+            .for_each(|(dst, src)| {
+                let d = src.kv_dim;
+                let (mut k, mut v) = src.flatten(len);
+                k.drain(keep * d..(keep + step) * d);
+                v.drain(keep * d..(keep + step) * d);
+                move_back(&mut k[keep * d..]);
+                for (k, v) in k.chunks_exact(d).zip(v.chunks_exact(d)) {
+                    dst.push(k, v);
+                }
+            });
+        Some(into)
     }
 
     /// Takes `src`'s first `len` token positions as this cache's own, moving
@@ -4705,12 +4845,27 @@ impl KvCache {
     /// slot and a pooled one now agree on what a cache is worth.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(KV_CACHE_MAGIC);
+        // A cache over compact pages names each layer's formats and writes its
+        // rows in them; any other keeps the first version's bytes.
+        let compact = self.layers.iter().any(LayerCache::has_compact_rows);
+        out.extend_from_slice(if compact {
+            KV_CACHE_COMPACT_MAGIC
+        } else {
+            KV_CACHE_MAGIC
+        });
         push_u32(&mut out, self.layers.len() as u32);
         for l in &self.layers {
             let rows = l.len.min(l.host_len());
             push_u32(&mut out, l.kv_dim as u32);
             push_u32(&mut out, rows as u32);
+            if compact {
+                for side in [Side::Keys, Side::Values] {
+                    let format = l.host_format(side);
+                    push_u32(&mut out, format.file_tag());
+                    l.append_rows_in(format, rows, side, &mut out);
+                }
+                continue;
+            }
             // Through `flatten`, because a paged layer's `k` is only its tail
             // and a snapshot written from that would restore a fraction of the
             // conversation while claiming the whole of it.
@@ -4749,9 +4904,11 @@ impl KvCache {
     /// restore" and falls back to a normal prefill.
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
         let mut cur = ByteReader::new(bytes);
-        if cur.take(KV_CACHE_MAGIC.len())? != KV_CACHE_MAGIC {
-            anyhow::bail!("not an orangu KV-cache blob (bad magic)");
-        }
+        let compact = match cur.take(KV_CACHE_MAGIC.len())? {
+            magic if magic == KV_CACHE_MAGIC => false,
+            magic if magic == KV_CACHE_COMPACT_MAGIC => true,
+            _ => anyhow::bail!("not an orangu KV-cache blob (bad magic)"),
+        };
         let n_layer = cur.u32()? as usize;
         let mut layers = Vec::with_capacity(n_layer);
         for _ in 0..n_layer {
@@ -4760,8 +4917,14 @@ impl KvCache {
             let n = len
                 .checked_mul(kv_dim)
                 .ok_or_else(|| anyhow::anyhow!("KV layer dimensions overflow"))?;
-            let k = cur.f32s(n)?;
-            let v = cur.f32s(n)?;
+            let mut side = || {
+                if compact {
+                    cur.rows_in_format(len, kv_dim, n)
+                } else {
+                    cur.f32s(n)
+                }
+            };
+            let (k, v) = (side()?, side()?);
             layers.push(LayerCache::from_parts(kv_dim, len, k, v));
         }
         let n_rec = cur.u32()? as usize;
@@ -4815,6 +4978,8 @@ impl KvCache {
 }
 
 const KV_CACHE_MAGIC: &[u8] = b"ORGUKVC1";
+/// A blob whose layers each say how their keys and values are stored.
+const KV_CACHE_COMPACT_MAGIC: &[u8] = b"ORGUKVC2";
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -4858,6 +5023,29 @@ impl<'a> ByteReader<'a> {
     fn u32(&mut self) -> anyhow::Result<u32> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// `rows` rows of `kv_dim`, `count` elements in all, behind the tag of the
+    /// format they are in.
+    fn rows_in_format(
+        &mut self,
+        rows: usize,
+        kv_dim: usize,
+        count: usize,
+    ) -> anyhow::Result<Vec<f32>> {
+        let tag = self.u32()?;
+        let format = RowFormat::from_file_tag(tag)
+            .ok_or_else(|| anyhow::anyhow!("unknown KV row format {tag}"))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = rows
+            .checked_mul(format.row_bytes(kv_dim))
+            .ok_or_else(|| anyhow::anyhow!("KV layer dimensions overflow"))?;
+        let raw = self.take(bytes)?;
+        let mut out = vec![0f32; count];
+        format.decode(raw, kv_dim, &mut out);
+        Ok(out)
     }
 
     fn f32s(&mut self, count: usize) -> anyhow::Result<Vec<f32>> {
@@ -6112,6 +6300,79 @@ mod tests {
         let _ = compact.layers[0].key_at(1, 0, 8);
     }
 
+    /// Rows arriving as the device stores them, in uneven pieces, leave what
+    /// the same rows pushed one at a time do, and go out to a mirror the same.
+    #[test]
+    fn raw_device_rows_fill_a_compact_cache_like_pushed_ones() {
+        use crate::engine::backend::vulkan_shaders::KvStorage;
+        use crate::engine::kv_pool::{HostFormats, KvPool, LayerGeometry, Policy};
+        use std::sync::Arc;
+        const KV: usize = 32;
+        const ROWS: usize = 23;
+        for storage in [KvStorage::F16, KvStorage::Q8_0] {
+            let format = storage.k;
+            let build = || {
+                let geometry = LayerGeometry {
+                    kv_dim: KV,
+                    stride: 1,
+                    ring: None,
+                };
+                let formats = HostFormats {
+                    k: format,
+                    v: format,
+                };
+                let pool = Arc::new(KvPool::with_formats(
+                    16,
+                    4,
+                    vec![geometry],
+                    Policy::Lru,
+                    Some(formats),
+                ));
+                KvCache::new_with_strided_dims(64, &strided_dims(&pool))
+                    .try_into_paged(pool, 0)
+                    .unwrap_or_else(|_| panic!("test pool has room"))
+            };
+            let k: Vec<f32> = (0..ROWS * KV).map(|i| (i as f32 * 0.37).sin()).collect();
+            let v: Vec<f32> = k.iter().map(|x| x * -0.25).collect();
+            let encode = |rows: &[f32]| {
+                let mut raw = vec![0u8; rows.len() / KV * format.row_bytes(KV)];
+                format.encode(rows, KV, &mut raw);
+                raw
+            };
+            let (mut pushed, mut filled) = (build(), build());
+            for (k, v) in k.as_chunks::<KV>().0.iter().zip(v.as_chunks::<KV>().0) {
+                pushed.layers[0].push(k, v);
+            }
+            let layer = &mut filled.layers[0];
+            assert!(layer.pages_hold_device_rows(storage));
+            // Starts and ends inside pages, on their edges, and across several.
+            let mut at = 0;
+            for n in [3, 1, 9, 3, 7] {
+                layer.advance_gpu_written(n);
+                let rows = at * KV..(at + n) * KV;
+                layer.fill_gpu_written_raw(&encode(&k[rows.clone()]), &encode(&v[rows]));
+                at += n;
+            }
+            assert_eq!(at, ROWS);
+            assert_eq!(layer.pending_rows, 0);
+            let (pushed, filled) = (&pushed.layers[0], &filled.layers[0]);
+            for (side, rows) in [(Side::Keys, &k), (Side::Values, &v)] {
+                let want = pushed.device_rows_between(1, ROWS, side, storage);
+                let got = filled.device_rows_between(1, ROWS, side, storage);
+                if storage == KvStorage::F16 {
+                    assert_eq!(got, want);
+                    assert_eq!(got, encode(&rows[KV..]));
+                }
+                // A scale can move by a rounding where a row passed through
+                // `f32`; a value by no more than that.
+                let (got, want) = (format.to_f32(&got), format.to_f32(&want));
+                for (got, want) in got.iter().zip(&want) {
+                    assert!((got - want).abs() < 1e-5, "{storage:?}: {got} for {want}");
+                }
+            }
+        }
+    }
+
     /// The tail needs no decoding, and a rollback into a sealed page brings
     /// its kept rows back as a tail.
     #[test]
@@ -6121,7 +6382,8 @@ mod tests {
             compact.layers[0].key_at(9, 0, 8),
             plain.layers[0].key_at(9, 0, 8)
         );
-        assert_eq!(compact.to_bytes(), plain.to_bytes());
+        let saved = |cache: &KvCache| KvCache::from_bytes(&cache.to_bytes()).unwrap().to_bytes();
+        assert_eq!(saved(&compact), plain.to_bytes());
 
         let mut copy = KvCache::new_with_strided_dims(64, &strided_dims(&pool))
             .try_into_paged(pool.clone(), 0)
@@ -6129,12 +6391,12 @@ mod tests {
         assert!(copy.push_prefix_from(&compact, 9));
         let mut want = KvCache::new_with_strided_dims(64, &[(8, 1)]);
         want.copy_prefix_from(&plain, 9);
-        assert_eq!(copy.to_bytes(), want.to_bytes());
+        assert_eq!(saved(&copy), want.to_bytes());
 
         for keep in [10, 6, 4, 1] {
             plain.truncate(keep).unwrap();
             compact.truncate(keep).unwrap();
-            assert_eq!(compact.to_bytes(), plain.to_bytes(), "at {keep}");
+            assert_eq!(saved(&compact), plain.to_bytes(), "at {keep}");
         }
     }
 
@@ -7169,14 +7431,19 @@ mod tests {
     fn row_bytes_agrees_with_the_allocation_for_every_storage() {
         use crate::engine::backend::vulkan_shaders::KvStorage;
         let (rows, kv_dim, n_head) = (64, 128, 4);
-        for storage in [KvStorage::F32, KvStorage::F16, KvStorage::Q8_0] {
-            let region = row_bytes(rows, kv_dim, storage);
+        let q4_values = KvStorage {
+            v: RowFormat::Q4_0,
+            ..KvStorage::Q8_0
+        };
+        for storage in [KvStorage::F32, KvStorage::F16, KvStorage::Q8_0, q4_values] {
+            let k = row_bytes(rows, kv_dim, storage.k);
+            let v = row_bytes(rows, kv_dim, storage.v);
             // `gpu_layer_bytes` is the independently-written sizing the
             // footprint report uses: two regions plus the scratch.
             let whole = gpu_layer_bytes(rows, kv_dim, n_head, storage, 4);
             assert_eq!(
                 whole,
-                region.max(1).next_multiple_of(4) + region.max(1) + (rows * n_head * 4) as u64,
+                k.next_multiple_of(4) + v + (rows * n_head * 4) as u64,
                 "{storage:?}"
             );
         }

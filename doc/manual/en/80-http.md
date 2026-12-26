@@ -2396,9 +2396,10 @@ curl -s -X POST 'localhost:8100/slots/pool?action=save' \
 
 `restore` answers with `n_restored`. A missing file, one saved by another
 model, or one whose page size differs restores nothing, without an error; a
-page the pool already holds or has no room for is skipped. A pool that keeps
-its host pages in a compact format (`kv_cache` on the CPU backend) is not
-saved. `501` when the server keeps no paged pool or slot persistence is off;
+page the pool already holds or has no room for is skipped. A file that is cut
+short or damaged restores nothing. Pages are written in the format the pool
+holds them in, so `kv_cache = q8_0` also makes the file smaller, and a server
+with another `kv_cache` converts them as it restores. `501` when the server keeps no paged pool or slot persistence is off;
 `400` for an empty `filename` or an unknown `action`. A server started with
 `ORANGU_SLOT_RESTORE=<prefix>` restores `<prefix>-pool.bin` beside its slots.
 

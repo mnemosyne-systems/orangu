@@ -4796,6 +4796,17 @@ pub trait ModelForward: Send + Sync {
         false
     }
 
+    /// Whether [`Self::move_keys_back`] can rewrite this model's cached keys:
+    /// every attention layer rotates its keys by position the same way, and
+    /// a position is nowhere else in a row.
+    fn moves_keys(&self) -> bool {
+        false
+    }
+
+    /// Rewrites `keys`, whole rows of one layer's cached keys, as they would
+    /// stand `back` positions earlier. Only where [`Self::moves_keys`].
+    fn move_keys_back(&self, _keys: &mut [f32], _back: usize) {}
+
     /// Whether a multi-token-prediction head's drafts are worth a verify by
     /// default on a model whose recurrent layers verify on the host
     /// (`ORANGU_SPEC_RECURRENT` overrides it either way). `true` here: a

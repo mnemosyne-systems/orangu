@@ -45,6 +45,7 @@
 //! which declares the codebook buffer their `dequant_element`s look their
 //! lattice points up in.
 
+use crate::engine::kv_rows::RowFormat;
 use crate::engine::quant::{
     GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S,
     GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS,
@@ -13959,29 +13960,63 @@ fn attention_classic_blocks() -> (&'static str, &'static str) {
 /// TEMPLATE`] now goes through (`%KV_READ_FNS%`), so both templates share
 /// one implementation of "how do I read one KV element" per storage kind
 /// instead of duplicating it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KvStorage {
-    F32,
-    F16,
-    /// A KV-cache-internal block quantization — **not** ggml's own
-    /// `block_q8_0` byte layout (34 bytes: `f16` scale + 32 `i8`
-    /// values), because nothing outside this process ever reads these
-    /// bytes (no GGUF round-trip, no cross-process sharing), so there is
-    /// no compatibility reason to match it. Instead: 36 bytes (9 `u32`
-    /// words) per 32-element block — a plain `f32` scale (word 0, via
-    /// `bitcast`, not a packed `f16`) followed by 32 `i8` values packed 4
-    /// per word (words 1..9) — deliberately word-aligned throughout, so
-    /// every read/write is a whole-`u32` load/store, never the
-    /// byte-at-a-time read-modify-write ggml's own tighter 34-byte
-    /// packing would force in WGSL (no byte-addressable storage writes).
-    /// ~1.125 bytes/element — still a real ~44% reduction versus `f16`'s
-    /// 2 bytes/element, just not quite `f16`'s exact halving-again ratio,
-    /// the two extra scale bytes being the only difference from ggml's
-    /// own ~1.0625 bytes/element. Requires `kv_dim % 32 == 0` (every
-    /// GQA-shaped model this engine supports satisfies this in practice —
-    /// `head_dim` is always a multiple of 32 — but `VulkanBackend::
-    /// try_init` still checks rather than assuming it).
-    Q8_0,
+///
+/// Keys and values have a format each, because they do not need the same
+/// precision: keys decide which positions a query reads, values are averaged
+/// together. The formats are the host's own ([`RowFormat`]), byte for byte, so
+/// a page's bytes can cross the bus unchanged. The block formats are whole
+/// `u32` words throughout — a plain `f32` scale, then 32 values packed four
+/// (`q8_0`) or eight (`q4_0`) to a word — since WGSL has no byte-addressable
+/// storage writes, and nothing outside this process reads them.
+///
+/// The block formats need `kv_dim % 32 == 0`. `f32` is only ever both sides:
+/// it is what an adapter without `f16` falls back to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct KvStorage {
+    pub k: RowFormat,
+    pub v: RowFormat,
+}
+
+impl KvStorage {
+    pub const F32: KvStorage = KvStorage::both(RowFormat::F32);
+    pub const F16: KvStorage = KvStorage::both(RowFormat::F16);
+    pub const Q8_0: KvStorage = KvStorage::both(RowFormat::Q8_0);
+
+    const fn both(format: RowFormat) -> Self {
+        KvStorage {
+            k: format,
+            v: format,
+        }
+    }
+
+    /// How `side` is stored.
+    pub fn of(self, side: crate::engine::kv_pool::Side) -> RowFormat {
+        match side {
+            crate::engine::kv_pool::Side::Keys => self.k,
+            crate::engine::kv_pool::Side::Values => self.v,
+        }
+    }
+
+    /// Whether either side is stored `format`.
+    pub fn uses(self, format: RowFormat) -> bool {
+        self.k == format || self.v == format
+    }
+
+    /// Whether either side is stored in 32-element blocks.
+    pub fn has_blocks(self) -> bool {
+        self.k.is_block() || self.v.is_block()
+    }
+}
+
+/// The one format's name, or both as `keys/values`.
+impl std::fmt::Debug for KvStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.k == self.v {
+            write!(f, "{:?}", self.k)
+        } else {
+            write!(f, "{:?}/{:?}", self.k, self.v)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -14158,13 +14193,40 @@ impl KvPaging {
     }
 }
 
+/// One value of a `q8_0` block: `scale` its first word, `word` the one holding
+/// element `i`.
+const KV_DEQUANT_Q8_0_WGSL: &str = "fn kv_dequant_q8_0(scale: u32, word: u32, i: u32) -> f32 {
+    return bitcast<f32>(scale) * f32(i32(word << (24u - 8u * (i % 4u))) >> 24u);
+}
+";
+
+/// [`KV_DEQUANT_Q8_0_WGSL`] for a `q4_0` block, whose levels are stored eight
+/// too high.
+const KV_DEQUANT_Q4_0_WGSL: &str = "fn kv_dequant_q4_0(scale: u32, word: u32, i: u32) -> f32 {
+    return bitcast<f32>(scale) * (f32((word >> (4u * (i % 8u))) & 15u) - 8.0);
+}
+";
+
+/// The four values of a `q8_0` word.
+const KV_Q8X4_WGSL: &str = "fn q8x4(d: f32, w: u32) -> vec4<f32> {
+    return d * vec4<f32>(f32(i32(w << 24u) >> 24u), f32(i32(w << 16u) >> 24u), f32(i32(w << 8u) >> 24u), f32(i32(w) >> 24u));
+}
+";
+
+/// The four values in the low half of a `q4_0` word.
+const KV_Q4X4_WGSL: &str = "fn q4x4(d: f32, w: u32) -> vec4<f32> {
+    return d * (vec4<f32>(f32(w & 15u), f32((w >> 4u) & 15u), f32((w >> 8u) & 15u), f32((w >> 12u) & 15u)) - 8.0);
+}
+";
+
 impl KvStorage {
     /// `%KV_ENABLE%` — `enable f16;` must lead the WGSL module when (and
     /// only when) an `f16`-typed binding is actually declared.
     fn enable_directive(self) -> &'static str {
-        match self {
-            KvStorage::F16 => "enable f16;",
-            KvStorage::F32 | KvStorage::Q8_0 => "",
+        if self.uses(RowFormat::F16) {
+            "enable f16;"
+        } else {
+            ""
         }
     }
 
@@ -14173,55 +14235,127 @@ impl KvStorage {
     /// weighted-sum read in both attention templates calls instead of
     /// indexing `k_cache`/`v_cache` directly) for this storage kind.
     fn bindings_and_read_fns(self) -> (String, String) {
-        match self {
-            KvStorage::F32 | KvStorage::F16 => {
-                let ty = if self == KvStorage::F16 { "f16" } else { "f32" };
-                let bindings = format!(
-                    "@group(0) @binding(1) var<storage, read> k_cache: array<{ty}>;\n\
-                     @group(0) @binding(2) var<storage, read> v_cache: array<{ty}>;"
-                );
-                let read_fns = "fn kv_read_k(idx: u32) -> f32 { return f32(k_cache[idx]); }\n\
-                     fn kv_read_v(idx: u32) -> f32 { return f32(v_cache[idx]); }"
-                    .to_string();
-                (bindings, read_fns)
-            }
-            KvStorage::Q8_0 => {
-                let bindings = "@group(0) @binding(1) var<storage, read> k_cache: array<u32>;\n\
-                     @group(0) @binding(2) var<storage, read> v_cache: array<u32>;"
-                    .to_string();
-                // Mirrors `KV_QUANTIZE_Q8_0_SHADER`'s own write layout
-                // exactly — see `KvStorage::Q8_0`'s own doc comment for
-                // the block shape (9 words: 1 `f32` scale + 32 `i8`
-                // values packed 4/word).
-                let read_fns = r#"
-fn kv_dequant_q8_0(word0: u32, word_rest: u32, in_block: u32) -> f32 {
-    let d = bitcast<f32>(word0);
-    let j = in_block % 4u;
-    let byte = (word_rest >> (j * 8u)) & 0xFFu;
-    var q: i32 = i32(byte);
-    if (q >= 128) {
-        q = q - 256;
-    }
-    return f32(q) * d;
-}
-fn kv_read_k(idx: u32) -> f32 {
-    let block = idx / 32u;
-    let in_block = idx % 32u;
-    let word_base = block * 9u;
-    return kv_dequant_q8_0(k_cache[word_base], k_cache[word_base + 1u + in_block / 4u], in_block);
-}
-fn kv_read_v(idx: u32) -> f32 {
-    let block = idx / 32u;
-    let in_block = idx % 32u;
-    let word_base = block * 9u;
-    return kv_dequant_q8_0(v_cache[word_base], v_cache[word_base + 1u + in_block / 4u], in_block);
-}
-"#
-                .trim()
-                .to_string();
-                (bindings, read_fns)
+        let mut bindings = Vec::new();
+        let mut read_fns = String::new();
+        for format in [RowFormat::Q8_0, RowFormat::Q4_0] {
+            if self.uses(format) {
+                read_fns += match format {
+                    RowFormat::Q8_0 => KV_DEQUANT_Q8_0_WGSL,
+                    _ => KV_DEQUANT_Q4_0_WGSL,
+                };
             }
         }
+        for (binding, side, format) in [(1, "k", self.k), (2, "v", self.v)] {
+            let ty = match format {
+                RowFormat::F32 => "f32",
+                RowFormat::F16 => "f16",
+                RowFormat::Q8_0 | RowFormat::Q4_0 => "u32",
+            };
+            bindings.push(format!(
+                "@group(0) @binding({binding}) var<storage, read> {side}_cache: array<{ty}>;"
+            ));
+            read_fns += &match format {
+                RowFormat::F32 | RowFormat::F16 => format!(
+                    "fn kv_read_{side}(idx: u32) -> f32 {{ return f32({side}_cache[idx]); }}\n"
+                ),
+                RowFormat::Q8_0 => format!(
+                    "fn kv_read_{side}(idx: u32) -> f32 {{\n    \
+                         let b = (idx / 32u) * 9u;\n    \
+                         let i = idx % 32u;\n    \
+                         return kv_dequant_q8_0({side}_cache[b], {side}_cache[b + 1u + i / 4u], i);\n}}\n"
+                ),
+                RowFormat::Q4_0 => format!(
+                    "fn kv_read_{side}(idx: u32) -> f32 {{\n    \
+                         let b = (idx / 32u) * 5u;\n    \
+                         let i = idx % 32u;\n    \
+                         return kv_dequant_q4_0({side}_cache[b], {side}_cache[b + 1u + i / 8u], i);\n}}\n"
+                ),
+            };
+        }
+        (bindings.join("\n"), read_fns)
+    }
+
+    /// `kv_read_k4`/`kv_read_v4`: the four consecutive elements from `e`, a
+    /// multiple of four — one scale and one word under the block formats.
+    fn read4_fns(self) -> String {
+        let mut fns = String::new();
+        if self.uses(RowFormat::Q8_0) {
+            fns += KV_Q8X4_WGSL;
+        }
+        if self.uses(RowFormat::Q4_0) {
+            fns += KV_Q4X4_WGSL;
+        }
+        for (side, format) in [("k", self.k), ("v", self.v)] {
+            let body = match format {
+                RowFormat::F32 | RowFormat::F16 => format!(
+                    "return vec4<f32>(f32({side}_cache[e]), f32({side}_cache[e + 1u]), \
+                     f32({side}_cache[e + 2u]), f32({side}_cache[e + 3u]));"
+                ),
+                RowFormat::Q8_0 => format!(
+                    "let b = (e / 32u) * 9u;\n    \
+                     return q8x4(bitcast<f32>({side}_cache[b]), {side}_cache[b + 1u + (e % 32u) / 4u]);"
+                ),
+                RowFormat::Q4_0 => format!(
+                    "let b = (e / 32u) * 5u;\n    \
+                     let i = e % 32u;\n    \
+                     return q4x4(bitcast<f32>({side}_cache[b]), {side}_cache[b + 1u + i / 8u] >> (4u * (i % 8u)));"
+                ),
+            };
+            fns += &format!("fn kv_read_{side}4(e: u32) -> vec4<f32> {{\n    {body}\n}}\n");
+        }
+        fns
+    }
+
+    /// The tiled prefill kernel's bindings and `kv_read_k8`/`kv_read_v8`: the
+    /// eight consecutive elements from `e`, a multiple of eight.
+    fn bindings_and_read8_fns(self) -> (String, String) {
+        let mut bindings = Vec::new();
+        let mut fns = String::new();
+        if self.uses(RowFormat::F16) {
+            // Eight halves as one 128-bit load, unpacked in pairs.
+            fns += "fn h8(w: vec4<u32>) -> array<vec4<f32>, 2> { return array<vec4<f32>, 2>(vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)), vec4<f32>(unpack2x16float(w.z), unpack2x16float(w.w))); }\n";
+        }
+        if self.uses(RowFormat::Q8_0) {
+            fns += KV_Q8X4_WGSL;
+        }
+        if self.uses(RowFormat::Q4_0) {
+            fns += KV_Q4X4_WGSL;
+        }
+        for (binding, side, format) in [(1, "k", self.k), (2, "v", self.v)] {
+            let (ty, body) = match format {
+                RowFormat::F32 => (
+                    "vec4<f32>",
+                    format!(
+                        "return array<vec4<f32>, 2>({side}_cache[e / 4u], {side}_cache[e / 4u + 1u]);"
+                    ),
+                ),
+                RowFormat::F16 => ("vec4<u32>", format!("return h8({side}_cache[e / 8u]);")),
+                RowFormat::Q8_0 => (
+                    "u32",
+                    format!(
+                        "let b = (e / 32u) * 9u;\n    \
+                         let d = bitcast<f32>({side}_cache[b]);\n    \
+                         let w = b + 1u + (e % 32u) / 4u;\n    \
+                         return array<vec4<f32>, 2>(q8x4(d, {side}_cache[w]), q8x4(d, {side}_cache[w + 1u]));"
+                    ),
+                ),
+                RowFormat::Q4_0 => (
+                    "u32",
+                    format!(
+                        "let b = (e / 32u) * 5u;\n    \
+                         let d = bitcast<f32>({side}_cache[b]);\n    \
+                         let w = {side}_cache[b + 1u + (e % 32u) / 8u];\n    \
+                         return array<vec4<f32>, 2>(q4x4(d, w), q4x4(d, w >> 16u));"
+                    ),
+                ),
+            };
+            bindings.push(format!(
+                "@group(0) @binding({binding}) var<storage, read> {side}_cache: array<{ty}>;"
+            ));
+            fns +=
+                &format!("fn kv_read_{side}8(e: u32) -> array<vec4<f32>, 2> {{\n    {body}\n}}\n");
+        }
+        (bindings.join("\n"), fns)
     }
 }
 
@@ -14664,13 +14798,13 @@ pub fn shader_source_attention_split_coop(
     let kv_page_binding = paging.binding();
     let kv_slot_fn = paging.slot_fn();
 
-    // **`q8_0` by the word.** Element by element, a lane loads its block's
+    // **Block formats by the word.** Element by element, a lane loads its block's
     // scale and the word holding its byte for every dim it owns — two loads
     // an element where `f16` takes one, which made the narrower cache the
-    // slower one at depth. So under `q8_0` a lane owns whole words instead:
+    // slower one at depth. So under one a lane owns whole words instead:
     // word `w` of lane `L` is dims `4 (L + w * lanes) ..+4`, adjacent lanes
     // still reading adjacent words, one scale and one word for four values.
-    let words = kv_storage == KvStorage::Q8_0 && owned.is_multiple_of(4);
+    let words = kv_storage.has_blocks() && owned.is_multiple_of(4);
     let (regs, k_reads, dot, v_reads, acc, writes): (
         String,
         String,
@@ -14679,16 +14813,7 @@ pub fn shader_source_attention_split_coop(
         String,
         String,
     ) = if words {
-        kv_read_fns += "\n\
-                fn q8x4(d: f32, w: u32) -> vec4<f32> {\n    \
-                    return d * vec4<f32>(f32(i32(w << 24u) >> 24u), f32(i32(w << 16u) >> 24u), \
-                    f32(i32(w << 8u) >> 24u), f32(i32(w) >> 24u));\n}\n\
-                fn kv_read_k4(e: u32) -> vec4<f32> {\n    \
-                    let b = (e / 32u) * 9u;\n    \
-                    return q8x4(bitcast<f32>(k_cache[b]), k_cache[b + 1u + (e % 32u) / 4u]);\n}\n\
-                fn kv_read_v4(e: u32) -> vec4<f32> {\n    \
-                    let b = (e / 32u) * 9u;\n    \
-                    return q8x4(bitcast<f32>(v_cache[b]), v_cache[b + 1u + (e % 32u) / 4u]);\n}";
+        kv_read_fns += &kv_storage.read4_fns();
         let n = owned / 4;
         // A lane's dim `4 (lane + w * lanes)` past its row's start: the
         // position loops below hand `kv_base` as that start plus `lane`.
@@ -15300,46 +15425,7 @@ pub fn shader_source_attention_prefill_tiled(
     let enable = kv_storage.enable_directive();
     let kv_page_binding = paging.binding();
     let kv_slot_fn = paging.slot_fn();
-    let (kv_bindings, kv_read4) = match kv_storage {
-        KvStorage::F32 => (
-            "@group(0) @binding(1) var<storage, read> k_cache: array<vec4<f32>>;\n\
-             @group(0) @binding(2) var<storage, read> v_cache: array<vec4<f32>>;"
-                .to_string(),
-            "fn kv_read_k8(e: u32) -> array<vec4<f32>, 2> { return array<vec4<f32>, 2>(k_cache[e / 4u], k_cache[e / 4u + 1u]); }\n\
-             fn kv_read_v8(e: u32) -> array<vec4<f32>, 2> { return array<vec4<f32>, 2>(v_cache[e / 4u], v_cache[e / 4u + 1u]); }"
-                .to_string(),
-        ),
-        // Eight halves as one 128-bit load, unpacked in pairs.
-        KvStorage::F16 => (
-            "@group(0) @binding(1) var<storage, read> k_cache: array<vec4<u32>>;\n\
-             @group(0) @binding(2) var<storage, read> v_cache: array<vec4<u32>>;"
-                .to_string(),
-            "fn h8(w: vec4<u32>) -> array<vec4<f32>, 2> { return array<vec4<f32>, 2>(vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)), vec4<f32>(unpack2x16float(w.z), unpack2x16float(w.w))); }\n\
-             fn kv_read_k8(e: u32) -> array<vec4<f32>, 2> { return h8(k_cache[e / 8u]); }\n\
-             fn kv_read_v8(e: u32) -> array<vec4<f32>, 2> { return h8(v_cache[e / 8u]); }"
-                .to_string(),
-        ),
-        // `KV_QUANTIZE_Q8_0_SHADER`'s layout: 9 words per 32 values, the
-        // scale then the bytes; four consecutive values are one word.
-        KvStorage::Q8_0 => (
-            "@group(0) @binding(1) var<storage, read> k_cache: array<u32>;\n\
-             @group(0) @binding(2) var<storage, read> v_cache: array<u32>;"
-                .to_string(),
-            "fn q8x4(d: f32, w: u32) -> vec4<f32> {\n    \
-                 return d * vec4<f32>(f32(i32(w << 24u) >> 24u), f32(i32(w << 16u) >> 24u), f32(i32(w << 8u) >> 24u), f32(i32(w) >> 24u));\n}\n\
-             fn kv_read_k8(e: u32) -> array<vec4<f32>, 2> {\n    \
-                 let b = (e / 32u) * 9u;\n    \
-                 let d = bitcast<f32>(k_cache[b]);\n    \
-                 let w = b + 1u + (e % 32u) / 4u;\n    \
-                 return array<vec4<f32>, 2>(q8x4(d, k_cache[w]), q8x4(d, k_cache[w + 1u]));\n}\n\
-             fn kv_read_v8(e: u32) -> array<vec4<f32>, 2> {\n    \
-                 let b = (e / 32u) * 9u;\n    \
-                 let d = bitcast<f32>(v_cache[b]);\n    \
-                 let w = b + 1u + (e % 32u) / 4u;\n    \
-                 return array<vec4<f32>, 2>(q8x4(d, v_cache[w]), q8x4(d, v_cache[w + 1u]));\n}"
-                .to_string(),
-        ),
-    };
+    let (kv_bindings, kv_read4) = kv_storage.bindings_and_read8_fns();
 
     // Registers: accumulators, per-row running max and sum, row windows.
     let mut decl = String::new();
@@ -16610,6 +16696,51 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// [`KV_QUANTIZE_Q8_0_SHADER`] for `q4_0` values: 5 words a block, written as
+/// `RowFormat::Q4_0` writes them. The scale is the element furthest from zero
+/// over minus eight, so that element is stored exactly.
+const KV_QUANTIZE_Q4_0_SHADER: &str = r#"
+struct QuantMeta {
+    n_blocks: u32,
+    dst_block_offset: u32,
+    _pad0: u32,
+    src_block_offset: u32,
+}
+
+@group(0) @binding(0) var<storage, read> csrc: array<f32>;
+@group(0) @binding(1) var<storage, read_write> cdst: array<u32>;
+@group(0) @binding(2) var<uniform> cm: QuantMeta;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= cm.n_blocks) {
+        return;
+    }
+    let src = (cm.src_block_offset + gid.x) * 32u;
+    var peak: f32 = 0.0;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        let v = csrc[src + i];
+        peak = select(peak, v, abs(v) > abs(peak));
+    }
+    let d = peak / -8.0;
+    let inv_d = select(0.0, 1.0 / d, d != 0.0);
+    let dst = (cm.dst_block_offset + gid.x) * 5u;
+    cdst[dst] = bitcast<u32>(d);
+    for (var w = 0u; w < 4u; w = w + 1u) {
+        var word: u32 = 0u;
+        for (var j = 0u; j < 8u; j = j + 1u) {
+            let level = clamp(round(csrc[src + w * 8u + j] * inv_d), -8.0, 7.0) + 8.0;
+            word = word | (u32(level) << (4u * j));
+        }
+        cdst[dst + 1u + w] = word;
+    }
+}
+"#;
+
+pub fn shader_source_kv_quantize_q4_0() -> String {
+    KV_QUANTIZE_Q4_0_SHADER.to_string()
+}
+
 pub fn shader_source_kv_quantize_q8_0() -> String {
     KV_QUANTIZE_Q8_0_SHADER.to_string()
 }
@@ -17493,12 +17624,12 @@ ROTATE
 }
 "#;
 
-/// The K/V epilogue for an `f16` or `f32` mirror; `None` for `q8_0`.
+/// The K/V epilogue for an `f16` or `f32` mirror; `None` for a block format.
 pub fn shader_source_kv_epilogue(storage: KvStorage) -> Option<String> {
     let (enable, dst) = match storage {
         KvStorage::F16 => ("enable f16;\n", "f16"),
         KvStorage::F32 => ("", "f32"),
-        KvStorage::Q8_0 => return None,
+        _ => return None,
     };
     // The loads read from whichever projection the workgroup serves, so the
     // shared body's `src` reads are already done above it; only its reduce
@@ -18456,7 +18587,7 @@ mod msl_tests {
     /// Reported from an `M2 Max`: the integer-dot GEMM failed to compile and
     /// took the request with it. A kernel's accumulate statements each sit in
     /// their own block for this reason; this test is what keeps them there.
-    fn msl_of(label: &str, wgsl: &str) -> String {
+    pub(super) fn msl_of(label: &str, wgsl: &str) -> String {
         let module = naga::front::wgsl::parse_str(wgsl)
             .unwrap_or_else(|e| panic!("{label}: not valid WGSL: {e:?}"));
         let info = naga::valid::Validator::new(
@@ -18634,6 +18765,78 @@ fn() {
                         .collect::<Vec<_>>()
                 );
             }
+        }
+    }
+}
+
+/// Every attention kernel over every pair of key and value formats: valid WGSL
+/// that Metal takes too.
+#[cfg(test)]
+mod kv_storage_tests {
+    use super::*;
+
+    #[test]
+    fn every_attention_kernel_is_valid_for_every_storage() {
+        let q4 = |keys: KvStorage| KvStorage {
+            v: RowFormat::Q4_0,
+            ..keys
+        };
+        let tile = FaPrefillTile {
+            rows: 2,
+            cols: 8,
+            lanes: 32,
+            dlanes: 8,
+        };
+        for kv in [
+            KvStorage::F32,
+            KvStorage::F16,
+            KvStorage::Q8_0,
+            q4(KvStorage::F16),
+            q4(KvStorage::Q8_0),
+        ] {
+            for paging in [KvPaging::Contiguous, KvPaging::Paged, KvPaging::Ring] {
+                let mut kernels = vec![
+                    (
+                        "coop",
+                        shader_source_attention_split_coop(kv, 256, 32, paging),
+                    ),
+                    // Two elements a lane: too few for the word path.
+                    (
+                        "coop 64",
+                        shader_source_attention_split_coop(kv, 64, 32, paging),
+                    ),
+                    ("gqa", shader_source_attention_split_gqa(kv, 128, 2, paging)),
+                    (
+                        "prefill coop",
+                        shader_source_attention_prefill_coop(kv, 256, paging),
+                    ),
+                    (
+                        "prefill gqa",
+                        shader_source_attention_prefill_gqa(kv, 128, 2, 2, paging),
+                    ),
+                ];
+                for sub in [false, true] {
+                    kernels.push(("classic", shader_source_attention(kv, sub, 256, paging)));
+                    kernels.push(("split", shader_source_attention_split(kv, sub, 256, paging)));
+                    kernels.push((
+                        "prefill",
+                        shader_source_attention_prefill(kv, sub, 256, paging),
+                    ));
+                    kernels.push((
+                        "tiled",
+                        shader_source_attention_prefill_tiled(kv, 256, paging, tile, sub),
+                    ));
+                }
+                for (name, wgsl) in kernels {
+                    super::msl_tests::msl_of(&format!("{name} {kv:?} {paging:?}"), &wgsl);
+                }
+            }
+        }
+        for wgsl in [
+            shader_source_kv_quantize_q8_0(),
+            shader_source_kv_quantize_q4_0(),
+        ] {
+            super::msl_tests::msl_of("quantize", &wgsl);
         }
     }
 }

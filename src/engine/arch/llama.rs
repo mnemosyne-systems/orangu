@@ -2293,6 +2293,23 @@ impl ModelForward for LlamaModel {
         true
     }
 
+    /// A rotation that also scales cannot be composed with itself.
+    fn moves_keys(&self) -> bool {
+        self.rope.ext_factor == 0.0 && self.rope.attn_factor == 1.0
+    }
+
+    fn move_keys_back(&self, keys: &mut [f32], back: usize) {
+        let head_dim = self.config.head_dim;
+        tensor::rope_apply_params_inverse_inplace(
+            keys,
+            keys.len() / head_dim,
+            head_dim,
+            back,
+            self.rope_freq_factors.as_deref(),
+            &self.rope,
+        );
+    }
+
     /// A greedy decode step that never transfers the logits.
     ///
     /// The default implementation returns `[n_vocab]` logits for the caller to
@@ -3440,6 +3457,102 @@ mod real_model_tests {
                     "DIFFER"
                 }
             );
+        }
+    }
+
+    /// What moving the rows of the tokens that stay costs in quality: the
+    /// distributions over the same following text, after a fresh read of the
+    /// shortened window and after a move, further and further from the cut.
+    /// The whole window, nothing dropped, stands beside them as the size of
+    /// the change the shift itself makes.
+    ///
+    /// Run with `ORANGU_TEST_LLAMA_MODEL=/path/to/model.gguf cargo test
+    /// --profile release-with-debug --lib moved_rows_against_a_fresh_read --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn moved_rows_against_a_fresh_read() {
+        const WINDOW: usize = 1024;
+        const FOLLOWING: usize = 512;
+        let path = std::env::var("ORANGU_TEST_LLAMA_MODEL").expect("set ORANGU_TEST_LLAMA_MODEL");
+        let loaded = LoadedModel::open(std::path::Path::new(&path)).expect("load model");
+        let model =
+            LlamaModel::load_with_backend(&loaded, Arc::new(crate::engine::backend::CpuBackend))
+                .expect("build model");
+        assert!(model.moves_keys());
+        let gguf = crate::gguf::GgufFile::open(std::path::Path::new(&path)).expect("open gguf");
+        let tokenizer =
+            crate::engine::tokenizer::Tokenizer::from_gguf(&gguf).expect("build tokenizer");
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/doc/manual/en/46-server.md"
+        ))
+        .expect("read the text");
+        let tokens = tokenizer.encode(&text, tokenizer.wants_bos());
+        let (window, rest) = tokens.split_at(WINDOW);
+        let following = &rest[..FOLLOWING];
+        let shift = crate::engine::context_shift::ContextShift {
+            keep: 64,
+            drop_fraction: 0.5,
+            keep_rows: true,
+        };
+        let (keep, step) = shift.plan(WINDOW, None).expect("a window to shift");
+        let trimmed = [&window[..keep], &window[keep + step..]].concat();
+
+        let read = |prompt: &[u32]| {
+            let mut cache = model.new_kv_cache(prompt.len() + FOLLOWING);
+            model.forward(&mut cache, prompt, 0, 0).expect("prefill");
+            cache
+        };
+        let follow = |mut cache: KvCache, at: usize| {
+            model
+                .forward_all_logits(&mut cache, following, at, 0)
+                .expect("the following text")
+        };
+        let full = read(window);
+        let moved = full
+            .without_span(
+                model.new_kv_cache(trimmed.len() + FOLLOWING),
+                keep,
+                step,
+                WINDOW,
+                |keys| model.move_keys_back(keys, step),
+            )
+            .expect("rows that can move");
+        let whole = follow(full, WINDOW);
+        let moved = follow(moved, trimmed.len());
+        let fresh = follow(read(&trimmed), trimmed.len());
+
+        let log_softmax = |v: &[f32]| -> Vec<f64> {
+            let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let sum: f64 = v.iter().map(|&x| (x as f64 - max).exp()).sum();
+            v.iter().map(|&x| x as f64 - max - sum.ln()).collect()
+        };
+        let top = |v: &[f64]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b]));
+        // KL from the fresh read, top-1 agreement with it, and the mean loss
+        // on the text's own next token.
+        let compare = |other: &[Vec<f32>], range: std::ops::Range<usize>| {
+            let (mut kl, mut same, mut loss) = (0.0, 0usize, 0.0);
+            let n = range.len() as f64;
+            for i in range {
+                let (p, q) = (log_softmax(&fresh[i]), log_softmax(&other[i]));
+                kl += p
+                    .iter()
+                    .zip(&q)
+                    .map(|(p, q)| p.exp() * (p - q))
+                    .sum::<f64>();
+                same += usize::from(top(&p) == top(&q));
+                loss -= q[rest[i + 1] as usize];
+            }
+            (kl / n, 100.0 * same as f64 / n, loss / n)
+        };
+        println!("keep {keep}, dropped {step} of {WINDOW}");
+        for (name, arm) in [("fresh", &fresh), ("moved", &moved), ("whole", &whole)] {
+            for range in [0..32, 32..128, 128..FOLLOWING, 0..FOLLOWING] {
+                let (kl, same, loss) = compare(arm, range.clone());
+                println!("{name} {range:?}: KL {kl:.4}, top-1 {same:.1}%, loss {loss:.4}");
+                assert!(kl.is_finite());
+            }
         }
     }
 

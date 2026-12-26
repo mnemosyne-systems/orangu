@@ -6658,6 +6658,9 @@ fn gpu_attention_matches_cpu_reference_kv_dim_32() {
     let head_dim = 32;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 16;
     let scale = 1.0 / (head_dim as f32).sqrt();
 
@@ -6671,7 +6674,7 @@ fn gpu_attention_matches_cpu_reference_kv_dim_32() {
         let v: Vec<f32> = (0..kv_dim)
             .map(|_| (next_byte(&mut seed) as f32 - 128.0) / 64.0)
             .collect();
-        kv_cache.layers[0].push(&k, &v);
+        push_as_stored(vulkan, &mut kv_cache.layers[0], &k, &v);
     }
     let pos = n_positions - 1;
     let window_start = 0;
@@ -6721,6 +6724,41 @@ fn gpu_attention_matches_cpu_reference_kv_dim_32() {
     }
 }
 
+#[test]
+fn only_rows_of_whole_blocks_take_a_block_format() {
+    for (n_head_kv, head_dim, whole) in [(1, 256, true), (2, 16, true), (2, 8, false)] {
+        assert_eq!(super::rows_are_whole_blocks(n_head_kv, head_dim), whole);
+    }
+}
+
+/// Whether a row of `kv_dim` elements is no whole number of the blocks this
+/// device stores its cache in. The server never pairs the two, so there is
+/// nothing to check.
+fn row_does_not_fit(vulkan: &VulkanBackend, kv_dim: usize) -> bool {
+    let skip = vulkan.kv_storage().has_blocks() && !kv_dim.is_multiple_of(32);
+    if skip {
+        eprintln!("skipping: {kv_dim} elements a row are not whole blocks");
+    }
+    skip
+}
+
+/// Pushes a row into a reference cache as a device storing blocks would keep
+/// it, so that both sides attend over the same values.
+fn push_as_stored(
+    vulkan: &VulkanBackend,
+    cache: &mut crate::engine::kv_cache::LayerCache,
+    k: &[f32],
+    v: &[f32],
+) {
+    let storage = vulkan.kv_storage();
+    if storage.has_blocks() {
+        let kept = |f: crate::engine::kv_rows::RowFormat, x: &[f32]| f.to_f32(&f.to_bytes(x));
+        cache.push(&kept(storage.k, k), &kept(storage.v, v));
+    } else {
+        cache.push(k, v);
+    }
+}
+
 /// Cross-checks `gpu_attention` against the exact CPU attention loop
 /// `GemmaModel::forward` runs (per-head dot products against the
 /// cached keys in the causal window, softmax, weighted value sum) —
@@ -6739,6 +6777,9 @@ fn gpu_attention_matches_cpu_reference_full_window() {
     let head_dim = 8;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 16;
     let scale = 1.0 / (head_dim as f32).sqrt();
 
@@ -6821,6 +6862,9 @@ fn gpu_attention_matches_cpu_reference_sliding_window_across_multiple_steps() {
     let head_dim = 6;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 16;
     let scale = 1.0 / (head_dim as f32).sqrt();
     let n_swa = 3usize;
@@ -7331,6 +7375,9 @@ fn cross_check_gpu_attention_split(n_head: usize, n_head_kv: usize, head_dim: us
 
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 64;
     let scale = 1.0 / (head_dim as f32).sqrt();
 
@@ -7344,7 +7391,7 @@ fn cross_check_gpu_attention_split(n_head: usize, n_head_kv: usize, head_dim: us
         let v: Vec<f32> = (0..kv_dim)
             .map(|_| (next_byte(&mut seed) as f32 - 128.0) / 64.0)
             .collect();
-        kv_cache.layers[0].push(&k, &v);
+        push_as_stored(vulkan, &mut kv_cache.layers[0], &k, &v);
     }
     let pos = n_positions - 1;
     let window_start = 0;
@@ -7413,6 +7460,9 @@ fn gpu_attention_split_matches_cpu_reference_fewer_positions_than_splits() {
     let head_dim = 8;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 16;
     let scale = 1.0 / (head_dim as f32).sqrt();
 
@@ -8603,6 +8653,9 @@ fn cross_check_fused_attention_owns_v(
 
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 16;
     let eps = 1e-6;
     let rope_freq_base = 10000.0;
@@ -8645,7 +8698,7 @@ fn cross_check_fused_attention_owns_v(
         let k: Vec<f32> = rand_vec(kv_dim, &mut seed);
         let v: Vec<f32> = rand_vec(kv_dim, &mut seed);
         kv_cache.layers[0].push(&k, &v);
-        reference_cache.layers[0].push(&k, &v);
+        push_as_stored(vulkan, &mut reference_cache.layers[0], &k, &v);
     }
 
     for step in 0..2 {
@@ -8686,7 +8739,7 @@ fn cross_check_fused_attention_owns_v(
             None,
         );
 
-        reference_cache.layers[0].push(&k, &v);
+        push_as_stored(vulkan, &mut reference_cache.layers[0], &k, &v);
 
         let mut expected = vec![0f32; n_head * head_dim];
         for h in 0..n_head {
@@ -8952,6 +9005,9 @@ fn fused_attention_matches_cpu_reference_shared_v_with_freq_factors() {
     let rope_dim = 6;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 16;
     let eps = 1e-6;
     let rope_freq_base = 500000.0;
@@ -9122,6 +9178,9 @@ fn fused_attention_two_layers_sharing_one_kv_cache_stay_independent() {
     let rope_dim = 6;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 16;
     let eps = 1e-6;
     let rope_freq_base = 10000.0;
@@ -10397,7 +10456,9 @@ fn cross_check_fused_attention_prefill_shaped_float(
                 &rope,
             );
         }
-        cache_ref.layers[0].push(
+        push_as_stored(
+            vulkan,
+            &mut cache_ref.layers[0],
             &k[t * kv_dim..(t + 1) * kv_dim],
             &v[t * kv_dim..(t + 1) * kv_dim],
         );
@@ -11336,12 +11397,19 @@ fn cross_check_gpu_attention_prefill_sized(
             .collect()
     };
 
+    let storage = vulkan.kv_storage();
+    if storage.has_blocks() && !kv_dim.is_multiple_of(32) {
+        eprintln!("skipping: {kv_dim} elements a row are not whole blocks");
+        return;
+    }
     let mut kv_cache = crate::engine::kv_cache::KvCache::new_with_dims(capacity, &[kv_dim]);
     // Everything the prompt attends to: `start_pos` earlier positions plus
     // this batch's own tokens, all pushed before attention runs.
     for _ in 0..(start_pos + n_tokens) {
-        let k = rand_vec(kv_dim);
-        let v = rand_vec(kv_dim);
+        // What the device's storage keeps of the rows, so that the reference
+        // reads the same values whatever the format.
+        let k = storage.k.to_f32(&storage.k.to_bytes(&rand_vec(kv_dim)));
+        let v = storage.v.to_f32(&storage.v.to_bytes(&rand_vec(kv_dim)));
         kv_cache.layers[0].push(&k, &v);
     }
     let q = rand_vec(n_tokens * n_head * head_dim);
@@ -13414,6 +13482,9 @@ fn fused_attention_layer_check(ggml_type: u32) {
     let (n_head, n_head_kv, head_dim, rope_dim) = (8usize, 2usize, 128usize, 64usize);
     let attn_width = n_head * head_dim;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let n_embd = 1024usize;
     let eps = 1e-6f32;
     let rope_freq_base = 10000.0f32;
@@ -13491,7 +13562,7 @@ fn fused_attention_layer_check(ggml_type: u32) {
             let k: Vec<f32> = (0..kv_dim).map(|_| rnd(1.0)).collect();
             let v: Vec<f32> = (0..kv_dim).map(|_| rnd(1.0)).collect();
             kv_cache.layers[0].push(&k, &v);
-            reference_cache.layers[0].push(&k, &v);
+            push_as_stored(vulkan, &mut reference_cache.layers[0], &k, &v);
         }
         for token in 0..3 {
             let pos = kv_cache.layers[0].len;
@@ -13507,7 +13578,7 @@ fn fused_attention_layer_check(ggml_type: u32) {
             tensor::rope_apply_inplace(&mut q, n_head, head_dim, rope_dim, pos, rope_freq_base);
             tensor::rmsnorm_inplace(&mut k, &k_norm, n_head_kv, head_dim, eps);
             tensor::rope_apply_inplace(&mut k, n_head_kv, head_dim, rope_dim, pos, rope_freq_base);
-            reference_cache.layers[0].push(&k, &v);
+            push_as_stored(vulkan, &mut reference_cache.layers[0], &k, &v);
             let chosen: Vec<usize> = (0..=pos)
                 .filter(|&p| !sparse || p % 2 == 0 || p == pos)
                 .filter(|&p| !sink || p + 3 > pos)
@@ -13594,9 +13665,16 @@ fn fused_attention_layer_check(ggml_type: u32) {
             // among them differs between two summation orders by far more
             // than its own size.
             let scale_out = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
+            // The two sides' projections differ slightly, and at 4 bits a
+            // small difference can move a stored value by a whole step.
+            let bound = if vulkan.kv_storage().v == crate::engine::kv_rows::RowFormat::Q4_0 {
+                8e-2
+            } else {
+                2e-2
+            };
             for (i, (a, b)) in expected.iter().zip(&got).enumerate() {
                 assert!(
-                    (a - b).abs() <= 2e-2 * scale_out,
+                    (a - b).abs() <= bound * scale_out,
                     "case {case} token {token}: output {i}: host={a} device={b} (row scale {scale_out})"
                 );
             }
@@ -14445,6 +14523,9 @@ fn cross_check_fused_layer_llama_shaped(biases: &str) {
     let rope_dim = 6;
     let ffn_len = 16;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 64;
     let eps = 1e-6;
     let rope_freq_base = 10000.0;
@@ -14642,6 +14723,9 @@ fn fused_layer_muse_shaped_matches_cpu_reference() {
     let head_dim = 6;
     let ffn_len = 16;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 64;
     let eps = 1e-6;
     let post_eps = 0.5;
@@ -14842,6 +14926,9 @@ fn fused_attention_decode_matches_cpu_on_the_llama_shape() {
     let head_dim = 6;
     let rope_dim = 6;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let eps = 1e-6;
     let rope_freq_base = 10000.0;
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -15096,6 +15183,9 @@ fn fused_layer_matches_cpu_reference_full_layer_with_ple() {
     let per_layer_dim = 8;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 128;
     let eps = 1e-6;
     let rope_freq_base = 10000.0;
@@ -15341,6 +15431,9 @@ fn fused_layer_model_shaped_on_the_word_reading_types_matches_cpu_reference() {
     let per_layer_dim = 256;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 128;
     let eps = 1e-6;
     let rope_freq_base = 10000.0;
@@ -15388,7 +15481,7 @@ fn fused_layer_model_shaped_on_the_word_reading_types_matches_cpu_reference() {
         let k: Vec<f32> = rand_vec(kv_dim, &mut seed);
         let v: Vec<f32> = rand_vec(kv_dim, &mut seed);
         kv_cache.layers[0].push(&k, &v);
-        reference_cache.layers[0].push(&k, &v);
+        push_as_stored(vulkan, &mut reference_cache.layers[0], &k, &v);
     }
 
     for step in 0..3 {
@@ -15432,7 +15525,7 @@ fn fused_layer_model_shaped_on_the_word_reading_types_matches_cpu_reference() {
             rope_freq_base,
             None,
         );
-        reference_cache.layers[0].push(&k, &v);
+        push_as_stored(vulkan, &mut reference_cache.layers[0], &k, &v);
 
         let mut attn_out = vec![0f32; n_head * head_dim];
         for h in 0..n_head {
@@ -15583,6 +15676,9 @@ fn fused_layer_kv_donor_matches_cpu_reference_many_steps() {
     let rope_dim = 6;
     let ffn_len = 16;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let capacity = 128;
     let eps = 1e-6;
     let rope_freq_base = 10000.0;
@@ -16001,6 +16097,9 @@ fn paged_fused_decode_matches_cpu_reference() {
     let rope_dim = 8;
     let group_size = n_head / n_head_kv;
     let kv_dim = n_head_kv * head_dim;
+    if row_does_not_fit(vulkan, kv_dim) {
+        return;
+    }
     let page_tokens = 4;
     // Half of these are held back below (see the junk fill), so this is twice
     // what the sequence needs plus room to be promised it.
@@ -17907,19 +18006,128 @@ fn integer_dot_pipeline_helper_skips_where_the_runtime_is_off() {
 /// its merge. Both layouts a decode reads: pool pages behind a shuffled
 /// block table, and a windowed layer's ring with the window wrapped.
 #[test]
-fn coop_decode_attention_reads_q8_0_by_the_word() {
+fn coop_decode_attention_reads_block_formats_by_the_word() {
+    let [q4_beside_f16, q4_beside_q8] = q4_value_storages();
     for paging in [
         vulkan_shaders::KvPaging::Paged,
         vulkan_shaders::KvPaging::Ring,
     ] {
-        coop_decode_attention_q8_0_at(128, 2, paging);
-        coop_decode_attention_q8_0_at(256, 2, paging);
-        coop_decode_attention_q8_0_at(512, 1, paging);
-        coop_decode_attention_q8_0_at(256, 1, paging);
+        for kv in [vulkan_shaders::KvStorage::Q8_0, q4_beside_q8, q4_beside_f16] {
+            coop_decode_attention_at(kv, 128, 2, paging);
+            coop_decode_attention_at(kv, 256, 2, paging);
+            coop_decode_attention_at(kv, 512, 1, paging);
+            coop_decode_attention_at(kv, 256, 1, paging);
+        }
     }
 }
 
-fn coop_decode_attention_q8_0_at(
+/// Values at 4 bits beside each kind of key they go with.
+fn q4_value_storages() -> [vulkan_shaders::KvStorage; 2] {
+    [
+        vulkan_shaders::KvStorage::F16,
+        vulkan_shaders::KvStorage::Q8_0,
+    ]
+    .map(|keys| vulkan_shaders::KvStorage {
+        v: crate::engine::kv_rows::RowFormat::Q4_0,
+        ..keys
+    })
+}
+
+/// The device writes 4-bit values as the host does, byte for byte, blocks of
+/// zeros and of one sign included.
+#[test]
+fn the_q4_0_quantizer_writes_what_the_host_does() {
+    use wgpu::util::DeviceExt;
+    let _gpu_lock = super::gpu_test_lock();
+    let Some(vulkan) = shared_vulkan() else {
+        eprintln!("{NO_GPU_SKIP}");
+        return;
+    };
+    const BLOCKS: usize = 70;
+    let mut seed = 0x0040_4B1D_u64;
+    let rows: Vec<f32> = (0..BLOCKS * 32)
+        .map(|i| {
+            let v = f32::from(next_byte(&mut seed)) + 0.37;
+            match i / 32 {
+                0 => 0.0,
+                1 => v,
+                2 => -v,
+                _ => (v - 128.0) / 48.0,
+            }
+        })
+        .collect();
+    let want = crate::engine::kv_rows::RowFormat::Q4_0.to_bytes(&rows);
+    let (device, _) = vulkan.device_and_queue();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("q4_0 quantizer test"),
+        source: wgpu::ShaderSource::Wgsl(vulkan_shaders::shader_source_kv_quantize_q4_0().into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("q4_0 quantizer test"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+    let buffer = |bytes: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("q4_0 quantizer test"),
+            contents: bytes,
+            usage,
+        })
+    };
+    let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    // One block in on either side, so both offsets are read.
+    let src = buffer(
+        bytemuck::cast_slice(&[&[9.0f32; 32][..], &rows].concat()),
+        storage,
+    );
+    let dst = buffer(&vec![0u8; want.len() + 20], storage);
+    let meta = buffer(
+        bytemuck::cast_slice(&[BLOCKS as u32, 1, 0, 1]),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let entries = [&src, &dst, &meta].map(|b| b.as_entire_binding());
+    let entries: Vec<_> = (0..)
+        .zip(entries)
+        .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+        .collect();
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("q4_0 quantizer test"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(BLOCKS.div_ceil(64) as u32, 1, 1);
+    }
+    let words = want.len() / 4 + 5;
+    let got = vulkan.submit_and_readback_for_test(encoder, &dst, words);
+    let got: &[u8] = bytemuck::cast_slice(&got);
+    assert!(got[..20].iter().all(|&b| b == 0), "wrote before its offset");
+    // Rounding may differ by a level where a value sits between two.
+    let (got, want) = (&got[20..], &want[..]);
+    for (block, (got, want)) in got.chunks(20).zip(want.chunks(20)).enumerate() {
+        let scale = |b: &[u8]| f32::from_le_bytes(b[..4].try_into().unwrap());
+        assert!(
+            (scale(got) - scale(want)).abs() <= 1e-6 * scale(want).abs(),
+            "block {block}: scale"
+        );
+        for (got, want) in got[4..].iter().zip(&want[4..]) {
+            for shift in [0, 4] {
+                let (got, want) = ((got >> shift) & 15, (want >> shift) & 15);
+                assert!(got.abs_diff(want) <= 1, "block {block}: {got} for {want}");
+            }
+        }
+    }
+}
+
+fn coop_decode_attention_at(
+    kv: vulkan_shaders::KvStorage,
     head_dim: usize,
     n_head_kv: usize,
     paging: vulkan_shaders::KvPaging,
@@ -17965,18 +18173,14 @@ fn coop_decode_attention_q8_0_at(
     let k_rows = rand(rows * kv_dim);
     let v_rows = rand(rows * kv_dim);
     let q = rand(n_head * head_dim);
-    let k_bytes = crate::engine::kv_cache::f32_to_q8_0_bytes(&k_rows);
-    let v_bytes = crate::engine::kv_cache::f32_to_q8_0_bytes(&v_rows);
-    let k = crate::engine::kv_cache::device_rows_to_f32(&k_bytes, vulkan_shaders::KvStorage::Q8_0);
-    let v = crate::engine::kv_cache::device_rows_to_f32(&v_bytes, vulkan_shaders::KvStorage::Q8_0);
+    let k_bytes = kv.k.to_bytes(&k_rows);
+    let v_bytes = kv.v.to_bytes(&v_rows);
+    let k = kv.k.to_f32(&k_bytes);
+    let v = kv.v.to_f32(&v_bytes);
 
     let (device, _) = vulkan.device_and_queue();
-    let src = vulkan_shaders::shader_source_attention_split_coop(
-        vulkan_shaders::KvStorage::Q8_0,
-        head_dim as u32,
-        lanes,
-        paging,
-    );
+    let src =
+        vulkan_shaders::shader_source_attention_split_coop(kv, head_dim as u32, lanes, paging);
     assert!(src.contains("kv_read_k4"), "the word path was not emitted");
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("q8 coop test"),
@@ -18165,21 +18369,15 @@ fn idle_device_pages_are_released_and_built_again_with_their_rows() {
     let (k_off, v_off, stride) = pool.device_page_offsets(0, page).expect("offsets");
     let floats = (pages.layers[0].size() / 4) as usize;
     let all = vulkan.readback_for_test(&pages.layers[0], floats);
-    let read = |off: u64| -> Vec<f32> {
-        match vulkan.kv_storage() {
-            KvStorage::F32 => all[(off / 4) as usize..((off + stride) / 4) as usize].to_vec(),
-            _ => {
-                let raw: &[u8] = bytemuck::cast_slice(&all);
-                raw[off as usize..(off + stride) as usize]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| half::f16::from_le_bytes(*b).to_f32())
-                    .collect()
-            }
-        }
+    let storage = vulkan.kv_storage();
+    let raw: &[u8] = bytemuck::cast_slice(&all);
+    let read = |off: u64, bytes: u64, format: crate::engine::kv_rows::RowFormat| {
+        format.to_f32(&raw[off as usize..(off + bytes) as usize])
     };
-    let (got_k, got_v) = (read(k_off), read(v_off));
+    let (got_k, got_v) = (
+        read(k_off, stride[0], storage.k),
+        read(v_off, stride[1], storage.v),
+    );
     for (got, want) in got_k.iter().zip(&k).chain(got_v.iter().zip(&v)) {
         assert!(
             (got - want).abs() <= want.abs() * 1e-3 + 1e-3,
@@ -18325,7 +18523,7 @@ fn a_paged_layer_brings_its_device_only_rows_home() {
         return;
     };
     let storage = vulkan.kv_storage();
-    if matches!(storage, KvStorage::Q8_0) {
+    if storage.has_blocks() {
         return;
     }
     const PAGE: usize = 16;

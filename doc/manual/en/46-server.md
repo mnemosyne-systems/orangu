@@ -1842,7 +1842,8 @@ https://…` and `TLS Yes`, and a certificate that will not load is a
   at the window (default `no`; see **Context shift** below). `context_keep` is
   how many of the first tokens always stay (default `0`, which keeps the first
   token only), and `context_shift_drop` is the share of the rest one step drops
-  (default `0.5`).
+  (default `0.5`). `context_shift_keep_rows` — `yes` shortens the pause a shift
+  makes in a reply, at the price of an inexact one (default `no`).
 - `context_compaction` — `on` summarizes the oldest messages of a
   `/v1/chat/completions` or `/v1/messages` conversation that outgrows the
   context window, for every request that does not set `context_compaction`
@@ -1879,20 +1880,30 @@ https://…` and `TLS Yes`, and a certificate that will not load is a
     attention slower. See `kv_cache_values` for what else the CPU backend takes
     and which models it applies to.
 
+    A GPU server also keeps full pages of the cache in system memory, for reuse
+    and for restarts. When the whole model runs on one GPU, those pages use the
+    GPU's format: `f16` takes half the host memory of `f32`, and `q8_0` a little
+    over a quarter. A model spread over several devices, and a model whose
+    architecture reads its cache directly, keeps `f32` pages in system memory.
+
+    `q8_0` on a GPU needs a cache row that is a whole number of 32-element
+    blocks. A model with other rows keeps `f16`, and startup says so.
+
     When memory leaves one request less than 16384 tokens, and the model could
-    hold more, startup warns, and suggests `q8_0` where it would raise the limit. On a GPU it
-    does not when host memory sets the limit, since host pages stay `f32`; the
-    warning then names `ORANGU_KV_POOL_BYTES`, the host memory the cache may take.
+    hold more, startup warns, and suggests `q8_0` where it would raise the limit.
+    Where host memory sets the limit and the host pages stay `f32`, the warning
+    names `ORANGU_KV_POOL_BYTES` instead, the host memory the cache may take.
 
     On CUDA, OpenCL and ROCm the key has no effect. `ORANGU_KV_CACHE` overrides
     it for one run.
-- `kv_cache_values` — how the **values** of the CPU backend's KV cache are
-  stored, where they should differ from the keys: `f32`, `q8_0` or `q4_0`.
+- `kv_cache_values` — how the **values** of the KV cache are stored, where they
+  should differ from the keys: `f32`, `q8_0` or `q4_0`.
   Unset, values follow `kv_cache`. Keys and values do not need the same
   precision: keys decide which rows attention reads, while values are averaged
   together, so values lose little at 4 bits and keys lose a lot. That is why
-  `q4_0` is offered here and `kv_cache` refuses it. Any GPU backend refuses this
-  key rather than quietly storing something else.
+  `q4_0` is offered here and `kv_cache` refuses it.
+
+    On the CPU backend:
 
     | `kv_cache` | `kv_cache_values` | KV bytes per element | Quality |
     | :-- | :-- | :-- | :-- |
@@ -1901,6 +1912,22 @@ https://…` and `TLS Yes`, and a certificate that will not load is a
     | `q8_0` | `f32` | 2.56 | small loss, larger on some models |
     | `q8_0` | *(unset)* | 1.13 | small loss, larger on some models |
     | `q8_0` | `q4_0` | 0.88 | as `q8_0`, slightly more |
+
+    On a Vulkan-family GPU the values are the keys' own format or `q4_0`; any
+    other pair is refused at startup:
+
+    | `kv_cache` | `kv_cache_values` | KV bytes per element | Quality |
+    | :-- | :-- | :-- | :-- |
+    | `f16` | *(unset)* | 2 | the default |
+    | `f16` | `q4_0` | 1.31 | more than `q8_0`, clear on some models |
+    | `q8_0` | *(unset)* | 1.13 | small loss, larger on some models |
+    | `q8_0` | `q4_0` | 0.88 | as `f16` with `q4_0` |
+
+    Choose `q4_0` there to hold a longer conversation, or more of them, in the
+    same video memory. Where the keys cannot be compact, because a row is not a
+    whole number of 32-element blocks, the values are not either. On CUDA,
+    OpenCL and ROCm the key is refused. `ORANGU_KV_CACHE_VALUES` overrides it
+    for one run.
 
     Over 512-token windows of English text, every combination stayed within 0.7%
     of `f32` in perplexity on gemma-4 E4B, Ministral-3 3B and Qwen3 4B. An older
@@ -1914,7 +1941,7 @@ https://…` and `TLS Yes`, and a certificate that will not load is a
 
     Only the last, unfinished page of a cache stays `f32`, so the footprint
     follows the table at any useful context. The compact formats apply to the
-    `llama`, `gemma`, `phi` and `mistral` families. Other architectures log a
+    `llama`, `gemma`, `phi`, `mistral` and `muse` families. Other architectures log a
     warning and keep `f32`, and a recurrent model has no pages to compact.
     `orangu-server plan` prints what each choice takes for the model.
 - `read_size` — the smallest explicit read of a model file, **in KiB**.
@@ -2147,6 +2174,7 @@ shown.
 | `context_shift`         | `no`                                       | drop the oldest tokens when a conversation outgrows the window, instead of refusing or stopping |
 | `context_keep`          | `0`                                        | first tokens a context shift always keeps; at least the first token, at most half the window |
 | `context_shift_drop`    | `0.5`                                      | share of the tokens after those that one step of a context shift drops, above `0`, up to `1` |
+| `context_shift_keep_rows` | `no`                                     | during a reply, move the rows a context shift keeps instead of reading their tokens again; inexact, experimental |
 | `context_compaction`    | `off`                                      | summarize a chat conversation's oldest messages when it outgrows the window, for requests that do not set `context_compaction` themselves |
 | `queue_limit`           | `16`                                       | requests allowed to wait for a slot before `503`; `0` is unbounded                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `context`               | —                                          | tokens one request must fit on the device; when the card cannot hold that much KV cache beside the weights, the largest context tier below it that fits is served instead, with every layer on the card, and `/props` reports it under `context_tier`                                                                                                                                                                                                                                                |
@@ -2164,7 +2192,7 @@ shown.
 | `device_split`          | `off`                                      | spread one model across several devices: `off`, `auto`, `all`, or a ratio list such as `3,1`                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `threads`               | one per logical core                       | CPU worker threads                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `kv_cache`              | `f16`                                      | KV cache storage: `f16`, `q8_0`, or `f32` on a Vulkan-family device; on the CPU backend `q8_0` compacts it and the others leave it `f32`                                                                                                                                                                                                                                                                                                                                                             |
-| `kv_cache_values`       | follows `kv_cache`                         | CPU backend only: how KV values are stored, `f32`, `q8_0`, or `q4_0`                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `kv_cache_values`       | follows `kv_cache`                         | how KV values are stored, `f32`, `q8_0`, or `q4_0`; on a Vulkan-family device `q4_0` or the keys' format                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `read_size`             | `8192`                                     | widen an explicit read of a model file to this many **KiB** (8 MiB); `4` disables widening                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `prefill_backend`       | `auto`                                     | where prompt passes run: `auto` (whichever backend a prompt-shaped GEMM timed at load favours), `device`, or `cpu`                                                                                                                                                                                                                                                                                                                                                                                   |
 | `prompt_weights`        | `auto`                                     | how the weights a prompt multiplies on the CPU are held: `auto` (copies for the cores' matrix instructions, kept when they measure at least 10% faster and fit in half the free memory), `copy` (unmeasured), or `file` (no copy). For a video model `auto` means `file`: its encoder reads one prompt a clip                                                                                                                                                                                        |
@@ -2330,6 +2358,7 @@ carries on instead:
 context_shift = yes
 context_keep = 256
 context_shift_drop = 0.5
+context_shift_keep_rows = no
 ```
 
 The window is the model's context length, or the device's room for one request
@@ -2361,6 +2390,16 @@ shorter conversation produces. A model whose layers other nodes hold (see
 **The `[workers]` section**) does not shift during a reply, and ends it at the
 window as usual.
 
+**`context_shift_keep_rows = yes`** makes that pause short, and is experimental.
+The server moves the rows of the tokens that stay to their new positions and
+reads one token, instead of reading them all again. The price is exactness: a
+moved row was computed while the dropped tokens could still be seen, so some of
+what they said lives on in it, and the reply can differ from the one a fresh
+read gives. The rows serve the rest of that reply only. No other request gets
+them, and the conversation's next turn reads its shortened prompt afresh. It
+applies to models that run in the `llama` family's implementation and hold their
+whole cache on one node; every other model reads again as described above.
+
 **Across turns, reuse is automatic.** Steps have a fixed size, so where the cuts
 fall depends only on the window and on how long the conversation is. When a
 client sends the whole conversation again next turn, the same cut is made, the
@@ -2374,8 +2413,8 @@ Reuse only ever takes rows computed from exactly the same tokens in the same
 order. A client that shortens its own history produces a different sequence, and
 the part after its change is read afresh. Rows after a dropped stretch were
 computed while the model could see that stretch, so splicing them onto a shorter
-conversation would give answers that differ from a fresh read, and the server
-does not do it.
+conversation would give answers that differ from a fresh read. The server does
+not do it for a prompt, and inside a reply only with `context_shift_keep_rows`.
 
 A reply reports what was dropped, as `context_dropped_tokens` in `usage` and
 `timings`, and the log has a line for each shift. `prompt_tokens` counts what was

@@ -2297,6 +2297,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let head_dim = 8usize;
         let group_size = n_head / n_head_kv;
         let kv_dim = n_head_kv * head_dim;
+        if backend.kv_storage().has_blocks() {
+            eprintln!("skipping: this shape's rows are not whole blocks");
+            return;
+        }
         let capacity = 64usize;
         let n_positions = 37usize;
         let pos = n_positions - 1;
@@ -3178,6 +3182,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rope_dim = 8usize;
         let ffn_len = 32usize;
         let kv_dim = n_head_kv * head_dim;
+        if backend.kv_storage().has_blocks() {
+            eprintln!("skipping: this shape's rows are not whole blocks");
+            return;
+        }
         let eps = 1e-6f32;
         let f32_ty = crate::engine::quant::GGML_TYPE_F32;
 

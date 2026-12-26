@@ -50,9 +50,7 @@
 //! cryptographic — only well mixed enough that collisions are rare enough for
 //! the verification to be a formality rather than a hot path.
 
-// Nothing calls this yet — `generate::run` still builds contiguous caches and
-// consults `prefix_cache`. The scheduler step is what wires it in and removes
-// this; until then the module is held to its behaviour by its own tests.
+// Some accessors serve only this module's tests.
 #![allow(dead_code)]
 
 use std::collections::HashMap;

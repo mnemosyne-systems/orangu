@@ -1333,6 +1333,10 @@ fn muse_resident_prefill() -> bool {
 }
 
 impl ModelForward for MuseModel {
+    fn reads_rows_only_through_attention(&self) -> bool {
+        true
+    }
+
     fn vulkan_backend(&self) -> Option<&crate::engine::backend::vulkan::VulkanBackend> {
         self.backend.as_wgpu()
     }

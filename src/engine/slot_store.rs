@@ -43,6 +43,7 @@
 //! at a time (the `SlotGuard`), so a slot's retained cache is never raced
 //! and can be *borrowed* for reuse rather than removed.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -51,6 +52,8 @@ use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 
 use super::kv_cache::KvCache;
+use super::kv_pool::{KvPool, LayerGeometry, Side};
+use super::kv_rows::RowFormat;
 use super::prefix_cache::CachedPrefill;
 
 /// How many positions more than a slot's own conversation another slot's
@@ -433,51 +436,63 @@ impl SlotStore {
     /// conversation the pool still holds, not only the slots' last ones —
     /// what a swap would otherwise throw away with the process. In use first,
     /// then newest first, until `cap_bytes` of rows. Returns the pages
-    /// written. A pool whose host pages are compact is not saved.
+    /// written. Rows are written as the pool stores them.
     pub fn save_pool(
         &self,
-        pool: &super::kv_pool::KvPool,
+        pool: &KvPool,
         index: &super::prefix_index::PrefixIndex,
         filename: &str,
         cap_bytes: u64,
     ) -> Result<usize> {
         let path = self.resolve(filename)?;
-        if pool.is_compact() {
-            return Ok(0);
-        }
         let layers = pool.layers().len();
-        let mut out = Vec::new();
-        out.extend_from_slice(POOL_FILE_MAGIC);
-        out.extend_from_slice(&POOL_FILE_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.fingerprint.len() as u32).to_le_bytes());
-        out.extend_from_slice(self.fingerprint.as_bytes());
-        out.extend_from_slice(&(pool.page_tokens() as u32).to_le_bytes());
-        out.extend_from_slice(&(layers as u32).to_le_bytes());
-        let count_at = out.len();
-        out.extend_from_slice(&0u32.to_le_bytes());
-        let mut written = 0u32;
+        let shape = PoolShape {
+            page_tokens: pool.page_tokens(),
+            layers: pool.layers().to_vec(),
+            k: pool.format_of(Side::Keys),
+            v: pool.format_of(Side::Values),
+        };
+        // Which pages fit is settled first, so the count can lead the file.
+        let mut pages = Vec::new();
+        let mut size = 0u64;
         for (page, tag) in pool.published_recent_first() {
             let Some(tokens) = index.tokens_of(tag) else {
                 continue;
             };
-            if out.len() as u64 >= cap_bytes {
+            if size >= cap_bytes {
                 break;
             }
-            out.extend_from_slice(&tag.to_le_bytes());
-            for t in &tokens {
-                out.extend_from_slice(&t.to_le_bytes());
+            size += shape.record_bytes() as u64;
+            pages.push((page, tag, tokens));
+        }
+        write_atomic_with(&path, |out| {
+            out.write_all(POOL_FILE_MAGIC)?;
+            out.write_all(&POOL_FILE_VERSION.to_le_bytes())?;
+            out.write_all(&(self.fingerprint.len() as u32).to_le_bytes())?;
+            out.write_all(self.fingerprint.as_bytes())?;
+            for field in [
+                shape.page_tokens as u32,
+                layers as u32,
+                shape.k.file_tag(),
+                shape.v.file_tag(),
+                pages.len() as u32,
+            ] {
+                out.write_all(&field.to_le_bytes())?;
             }
-            for layer in 0..layers {
-                for rows in [pool.page_k(layer, page), pool.page_v(layer, page)] {
-                    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-                    out.extend_from_slice(bytemuck::cast_slice(rows));
+            for (page, tag, tokens) in &pages {
+                out.write_all(&tag.to_le_bytes())?;
+                out.write_all(bytemuck::cast_slice(tokens))?;
+                for layer in 0..layers {
+                    for side in [Side::Keys, Side::Values] {
+                        let rows = pool.pages_raw(layer, *page, 1, side);
+                        out.write_all(&(rows.len() as u32).to_le_bytes())?;
+                        out.write_all(rows)?;
+                    }
                 }
             }
-            written += 1;
-        }
-        out[count_at..count_at + 4].copy_from_slice(&written.to_le_bytes());
-        write_atomic(&path, &out)?;
-        Ok(written as usize)
+            Ok(())
+        })?;
+        Ok(pages.len())
     }
 
     /// Reads pages [`Self::save_pool`] wrote back into the pool and the
@@ -487,15 +502,15 @@ impl SlotStore {
     /// or has no room for is skipped. Returns the pages restored.
     pub fn restore_pool(
         &self,
-        pool: &super::kv_pool::KvPool,
+        pool: &KvPool,
         index: &super::prefix_index::PrefixIndex,
         filename: &str,
     ) -> Result<usize> {
         let path = self.resolve(filename)?;
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(file) = std::fs::File::open(&path) else {
             return Ok(0);
         };
-        Ok(decode_pool(&bytes, &self.fingerprint, pool, index).unwrap_or(0))
+        Ok(read_pool(file, &self.fingerprint, pool, index).unwrap_or(0))
     }
 
     /// Resolves `filename` to a path inside `dir`, rejecting anything that is
@@ -511,77 +526,145 @@ impl SlotStore {
 }
 
 const POOL_FILE_MAGIC: &[u8] = b"ORGUPOOL";
-const POOL_FILE_VERSION: u32 = 1;
+/// Version 1 had no formats in its header: its rows are `f32`.
+const POOL_FILE_VERSION: u32 = 2;
 
-/// [`SlotStore::restore_pool`]'s reader: `None` for a file that is not this
-/// model's or does not parse to its end.
-fn decode_pool(
-    bytes: &[u8],
+/// What decides how many bytes each part of a pool file takes.
+struct PoolShape {
+    page_tokens: usize,
+    layers: Vec<LayerGeometry>,
+    k: RowFormat,
+    v: RowFormat,
+}
+
+impl PoolShape {
+    /// Bytes `format` takes for one side of a page of `layer`.
+    fn side_bytes(&self, layer: &LayerGeometry, format: RowFormat) -> usize {
+        self.page_tokens.div_ceil(layer.stride) * format.row_bytes(layer.kv_dim)
+    }
+
+    /// Bytes one page takes in the file: its tag, its tokens, and each
+    /// layer's two sides behind their lengths.
+    fn record_bytes(&self) -> usize {
+        let rows: usize = self
+            .layers
+            .iter()
+            .map(|l| 8 + self.side_bytes(l, self.k) + self.side_bytes(l, self.v))
+            .sum();
+        8 + self.page_tokens * 4 + rows
+    }
+}
+
+/// [`SlotStore::restore_pool`]'s reader: `None`, restoring nothing, for a file
+/// that is not this model's or whose size is not what its header says.
+fn read_pool(
+    file: std::fs::File,
     fingerprint: &str,
-    pool: &super::kv_pool::KvPool,
+    pool: &KvPool,
     index: &super::prefix_index::PrefixIndex,
 ) -> Option<usize> {
-    let mut at = 0usize;
-    let mut take = |n: usize| -> Option<&[u8]> {
-        let slice = bytes.get(at..at + n)?;
-        at += n;
-        Some(slice)
+    let size = file.metadata().ok()?.len();
+    let mut file = std::io::BufReader::with_capacity(1 << 20, file);
+    let mut at = 0u64;
+    let mut take = |buf: &mut [u8]| -> Option<()> {
+        file.read_exact(buf).ok()?;
+        at += buf.len() as u64;
+        Some(())
     };
-    let u32_of = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-    if take(POOL_FILE_MAGIC.len())? != POOL_FILE_MAGIC || u32_of(take(4)?) != POOL_FILE_VERSION {
+    let mut magic = [0u8; POOL_FILE_MAGIC.len()];
+    take(&mut magic)?;
+    let mut word = [0u8; 4];
+    let mut next_u32 = |take: &mut dyn FnMut(&mut [u8]) -> Option<()>| -> Option<u32> {
+        take(&mut word)?;
+        Some(u32::from_le_bytes(word))
+    };
+    let version = next_u32(&mut take)?;
+    if magic != POOL_FILE_MAGIC || !(1..=POOL_FILE_VERSION).contains(&version) {
         return None;
     }
-    let fp_len = u32_of(take(4)?) as usize;
-    if take(fp_len)? != fingerprint.as_bytes() {
+    if next_u32(&mut take)? as usize != fingerprint.len() {
         return None;
     }
-    let page_tokens = u32_of(take(4)?) as usize;
-    let layers = u32_of(take(4)?) as usize;
-    if page_tokens != pool.page_tokens() || layers != pool.layers().len() || pool.is_compact() {
+    let mut saved_by = vec![0u8; fingerprint.len()];
+    take(&mut saved_by)?;
+    if saved_by != fingerprint.as_bytes() {
         return None;
     }
-    let count = u32_of(take(4)?) as usize;
+    let page_tokens = next_u32(&mut take)? as usize;
+    let layers = next_u32(&mut take)? as usize;
+    if page_tokens != pool.page_tokens() || layers != pool.layers().len() {
+        return None;
+    }
+    let (k, v) = if version == 1 {
+        (RowFormat::F32, RowFormat::F32)
+    } else {
+        let k = RowFormat::from_file_tag(next_u32(&mut take)?)?;
+        (k, RowFormat::from_file_tag(next_u32(&mut take)?)?)
+    };
+    let shape = PoolShape {
+        page_tokens,
+        layers: pool.layers().to_vec(),
+        k,
+        v,
+    };
+    let count = next_u32(&mut take)?;
+    let record = shape.record_bytes();
+    if u64::from(count).checked_mul(record as u64)? != size.checked_sub(at)? {
+        return None;
+    }
+    let alike = k == pool.format_of(Side::Keys) && v == pool.format_of(Side::Values);
+    let mut raw = vec![0u8; record];
     let mut restored = 0;
     for _ in 0..count {
-        let tag = u64::from_le_bytes(take(8)?.try_into().unwrap());
-        let tokens: Vec<u32> = take(page_tokens * 4)?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b))
-            .collect();
-        let mut rows: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(layers);
-        for _ in 0..layers {
-            let mut side = || -> Option<Vec<f32>> {
-                let n = u32_of(take(4)?) as usize;
-                Some(
-                    take(n * 4)?
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from_le_bytes(*b))
-                        .collect(),
-                )
-            };
-            let k = side()?;
-            let v = side()?;
-            rows.push((k, v));
-        }
-        if pool.holds(tag) {
+        file.read_exact(&mut raw).ok()?;
+        let (head, mut rows) = raw.split_at(8 + page_tokens * 4);
+        let tag = u64::from_le_bytes(head[..8].try_into().ok()?);
+        if tag == 0 || pool.holds(tag) {
             continue;
+        }
+        let mut sides = Vec::with_capacity(layers);
+        for layer in &shape.layers {
+            let mut side = |format: RowFormat| -> Option<&[u8]> {
+                let bytes = shape.side_bytes(layer, format);
+                let (len, rest) = rows.split_at(4);
+                if u32::from_le_bytes(len.try_into().ok()?) as usize != bytes {
+                    return None;
+                }
+                let (side, rest) = rest.split_at(bytes);
+                rows = rest;
+                Some(side)
+            };
+            sides.push((side(k)?, side(v)?));
         }
         let Ok(acquired) = pool.acquire(&[tag]) else {
             break;
         };
         let page = acquired[0].page;
         if !acquired[0].hit {
-            for (layer, (k, v)) in rows.iter().enumerate() {
-                if !k.is_empty() {
-                    pool.fill(layer, page, k, v);
+            for (il, (k_raw, v_raw)) in sides.into_iter().enumerate() {
+                let dim = shape.layers[il].kv_dim;
+                if dim == 0 {
+                    continue;
                 }
+                if alike {
+                    pool.fill_raw(il, page, k_raw, v_raw);
+                    continue;
+                }
+                let as_f32 = |format: RowFormat, raw: &[u8]| {
+                    let mut out = vec![0f32; raw.len() / format.row_bytes(dim) * dim];
+                    format.decode(raw, dim, &mut out);
+                    out
+                };
+                pool.fill(il, page, &as_f32(k, k_raw), &as_f32(v, v_raw));
             }
             pool.seal(page);
             pool.refill_device(page);
+            let tokens: Vec<u32> = head[8..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
             index.remember(tag, &tokens);
             restored += 1;
         }
@@ -667,11 +750,21 @@ fn read_u32(b: &[u8]) -> u32 {
 /// pattern `engine::backend::vulkan`'s pipeline cache uses, so a save
 /// interrupted midway can never leave a truncated slot file behind.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic_with(path, |out| Ok(out.write_all(data)?))
+}
+
+/// [`write_atomic`] for a file written piece by piece.
+fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+    write(&mut out)?;
+    out.flush()?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -768,6 +861,8 @@ fn sweep_stale_slot_files_in(root: &Path, max_age: Duration, now: SystemTime) ->
 mod tests {
     use super::*;
     use crate::engine::kv_cache::KvCache;
+    use crate::engine::kv_pool::{HostFormats, Policy};
+    use crate::engine::prefix_index::PrefixIndex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A scratch directory under the system temp dir, unique per call and
@@ -1008,8 +1103,6 @@ mod tests {
     /// file of another model's restores nothing.
     #[test]
     fn the_pools_pages_survive_a_save_and_a_restore() {
-        use crate::engine::kv_pool::{KvPool, LayerGeometry};
-        use crate::engine::prefix_index::PrefixIndex;
         let geometry = || {
             vec![LayerGeometry {
                 kv_dim: 4,
@@ -1052,5 +1145,152 @@ mod tests {
                 .restore_pool(&third, &third_index, "../p.bin")
                 .is_err()
         );
+    }
+
+    fn pool_of(formats: Option<HostFormats>) -> KvPool {
+        let layer = |kv_dim| LayerGeometry {
+            kv_dim,
+            stride: 1,
+            ring: None,
+        };
+        KvPool::with_formats(
+            4,
+            2,
+            vec![layer(64), layer(0), layer(32)],
+            Policy::Lru,
+            formats,
+        )
+    }
+
+    fn alike(format: RowFormat) -> Option<HostFormats> {
+        Some(HostFormats {
+            k: format,
+            v: format,
+        })
+    }
+
+    /// Fills and publishes `n` pages of distinct rows, tagged from 1.
+    fn publish(pool: &KvPool, index: &PrefixIndex, n: u64) {
+        for tag in 1..=n {
+            let page = pool.acquire(&[tag]).unwrap()[0].page;
+            for (il, dim) in [(0, 64), (2, 32)] {
+                let rows: Vec<f32> = (0..2 * dim)
+                    .map(|i| ((i as f32 + tag as f32 * 7.0) * 0.31).sin())
+                    .collect();
+                let values: Vec<f32> = rows.iter().map(|x| -x * 0.5).collect();
+                pool.fill(il, page, &rows, &values);
+            }
+            pool.seal(page);
+            index.remember(tag, &[tag as u32, 100 + tag as u32]);
+            pool.release(&[page]);
+        }
+    }
+
+    fn rows_of(pool: &KvPool, tag: u64) -> Vec<Vec<u8>> {
+        let page = pool.acquire(&[tag]).unwrap()[0];
+        assert!(page.hit, "page {tag} is missing");
+        let rows = [0, 2]
+            .into_iter()
+            .flat_map(|il| [Side::Keys, Side::Values].map(|side| (il, side)))
+            .map(|(il, side)| pool.pages_raw(il, page.page, 1, side).to_vec())
+            .collect();
+        pool.release(&[page.page]);
+        rows
+    }
+
+    /// A pool's stored bytes come back exactly, in every format.
+    #[test]
+    fn a_compact_pool_survives_a_save_and_a_restore_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SlotStore::at(dir.path().to_path_buf(), "fp".into(), 1);
+        let mixed = Some(HostFormats {
+            k: RowFormat::Q8_0,
+            v: RowFormat::Q4_0,
+        });
+        for formats in [None, alike(RowFormat::F16), alike(RowFormat::Q8_0), mixed] {
+            let (pool, index) = (pool_of(formats), PrefixIndex::new(2));
+            publish(&pool, &index, 3);
+            assert_eq!(store.save_pool(&pool, &index, "p", 1 << 20).unwrap(), 3);
+            let (fresh, found) = (pool_of(formats), PrefixIndex::new(2));
+            assert_eq!(store.restore_pool(&fresh, &found, "p").unwrap(), 3);
+            for tag in 1..=3 {
+                assert_eq!(rows_of(&fresh, tag), rows_of(&pool, tag), "{formats:?}");
+                assert_eq!(found.tokens_of(tag), index.tokens_of(tag));
+            }
+        }
+    }
+
+    /// A file in another format is converted, as filling the pool from the
+    /// same rows would have.
+    #[test]
+    fn a_pool_file_in_another_format_is_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SlotStore::at(dir.path().to_path_buf(), "fp".into(), 1);
+        let (plain, index) = (pool_of(None), PrefixIndex::new(2));
+        publish(&plain, &index, 2);
+        store.save_pool(&plain, &index, "p", 1 << 20).unwrap();
+        for format in [RowFormat::F16, RowFormat::Q8_0] {
+            let fresh = pool_of(alike(format));
+            assert_eq!(
+                store
+                    .restore_pool(&fresh, &PrefixIndex::new(2), "p")
+                    .unwrap(),
+                2
+            );
+            let want = pool_of(alike(format));
+            publish(&want, &PrefixIndex::new(2), 2);
+            assert_eq!(rows_of(&fresh, 2), rows_of(&want, 2), "{format:?}");
+        }
+    }
+
+    /// A version 1 file, whose header names no format, holds `f32` rows.
+    #[test]
+    fn a_version_1_pool_file_still_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SlotStore::at(dir.path().to_path_buf(), "fp".into(), 1);
+        let (plain, index) = (pool_of(None), PrefixIndex::new(2));
+        publish(&plain, &index, 2);
+        store.save_pool(&plain, &index, "p", 1 << 20).unwrap();
+        let mut bytes = std::fs::read(dir.path().join("p")).unwrap();
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        // Magic, version, "fp" behind its length, page tokens, layers.
+        let formats_at = 8 + 4 + 4 + 2 + 4 + 4;
+        bytes.drain(formats_at..formats_at + 8);
+        std::fs::write(dir.path().join("p"), &bytes).unwrap();
+        let fresh = pool_of(None);
+        assert_eq!(
+            store
+                .restore_pool(&fresh, &PrefixIndex::new(2), "p")
+                .unwrap(),
+            2
+        );
+        assert_eq!(rows_of(&fresh, 1), rows_of(&plain, 1));
+    }
+
+    /// Nothing is restored from a file cut short, one with bytes to spare, or
+    /// one whose format label does not match its rows.
+    #[test]
+    fn a_damaged_pool_file_restores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SlotStore::at(dir.path().to_path_buf(), "fp".into(), 1);
+        let (pool, index) = (pool_of(alike(RowFormat::Q8_0)), PrefixIndex::new(2));
+        publish(&pool, &index, 3);
+        store.save_pool(&pool, &index, "p", 1 << 20).unwrap();
+        let good = std::fs::read(dir.path().join("p")).unwrap();
+        let mut long = good.clone();
+        long.push(0);
+        let mut mislabelled = good.clone();
+        mislabelled[8 + 4 + 4 + 2 + 4 + 4] = RowFormat::F16.file_tag() as u8;
+        for bad in [good[..good.len() - 1].to_vec(), long, mislabelled] {
+            std::fs::write(dir.path().join("p"), &bad).unwrap();
+            let fresh = pool_of(alike(RowFormat::Q8_0));
+            assert_eq!(
+                store
+                    .restore_pool(&fresh, &PrefixIndex::new(2), "p")
+                    .unwrap(),
+                0
+            );
+            assert_eq!(fresh.stats().free_pages, 4);
+        }
     }
 }

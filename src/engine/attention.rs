@@ -434,9 +434,9 @@ fn attention_on_host(
         && crate::engine::attention_tiled::supports(head_dim)
         && crate::engine::attention_tiled::enabled();
     // A compact pool's sealed rows are read as `f32`, one layer at a time,
-    // except where the decode split reads its own chunks.
+    // except where the decode split or the mixed kernel reads its own.
     let compact = cache.has_compact_rows();
-    if compact && (mixed || tiled || !every_window_splits(n_tokens, &window)) {
+    if compact && !mixed && (tiled || !every_window_splits(n_tokens, &window)) {
         let spans = (0..n_tokens)
             .map(&window)
             .filter(|(start, end)| end >= start);

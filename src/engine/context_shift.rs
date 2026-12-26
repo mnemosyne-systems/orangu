@@ -15,6 +15,10 @@ pub struct ContextShift {
     pub keep: usize,
     /// The share of the tokens after those that one step drops.
     pub drop_fraction: f32,
+    /// During a reply, move the rows of the tokens that stay instead of
+    /// computing them again. Their values still hold what the dropped tokens
+    /// told them, so the reply can differ from a fresh read's.
+    pub keep_rows: bool,
 }
 
 /// The fewest tokens a window can hold and still have something to shift.
@@ -63,6 +67,7 @@ mod tests {
     const HALF: ContextShift = ContextShift {
         keep: 2,
         drop_fraction: 0.5,
+        keep_rows: false,
     };
 
     fn counting(n: u32) -> Vec<u32> {
@@ -101,6 +106,7 @@ mod tests {
                     let shift = ContextShift {
                         keep: 3,
                         drop_fraction: fraction,
+                        keep_rows: false,
                     };
                     let tokens = counting(len);
                     let Some((trimmed, dropped)) = shift.trim(&tokens, window, None) else {

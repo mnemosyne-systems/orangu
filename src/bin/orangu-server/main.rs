@@ -1507,6 +1507,8 @@ fn prepare(args: Args) -> Result<Prepared> {
     // attention shaders against whichever storage this names — the choice
     // cannot be revisited afterwards without rebuilding them.
     engine::backend::vulkan::set_kv_cache_preference(conf.kv_cache);
+    engine::backend::vulkan::set_kv_values_preference(conf.kv_cache_values);
+    engine::backend::vulkan::set_kv_row_shape(loaded.config.n_head_kv, loaded.config.head_dim);
     // Same reason, and the same window: `mlp_unroll` decides which decode
     // kernels get *built*. Unset leaves the choice to the startup
     // cross-check against the CPU.
@@ -3018,11 +3020,19 @@ fn prepare(args: Args) -> Result<Prepared> {
     // On unless disabled — and not built at all where the selected attention
     // kernels have no paged form, because a paged cache under those would keep
     // the shared pages *and* the per-request mirror.
-    kv_cache_fits_backend(&conf, backend.as_wgpu().is_some())?;
-    let host_formats = host_kv_formats(&conf, backend.is_cpu());
+    if let Some(wgpu) = backend.as_wgpu() {
+        kv_values_fit_device(kv_values(&conf), wgpu.kv_storage())?;
+    }
+    // Beside a device, host pages keep the device's own format: the bytes are
+    // the ones it was given or gave back, and nothing is lost that the device
+    // had not already dropped.
+    let host_formats = match backend.as_wgpu() {
+        Some(wgpu) => device_kv_formats(wgpu.kv_storage()),
+        None => host_kv_formats(&conf, backend.is_cpu()),
+    };
     let host_formats = host_formats.filter(|_| {
         let reads = model.reads_rows_only_through_attention();
-        if !reads {
+        if !reads && backend.is_cpu() {
             log::warn!(
                 "orangu-server: [kv] kv_cache has no effect here: this architecture keeps its \
                  cached rows as f32"
@@ -3064,14 +3074,14 @@ fn prepare(args: Args) -> Result<Prepared> {
             // **Host** bytes, and only host bytes. This used to read the
             // device headroom, on the reasoning that VRAM is what a KV cache
             // competes for — which is true of the device *mirror* and false of
-            // this pool. The pool holds `f32` rows in system memory; the mirror
+            // this pool. The pool holds its rows in system memory; the mirror
             // is a separate, per-request allocation the pool does not replace.
             // Sizing one from the other's budget gave a plausible number for
             // the wrong reason, and would have been wrong in either direction
             // on a machine whose card and RAM are differently proportioned.
             let budget = host_kv_budget;
-            // Bounded by *both* budgets. The pool holds `f32` on the host and
-            // the backend's KV width on the device, and it allocates the device
+            // Bounded by *both* budgets. The pool holds its rows on the host and
+            // again on the device, and it allocates the device
             // side up front where the per-request mirror grew on demand — so a
             // page count derived from host bytes alone will happily claim
             // headroom the weights need.
@@ -3144,18 +3154,14 @@ fn prepare(args: Args) -> Result<Prepared> {
                 engine::backend::vulkan_shaders::KvStorage::F32,
                 |w| w.kv_storage(),
             );
-            let pages = match host_formats {
-                Some(formats) => (budget
-                    / engine::kv_pool::compact_page_bytes(&layers, page_tokens, formats).max(1))
-                    as usize,
-                None => engine::kv_pool::KvPool::pages_within(
-                    budget,
-                    device_budget,
-                    &layers,
-                    page_tokens,
-                    storage,
-                ),
-            };
+            let pages = engine::kv_pool::KvPool::pages_within(
+                budget,
+                device_budget,
+                &layers,
+                page_tokens,
+                host_formats,
+                storage,
+            );
             if pages == 0 {
                 return None;
             }
@@ -3269,19 +3275,20 @@ fn prepare(args: Args) -> Result<Prepared> {
             "orangu-server: [kv] one request may hold up to {tokens} tokens of context; \
              an answer stops there, and a longer prompt is refused rather than risking the device"
         );
-        let q8_shrinks = match backend.as_wgpu() {
-            Some(wgpu) => wgpu.kv_storage() != engine::backend::vulkan_shaders::KvStorage::Q8_0,
-            None => {
-                backend.is_cpu()
-                    && host_formats.is_none()
-                    && model.reads_rows_only_through_attention()
-            }
-        };
+        let q8_on_device = backend
+            .as_wgpu()
+            .is_some_and(|wgpu| wgpu.kv_storage().k != engine::kv_rows::RowFormat::Q8_0);
+        let q8_on_host = model.reads_rows_only_through_attention()
+            && (q8_on_device || (backend.is_cpu() && host_formats.is_none()));
         let host_limits = paged_kv.as_ref().is_some_and(|(pool, _)| {
-            engine::kv_pool::KvPool::pages_in(host_kv_budget, pool.layers(), pool.page_tokens())
-                <= pool.num_pages()
+            engine::kv_pool::KvPool::pages_in(
+                host_kv_budget,
+                pool.layers(),
+                pool.page_tokens(),
+                pool.host_formats(),
+            ) <= pool.num_pages()
         });
-        let advice = small_context_advice(backend.is_cpu(), host_limits, q8_shrinks);
+        let advice = small_context_advice(host_limits, q8_on_host, q8_on_device);
         if let Some(warning) = small_context_warning(tokens, model.config().n_ctx_train, advice) {
             log::warn!("{warning}");
         }
@@ -6984,25 +6991,43 @@ fn fit_plan(inputs: &FitInputs<'_>) -> FitPlan {
     }
 }
 
-/// Refuses what this backend cannot honour: a separate value format is for host
-/// pages, and a device would quietly store something else.
-fn kv_cache_fits_backend(conf: &config::ServerConfiguration, on_a_device: bool) -> Result<()> {
-    if !on_a_device {
-        return Ok(());
+/// The format of values that differs from the keys', from the config file or
+/// from `ORANGU_KV_CACHE_VALUES` for one run.
+fn kv_values(conf: &config::ServerConfiguration) -> Option<config::KvValues> {
+    engine::backend::tuning_profile::env_var("ORANGU_KV_CACHE_VALUES")
+        .ok()
+        .and_then(|raw| config::KvValues::parse(&raw))
+        .or(conf.kv_cache_values)
+}
+
+/// Refuses values a device does not store rather than quietly storing something
+/// else: they are the keys' format, or `q4_0` beside `f16` or `q8_0` keys.
+fn kv_values_fit_device(
+    values: Option<config::KvValues>,
+    storage: engine::backend::vulkan_shaders::KvStorage,
+) -> Result<()> {
+    match values.map(config::KvValues::row_format) {
+        Some(wanted) if wanted != storage.v => anyhow::bail!(
+            "kv_cache_values = {} does not go with these keys on a GPU: it stores values as the \
+             keys are, or as q4_0 beside f16 or q8_0 keys",
+            wanted.tag()
+        ),
+        _ => Ok(()),
     }
-    if conf.kv_cache_values.is_some() {
-        anyhow::bail!("kv_cache_values needs backend = cpu");
-    }
-    Ok(())
 }
 
 /// Below this many tokens, one coding-agent request can fill its context.
 const SMALL_CONTEXT: usize = 16 * 1024;
 
-/// What raises a small request limit here. A device's host pages are always
-/// `f32`, so `q8_0` does nothing for a limit that host memory sets there.
-fn small_context_advice(on_cpu: bool, host_limits: bool, q8_shrinks: bool) -> &'static str {
-    if q8_shrinks && (on_cpu || !host_limits) {
+/// What raises a small request limit here: `q8_0` where it shrinks the copy of
+/// the cache whose memory sets the limit.
+fn small_context_advice(host_limits: bool, q8_on_host: bool, q8_on_device: bool) -> &'static str {
+    let q8_helps = if host_limits {
+        q8_on_host
+    } else {
+        q8_on_device
+    };
+    if q8_helps {
         "; kv_cache = q8_0 makes the cache smaller and so raises this, at a small cost in quality"
     } else if host_limits {
         "; host memory sets this limit, and a larger ORANGU_KV_POOL_BYTES raises it"
@@ -7023,7 +7048,20 @@ fn small_context_warning(limit: usize, n_ctx_train: usize, advice: &str) -> Opti
     ))
 }
 
-/// What sealed host pages should hold, or `None` for `f32`.
+/// What sealed host pages hold beside a device that keeps its own in
+/// `storage`, or `None` for `f32`.
+fn device_kv_formats(
+    storage: engine::backend::vulkan_shaders::KvStorage,
+) -> Option<engine::kv_pool::HostFormats> {
+    (storage != engine::backend::vulkan_shaders::KvStorage::F32).then_some(
+        engine::kv_pool::HostFormats {
+            k: storage.k,
+            v: storage.v,
+        },
+    )
+}
+
+/// What the CPU backend's sealed pages should hold, or `None` for `f32`.
 fn host_kv_formats(
     conf: &config::ServerConfiguration,
     on_cpu: bool,
@@ -7038,7 +7076,7 @@ fn host_kv_formats(
     let k = keys.row_format();
     let formats = engine::kv_pool::HostFormats {
         k,
-        v: conf.kv_cache_values.map_or(k, config::KvValues::row_format),
+        v: kv_values(conf).map_or(k, config::KvValues::row_format),
     };
     let plain = engine::kv_rows::RowFormat::F32;
     (formats.k != plain || formats.v != plain).then_some(formats)
@@ -9638,14 +9676,14 @@ mod tests {
         assert_eq!(warning(8192, 8192, ""), None);
         assert!(warning(4096, 8192, "").is_some());
 
-        // A device: q8_0 helps only where the card sets the limit.
+        // The card sets the limit.
         assert!(advice(false, false, true).contains("q8_0"));
-        let host = advice(false, true, true);
-        assert!(host.contains("ORANGU_KV_POOL_BYTES") && !host.contains("q8_0"));
         assert_eq!(advice(false, false, false), "");
-        // The CPU backend, where q8_0 shrinks the host pages themselves.
-        assert!(advice(true, true, true).contains("q8_0"));
-        assert!(advice(true, true, false).contains("ORANGU_KV_POOL_BYTES"));
+        // Host memory sets it, for a model whose host pages q8_0 shrinks and
+        // for one whose host pages stay `f32`.
+        assert!(advice(true, true, false).contains("q8_0"));
+        let host = advice(true, false, true);
+        assert!(host.contains("ORANGU_KV_POOL_BYTES") && !host.contains("q8_0"));
     }
 
     use super::{

@@ -23,7 +23,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use orangu::config::parse_ini_sections;
 use orangu::datasource::{self, SourceConfiguration, SourceKind, SourceSection};
 pub use orangu::engine::settings::{
-    DEFAULT_READ_SIZE, KvCache, MAX_IMAGE_SIDE, MIN_IMAGE_SIDE, Role, parse_image_size,
+    DEFAULT_READ_SIZE, KvCache, KvValues, MAX_IMAGE_SIDE, MIN_IMAGE_SIDE, Role, parse_image_size,
 };
 use orangu::logging::LogTarget;
 use std::{
@@ -454,42 +454,6 @@ pub fn bundled_configuration(
         workers: None,
         mcp_servers: Vec::new(),
         data_sources: Vec::new(),
-    }
-}
-
-/// How the values of sealed CPU-backend KV pages are stored, where that differs
-/// from the keys. Values take 4 bits with little loss. Keys do not, as they
-/// decide which rows attention reads at all, so `q4_0` is only offered here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KvValues {
-    F32,
-    Q8_0,
-    /// 4-bit block-quantized. **Lossy**, and more so than `q8_0`.
-    Q4_0,
-}
-
-impl KvValues {
-    /// The accepted spellings, comma-separated.
-    const ACCEPTED: &'static str = "f32, q8_0, q4_0";
-
-    /// Parses one of the names, or `None` for anything else.
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_lowercase().as_str() {
-            "f32" => Some(KvValues::F32),
-            "q8_0" | "q8" => Some(KvValues::Q8_0),
-            "q4_0" | "q4" => Some(KvValues::Q4_0),
-            _ => None,
-        }
-    }
-
-    /// This value as a format for host pages.
-    pub fn row_format(self) -> crate::engine::kv_rows::RowFormat {
-        use crate::engine::kv_rows::RowFormat;
-        match self {
-            KvValues::F32 => RowFormat::F32,
-            KvValues::Q8_0 => RowFormat::Q8_0,
-            KvValues::Q4_0 => RowFormat::Q4_0,
-        }
     }
 }
 
@@ -1249,9 +1213,14 @@ fn parse_context_shift(
             })?,
         None => 0.5,
     };
+    let keep_rows = match section.get("context_shift_keep_rows") {
+        Some(value) => parse_bool(SERVER_SECTION, "context_shift_keep_rows", value)?,
+        None => false,
+    };
     Ok(on.then_some(crate::engine::context_shift::ContextShift {
         keep,
         drop_fraction,
+        keep_rows,
     }))
 }
 
@@ -4428,15 +4397,20 @@ mod tests {
             Some(crate::engine::context_shift::ContextShift {
                 keep: 0,
                 drop_fraction: 0.5,
+                keep_rows: false,
             })
         );
         assert_eq!(
-            load("context_shift = on\ncontext_keep = 64\ncontext_shift_drop = 0.25\n")
-                .unwrap()
-                .context_shift,
+            load(
+                "context_shift = on\ncontext_keep = 64\ncontext_shift_drop = 0.25\n\
+                 context_shift_keep_rows = yes\n"
+            )
+            .unwrap()
+            .context_shift,
             Some(crate::engine::context_shift::ContextShift {
                 keep: 64,
                 drop_fraction: 0.25,
+                keep_rows: true,
             })
         );
         for bad in [
@@ -4445,6 +4419,7 @@ mod tests {
             "context_shift_drop = 0\n",
             "context_shift_drop = 1.5\n",
             "context_shift_drop = half\n",
+            "context_shift_keep_rows = maybe\n",
         ] {
             assert!(load(bad).is_err(), "{bad}");
         }

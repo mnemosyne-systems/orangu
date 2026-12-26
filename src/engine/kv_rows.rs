@@ -15,6 +15,8 @@ const BLOCK: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowFormat {
     F32,
+    /// Half precision: 2 bytes an element, the device's own layout.
+    F16,
     /// An `f32` scale and 32 `i8`: 36 bytes a block, the device's own layout.
     Q8_0,
     /// An `f32` scale and 32 evenly spaced 4-bit levels: 20 bytes a block.
@@ -25,10 +27,94 @@ pub enum RowFormat {
 const Q4_0_LEVELS: [i8; 16] = [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7];
 
 impl RowFormat {
+    /// The name the configuration uses.
+    pub fn tag(self) -> &'static str {
+        match self {
+            RowFormat::F32 => "f32",
+            RowFormat::F16 => "f16",
+            RowFormat::Q8_0 => "q8_0",
+            RowFormat::Q4_0 => "q4_0",
+        }
+    }
+
+    /// Whether elements are stored in blocks of 32.
+    pub fn is_block(self) -> bool {
+        matches!(self, RowFormat::Q8_0 | RowFormat::Q4_0)
+    }
+
+    /// Bytes `elements` take, whole blocks of them where there are blocks.
+    pub fn bytes_for(self, elements: usize) -> u64 {
+        match self {
+            RowFormat::F32 => elements as u64 * 4,
+            RowFormat::F16 => elements as u64 * 2,
+            RowFormat::Q8_0 => (elements / BLOCK * 36) as u64,
+            RowFormat::Q4_0 => (elements / BLOCK * 20) as u64,
+        }
+    }
+
+    /// `rows` as this format's bytes; whole blocks where there are blocks.
+    pub fn to_bytes(self, rows: &[f32]) -> Vec<u8> {
+        match self {
+            RowFormat::F32 => bytemuck::cast_slice(rows).to_vec(),
+            RowFormat::F16 => crate::engine::kv_cache::f32_to_f16_bytes(rows),
+            RowFormat::Q8_0 => crate::engine::kv_cache::f32_to_q8_0_bytes(rows),
+            RowFormat::Q4_0 => {
+                let mut out = vec![0u8; self.bytes_for(rows.len()) as usize];
+                if !rows.is_empty() {
+                    self.encode(rows, BLOCK, &mut out);
+                }
+                out
+            }
+        }
+    }
+
+    /// The inverse of [`Self::to_bytes`].
+    pub fn to_f32(self, raw: &[u8]) -> Vec<f32> {
+        match self {
+            RowFormat::F32 => bytemuck::pod_collect_to_vec(raw),
+            RowFormat::F16 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| half::f16::from_le_bytes(b).to_f32())
+                .collect(),
+            RowFormat::Q8_0 | RowFormat::Q4_0 => {
+                let mut out = vec![0f32; raw.len() / self.row_bytes(BLOCK) * BLOCK];
+                if !raw.is_empty() {
+                    self.decode(raw, BLOCK, &mut out);
+                }
+                out
+            }
+        }
+    }
+
+    /// The tag a saved file names this format by.
+    pub fn file_tag(self) -> u32 {
+        match self {
+            RowFormat::F32 => 0,
+            RowFormat::F16 => 1,
+            RowFormat::Q8_0 => 2,
+            RowFormat::Q4_0 => 3,
+        }
+    }
+
+    /// The inverse of [`Self::file_tag`]; `None` for a tag no format has.
+    pub fn from_file_tag(tag: u32) -> Option<Self> {
+        [
+            RowFormat::F32,
+            RowFormat::F16,
+            RowFormat::Q8_0,
+            RowFormat::Q4_0,
+        ]
+        .into_iter()
+        .find(|format| format.file_tag() == tag)
+    }
+
     /// Bytes `kv_dim` elements take.
     pub fn row_bytes(self, kv_dim: usize) -> usize {
         match self {
             RowFormat::F32 => kv_dim * 4,
+            RowFormat::F16 => kv_dim * 2,
             RowFormat::Q8_0 => kv_dim.div_ceil(BLOCK) * 36,
             RowFormat::Q4_0 => kv_dim.div_ceil(BLOCK) * 20,
         }
@@ -45,6 +131,7 @@ impl RowFormat {
         {
             match self {
                 RowFormat::F32 => out.copy_from_slice(bytemuck::cast_slice(row)),
+                RowFormat::F16 => encode_f16(row, out),
                 RowFormat::Q8_0 | RowFormat::Q4_0 => {
                     let width = self.row_bytes(BLOCK);
                     for (values, out) in row.chunks(BLOCK).zip(out.chunks_exact_mut(width)) {
@@ -67,6 +154,7 @@ impl RowFormat {
         debug_assert_eq!(raw.len(), out.len() / kv_dim * self.row_bytes(kv_dim));
         match self {
             RowFormat::F32 => bytemuck::cast_slice_mut::<f32, u8>(out).copy_from_slice(raw),
+            RowFormat::F16 => decode_f16(raw, out),
             RowFormat::Q8_0 | RowFormat::Q4_0 => {
                 let row_bytes = self.row_bytes(kv_dim);
                 let width = self.row_bytes(BLOCK);
@@ -95,6 +183,7 @@ impl RowFormat {
             RowFormat::F32 => {
                 bytemuck::cast_slice_mut::<f32, u8>(out).copy_from_slice(&row[start * 4..end * 4]);
             }
+            RowFormat::F16 => decode_f16(&row[start * 2..end * 2], out),
             RowFormat::Q8_0 | RowFormat::Q4_0 => {
                 let width = self.row_bytes(BLOCK);
                 let (mut at, mut left) = (start, &mut out[..]);
@@ -126,6 +215,37 @@ impl RowFormat {
         } else {
             decode_q4_block(scale, body, out);
         }
+    }
+}
+
+/// Rounds to nearest-even, with the CPU's own conversion where it has one.
+fn encode_f16(row: &[f32], out: &mut [u8]) {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    if cfg!(target_endian = "little")
+        && let Ok(halves) = bytemuck::try_cast_slice_mut::<u8, u16>(out)
+    {
+        halves
+            .reinterpret_cast_mut::<half::f16>()
+            .convert_from_f32_slice(row);
+        return;
+    }
+    for (out, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(row) {
+        *out = half::f16::from_f32(v).to_le_bytes();
+    }
+}
+
+fn decode_f16(raw: &[u8], out: &mut [f32]) {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    if cfg!(target_endian = "little")
+        && let Ok(halves) = bytemuck::try_cast_slice::<u8, u16>(raw)
+    {
+        halves
+            .reinterpret_cast::<half::f16>()
+            .convert_to_f32_slice(out);
+        return;
+    }
+    for (out, &raw) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+        *out = half::f16::from_le_bytes(raw).to_f32();
     }
 }
 
@@ -237,7 +357,12 @@ unsafe fn decode_nibbles_avx2(body: &[u8], scale: f32, out: &mut [f32; BLOCK]) {
 mod tests {
     use super::*;
 
-    const ALL: [RowFormat; 3] = [RowFormat::F32, RowFormat::Q8_0, RowFormat::Q4_0];
+    const ALL: [RowFormat; 4] = [
+        RowFormat::F32,
+        RowFormat::F16,
+        RowFormat::Q8_0,
+        RowFormat::Q4_0,
+    ];
 
     fn sample(n: usize) -> Vec<f32> {
         (0..n)
@@ -260,6 +385,7 @@ mod tests {
     #[test]
     fn a_format_takes_the_bytes_it_says() {
         assert_eq!(RowFormat::F32.row_bytes(64), 256);
+        assert_eq!(RowFormat::F16.row_bytes(64), 128);
         assert_eq!(RowFormat::Q8_0.row_bytes(64), 72);
         assert_eq!(RowFormat::Q4_0.row_bytes(64), 40);
         // A short last block takes a whole block.
@@ -271,6 +397,7 @@ mod tests {
         // Elements reach about 3.4, so the steps are these fractions of it.
         let limits = [
             (RowFormat::F32, 0.0),
+            (RowFormat::F16, 3.4 / 2048.0),
             (RowFormat::Q8_0, 3.4 / 127.0),
             (RowFormat::Q4_0, 3.4 / 8.0),
         ];
@@ -371,6 +498,39 @@ mod tests {
         let mut raw = vec![0u8; RowFormat::Q8_0.row_bytes(BLOCK) * 4];
         RowFormat::Q8_0.encode(&rows, BLOCK, &mut raw);
         assert_eq!(raw, crate::engine::kv_cache::f32_to_q8_0_bytes(&rows));
+    }
+
+    #[test]
+    fn f16_matches_the_device_layout() {
+        let rows = sample(100);
+        let mut raw = vec![0u8; RowFormat::F16.row_bytes(100)];
+        RowFormat::F16.encode(&rows, 100, &mut raw);
+        assert_eq!(raw, crate::engine::kv_cache::f32_to_f16_bytes(&rows));
+    }
+
+    /// A page's rows can pass through `f32` on their way back into a page, so
+    /// storing what was read must store the same thing.
+    #[test]
+    fn storing_what_was_read_changes_nothing() {
+        for format in [RowFormat::F32, RowFormat::F16] {
+            let rows = sample(96 * 4);
+            let once = round_trip(format, &rows, 96);
+            assert_eq!(round_trip(format, &once, 96), once, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_tag_names_one_format() {
+        for format in ALL {
+            assert_eq!(RowFormat::from_file_tag(format.file_tag()), Some(format));
+            let rows = sample(96);
+            assert_eq!(format.bytes_for(96) as usize, format.to_bytes(&rows).len());
+            assert_eq!(
+                format.to_f32(&format.to_bytes(&rows)),
+                round_trip(format, &rows, 96)
+            );
+        }
+        assert_eq!(RowFormat::from_file_tag(99), None);
     }
 
     #[test]

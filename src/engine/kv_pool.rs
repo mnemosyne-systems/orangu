@@ -84,21 +84,17 @@
 //! prefix moves into. The flag exists to make that switch measurable before it
 //! is made automatic.
 //!
-//! # What this module does not do yet
+//! # What this module leaves to others
 //!
-//! Allocation, reference counting and reclaim only. It holds host storage and
-//! hands out page indices; it does not know what a token id is, does not index
-//! prefixes, and nothing in the forward pass reads it. The prefix index that
-//! decides *which* pages a new request should be given, and the device-side
-//! mirror, are separate pieces built on top of this one.
+//! It holds the host storage and the device's copy of it, hands out page
+//! indices, counts references and reclaims. It does not know what a token id
+//! is: [`crate::engine::prefix_index`] decides *which* pages a new request
+//! should be given, and [`crate::engine::kv_cache::LayerCache`] reads and
+//! writes rows through a sequence's page table.
 //!
 //! On unless `ORANGU_PAGED_KV=0` turns it off.
 
-// Nothing in the forward pass calls this yet — the flag reader and the page
-// geometry are used only by this module's own tests until `LayerCache` learns
-// to read through a page table. Allowed at module level rather than per item so
-// the allow disappears in one edit when the wiring lands, instead of leaving a
-// scatter of them to find.
+// Some accessors serve only this module's tests.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -252,24 +248,20 @@ impl LayerGeometry {
     }
 }
 
-/// Device bytes `floats` elements occupy in `storage`.
+/// Device bytes `floats` elements occupy in `storage`, half of them keys and
+/// half values.
 pub fn device_bytes_for(
     floats: usize,
     storage: crate::engine::backend::vulkan_shaders::KvStorage,
 ) -> u64 {
-    use crate::engine::backend::vulkan_shaders::KvStorage;
-    match storage {
-        KvStorage::F32 => (floats * 4) as u64,
-        KvStorage::F16 => (floats * 2) as u64,
-        KvStorage::Q8_0 => (floats / 32 * 36) as u64,
-    }
+    (storage.k.bytes_for(floats) + storage.v.bytes_for(floats)) / 2
 }
 
 /// **Device** bytes one page costs across `layers`, in `storage`'s width.
 ///
 /// Separate from [`page_bytes`] because the two are different sizes of the same
-/// page: the host holds `f32`, the device holds whatever the KV storage setting
-/// says. Sizing the pool from one and allocating the other is a mistake that
+/// page: the device holds whatever the KV storage setting says, and the host
+/// holds that or `f32`. Sizing the pool from one and allocating the other is a mistake that
 /// costs a card its headroom — see `KvPool::pages_within`.
 pub fn device_page_bytes(
     layers: &[LayerGeometry],
@@ -280,7 +272,7 @@ pub fn device_page_bytes(
         .iter()
         // A ring layer's device copy is per request, not per page.
         .filter(|l| l.ring.is_none())
-        .map(|l| 2 * device_bytes_for(l.floats_per_page(page_tokens), storage))
+        .map(|l| device_bytes_for(2 * l.floats_per_page(page_tokens), storage))
         .sum()
 }
 
@@ -290,6 +282,41 @@ pub fn page_bytes(layers: &[LayerGeometry], page_tokens: usize) -> usize {
         .iter()
         .map(|l| 2 * l.floats_per_page(page_tokens) * std::mem::size_of::<f32>())
         .sum()
+}
+
+/// Device bytes that stay free when compact host pages let a pool outgrow what
+/// `f32` ones would have held — see [`KvPool::pages_within`].
+const COMPACT_GROWTH_SPARE: u64 = 352 * 1024 * 1024;
+
+/// `pages`, ascending, as runs of consecutive ones: the first and how many.
+fn runs_of(pages: &[u32]) -> Vec<(u32, usize)> {
+    let mut runs: Vec<(u32, usize)> = Vec::new();
+    for &page in pages {
+        match runs.last_mut() {
+            Some((first, n)) if *first + *n as u32 == page => *n += 1,
+            _ => runs.push((page, 1)),
+        }
+    }
+    runs
+}
+
+/// Keys or values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Keys,
+    Values,
+}
+
+/// Host bytes one page costs across `layers`: in `formats`, or as `f32`.
+pub fn host_page_bytes(
+    layers: &[LayerGeometry],
+    page_tokens: usize,
+    formats: Option<HostFormats>,
+) -> u64 {
+    match formats {
+        Some(formats) => compact_page_bytes(layers, page_tokens, formats),
+        None => page_bytes(layers, page_tokens) as u64,
+    }
 }
 
 /// Host bytes one page costs across `layers` with `formats` as keys and values.
@@ -782,7 +809,7 @@ pub struct KvPool {
     k: Vec<std::cell::UnsafeCell<Vec<f32>>>,
     v: Vec<std::cell::UnsafeCell<Vec<f32>>>,
     /// Where the pages are when they are not `f32`, which leaves `k` and `v`
-    /// above empty. Such a pool never has a device.
+    /// above empty.
     compact: Option<CompactPages>,
     /// The same pages on the device, when a device was attached.
     ///
@@ -1132,10 +1159,6 @@ impl KvPool {
         storage: crate::engine::backend::vulkan_shaders::KvStorage,
         max_table_entries: usize,
     ) -> bool {
-        assert!(
-            self.compact.is_none(),
-            "device pages are filled from f32 host pages"
-        );
         let pages = self.build_device(device, storage, max_table_entries);
         *self.device.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(pages));
         *self.device_spec.lock().expect("kv pool poisoned") = Some(DeviceSpec {
@@ -1162,15 +1185,6 @@ impl KvPool {
         storage: crate::engine::backend::vulkan_shaders::KvStorage,
         max_table_entries: usize,
     ) -> DevicePages {
-        use crate::engine::backend::vulkan_shaders::KvStorage;
-        let elem_bytes = |floats: usize| -> u64 {
-            match storage {
-                KvStorage::F32 => (floats * 4) as u64,
-                KvStorage::F16 => (floats * 2) as u64,
-                // 9 words per 32-element block — see `KvStorage::Q8_0`.
-                KvStorage::Q8_0 => (floats / 32 * 36) as u64,
-            }
-        };
         let mut layers = Vec::with_capacity(self.layers.len() * 2);
         for geom in &self.layers {
             let per_page = geom.floats_per_page(self.page_tokens);
@@ -1182,7 +1196,7 @@ impl KvPool {
             let size = if geom.ring.is_some() {
                 0
             } else {
-                elem_bytes(per_page * self.num_pages) * 2
+                device_bytes_for(2 * per_page * self.num_pages, storage)
             };
             layers.push(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("orangu-server kv pool layer"),
@@ -1283,17 +1297,9 @@ impl KvPool {
                     .filter(|&p| inner.sealed[p as usize])
                     .collect()
             };
-            for page in sealed {
+            for (first, n) in runs_of(&sealed) {
                 for layer in 0..self.layers.len() {
-                    if self.layers[layer].ring.is_none() && self.layers[layer].kv_dim > 0 {
-                        self.fill_device(
-                            queue,
-                            layer,
-                            page,
-                            self.page_k(layer, page),
-                            self.page_v(layer, page),
-                        );
-                    }
+                    self.upload_pages(queue, layer, first, n);
                 }
             }
         }
@@ -1315,22 +1321,23 @@ impl KvPool {
     }
 
     /// Where `layer`'s keys and values for `page` start in that layer's device
-    /// buffer.
+    /// buffer, and the bytes a page takes of each.
     ///
-    /// Keys occupy the first half of the buffer and values the second, so a
-    /// page's two regions are one page-stride apart plus the half-buffer
-    /// offset — the same split `GpuLayerCache` uses, kept identical so the
-    /// shader's `k_cache`/`v_cache` bindings mean the same thing under either.
-    pub fn device_page_offsets(&self, layer: usize, page: u32) -> Option<(u64, u64, u64)> {
+    /// Every page's keys come first and every page's values after them, the
+    /// same split `GpuLayerCache` uses, so the shader's `k_cache`/`v_cache`
+    /// bindings mean the same thing under either.
+    pub fn device_page_offsets(&self, layer: usize, page: u32) -> Option<(u64, u64, [u64; 2])> {
         let d = self.device_pages()?;
         if self.layers[layer].ring.is_some() {
             return None;
         }
         let per_page = self.layers[layer].floats_per_page(self.page_tokens);
-        let stride = device_bytes_for(per_page, d.storage);
-        let half = stride * self.num_pages as u64;
-        let base = stride * u64::from(page);
-        Some((base, half + base, stride))
+        let (k, v) = (
+            d.storage.k.bytes_for(per_page),
+            d.storage.v.bytes_for(per_page),
+        );
+        let page = u64::from(page);
+        Some((k * page, k * self.num_pages as u64 + v * page, [k, v]))
     }
 
     /// Writes one page's rows for one layer into the device pages.
@@ -1347,22 +1354,99 @@ impl KvPool {
         k_rows: &[f32],
         v_rows: &[f32],
     ) {
-        use crate::engine::backend::vulkan_shaders::KvStorage;
         let Some(d) = self.device_pages() else {
             return;
         };
         let Some((k_off, v_off, _)) = self.device_page_offsets(layer, page) else {
             return;
         };
-        let convert = |rows: &[f32]| -> Vec<u8> {
-            match d.storage {
-                KvStorage::F32 => bytemuck::cast_slice(rows).to_vec(),
-                KvStorage::F16 => crate::engine::kv_cache::f32_to_f16_bytes(rows),
-                KvStorage::Q8_0 => crate::engine::kv_cache::f32_to_q8_0_bytes(rows),
-            }
+        queue.write_buffer(&d.layers[layer], k_off, &d.storage.k.to_bytes(k_rows));
+        queue.write_buffer(&d.layers[layer], v_off, &d.storage.v.to_bytes(v_rows));
+    }
+
+    /// Writes `n` consecutive host pages of `layer`, from `first`, to their
+    /// device copies: as they are stored where the device keeps them the same
+    /// way, converted otherwise. Nothing for a layer without device pages.
+    pub fn upload_pages(&self, queue: &wgpu::Queue, layer: usize, first: u32, n: usize) {
+        let kv_dim = self.layers[layer].kv_dim;
+        if kv_dim == 0 || n == 0 {
+            return;
+        }
+        let Some(d) = self.device_pages() else {
+            return;
         };
-        queue.write_buffer(&d.layers[layer], k_off, &convert(k_rows));
-        queue.write_buffer(&d.layers[layer], v_off, &convert(v_rows));
+        let Some((k_off, v_off, _)) = self.device_page_offsets(layer, first) else {
+            return;
+        };
+        for (at, side) in [(k_off, Side::Keys), (v_off, Side::Values)] {
+            let raw = self.pages_raw(layer, first, n, side);
+            let format = self.format_of(side);
+            let wanted = d.storage.of(side);
+            if format == wanted {
+                queue.write_buffer(&d.layers[layer], at, raw);
+                continue;
+            }
+            let mut rows = vec![0f32; raw.len() / format.row_bytes(kv_dim) * kv_dim];
+            format.decode(raw, kv_dim, &mut rows);
+            queue.write_buffer(&d.layers[layer], at, &wanted.to_bytes(&rows));
+        }
+    }
+
+    /// How one side of a sealed host page is stored.
+    pub fn format_of(&self, side: Side) -> RowFormat {
+        match (&self.compact, side) {
+            (None, _) => RowFormat::F32,
+            (Some(compact), Side::Keys) => compact.formats.k,
+            (Some(compact), Side::Values) => compact.formats.v,
+        }
+    }
+
+    /// Bytes one side of a host page takes in `layer`.
+    pub fn page_side_bytes(&self, layer: usize, side: Side) -> usize {
+        let geometry = self.layers[layer];
+        self.page_tokens.div_ceil(geometry.stride) * self.format_of(side).row_bytes(geometry.kv_dim)
+    }
+
+    /// The stored bytes of `n` consecutive pages of `layer` from `first`,
+    /// readable as [`Self::page_k`] says.
+    pub fn pages_raw(&self, layer: usize, first: u32, n: usize, side: Side) -> &[u8] {
+        for page in first..first + n as u32 {
+            self.debug_assert_readable(page);
+        }
+        let per = self.page_side_bytes(layer, side);
+        let at = first as usize * per;
+        // SAFETY: see the `unsafe impl Sync` on this type.
+        let all: &[u8] = match (&self.compact, side) {
+            (Some(compact), Side::Keys) => unsafe { &*compact.k[layer].get() },
+            (Some(compact), Side::Values) => unsafe { &*compact.v[layer].get() },
+            (None, Side::Keys) => bytemuck::cast_slice(self.page_k_all(layer)),
+            (None, Side::Values) => bytemuck::cast_slice(self.page_v_all(layer)),
+        };
+        &all[at..at + n * per]
+    }
+
+    /// [`Self::fill`] with rows already in the pool's own formats.
+    pub fn fill_raw(&self, layer: usize, page: u32, k_rows: &[u8], v_rows: &[u8]) {
+        self.assert_writable(page);
+        for (side, rows) in [(Side::Keys, k_rows), (Side::Values, v_rows)] {
+            let per = self.page_side_bytes(layer, side);
+            assert_eq!(rows.len(), per, "rows must fill the page exactly");
+            let at = page as usize * per;
+            // SAFETY: as [`Self::fill`].
+            let to: &mut [u8] = unsafe {
+                match (&self.compact, side) {
+                    (Some(compact), Side::Keys) => &mut *compact.k[layer].get(),
+                    (Some(compact), Side::Values) => &mut *compact.v[layer].get(),
+                    (None, Side::Keys) => {
+                        bytemuck::cast_slice_mut((*self.k[layer].get()).as_mut_slice())
+                    }
+                    (None, Side::Values) => {
+                        bytemuck::cast_slice_mut((*self.v[layer].get()).as_mut_slice())
+                    }
+                }
+            };
+            to[at..at + per].copy_from_slice(rows);
+        }
     }
 
     /// Reserves `entries` consecutive slots in the shared block-table buffer.
@@ -1431,10 +1515,9 @@ impl KvPool {
     /// page on every decode step is `page_tokens` times the traffic the change
     /// actually made — per layer, per token. This writes only what is new.
     ///
-    /// `first_row` must land on a block boundary under `Q8_0`, which it does
-    /// for every real model: that storage already requires `kv_dim % 32 == 0`
-    /// (`VulkanBackend::try_init` checks it), so a whole row is a whole number
-    /// of blocks.
+    /// `first_row` must land on a block boundary under a block format. It does:
+    /// only a model whose rows are whole blocks gets one
+    /// (`vulkan::set_kv_row_shape`).
     pub fn fill_device_rows(
         &self,
         queue: &wgpu::Queue,
@@ -1444,7 +1527,6 @@ impl KvPool {
         k_rows: &[f32],
         v_rows: &[f32],
     ) {
-        use crate::engine::backend::vulkan_shaders::KvStorage;
         let Some(d) = self.device_pages() else {
             return;
         };
@@ -1455,23 +1537,24 @@ impl KvPool {
         if kv_dim == 0 || k_rows.is_empty() {
             return;
         }
-        if d.storage == KvStorage::Q8_0 {
+        if d.storage.has_blocks() {
             assert_eq!(
                 (first_row * kv_dim) % 32,
                 0,
-                "a Q8_0 row range must start on a block boundary"
+                "a block format's row range must start on a block boundary"
             );
         }
-        let within = device_bytes_for(first_row * kv_dim, d.storage);
-        let convert = |rows: &[f32]| -> Vec<u8> {
-            match d.storage {
-                KvStorage::F32 => bytemuck::cast_slice(rows).to_vec(),
-                KvStorage::F16 => crate::engine::kv_cache::f32_to_f16_bytes(rows),
-                KvStorage::Q8_0 => crate::engine::kv_cache::f32_to_q8_0_bytes(rows),
-            }
-        };
-        queue.write_buffer(&d.layers[layer], k_off + within, &convert(k_rows));
-        queue.write_buffer(&d.layers[layer], v_off + within, &convert(v_rows));
+        let first = first_row * kv_dim;
+        queue.write_buffer(
+            &d.layers[layer],
+            k_off + d.storage.k.bytes_for(first),
+            &d.storage.k.to_bytes(k_rows),
+        );
+        queue.write_buffer(
+            &d.layers[layer],
+            v_off + d.storage.v.bytes_for(first),
+            &d.storage.v.to_bytes(v_rows),
+        );
     }
 
     /// Uploads one sequence's block table at `base`.
@@ -1513,7 +1596,7 @@ impl KvPool {
         layers: Vec<LayerGeometry>,
         policy: Policy,
     ) -> Option<Self> {
-        let pages = Self::pages_in(budget_bytes, &layers, page_tokens);
+        let pages = Self::pages_in(budget_bytes, &layers, page_tokens, None);
         (pages > 0).then(|| Self::with_policy(pages, page_tokens, layers, policy))
     }
 
@@ -1528,27 +1611,42 @@ impl KvPool {
     /// spread eight times the contiguous path's; the same pool at 512 MiB ran
     /// at parity. The regression was never the paging — it was the pool
     /// crowding out the weights.
+    ///
+    /// Compact host pages fit more in the same host bytes, which hands the
+    /// limit to the device. Past the count `f32` pages would have had, the pool
+    /// therefore only grows while [`COMPACT_GROWTH_SPARE`] of the device's
+    /// bytes stay free: a card filled to its last page has the driver moving
+    /// pages out, and every kernel slows with it.
     pub fn pages_within(
         host_bytes: u64,
         device_bytes: Option<u64>,
         layers: &[LayerGeometry],
         page_tokens: usize,
+        formats: Option<HostFormats>,
         storage: crate::engine::backend::vulkan_shaders::KvStorage,
     ) -> usize {
-        let by_host = Self::pages_in(host_bytes, layers, page_tokens);
+        let by_host = Self::pages_in(host_bytes, layers, page_tokens, formats);
         match device_bytes {
             None => by_host,
             Some(bytes) => {
                 let per = device_page_bytes(layers, page_tokens, storage);
-                let by_device = bytes.checked_div(per).unwrap_or(0) as usize;
-                by_host.min(by_device)
+                let in_device = |bytes: u64| bytes.checked_div(per).unwrap_or(0) as usize;
+                let plain = Self::pages_in(host_bytes, layers, page_tokens, None);
+                let roomy = in_device(bytes.saturating_sub(COMPACT_GROWTH_SPARE));
+                by_host.min(in_device(bytes)).min(plain.max(roomy))
             }
         }
     }
 
-    /// How many pages of this geometry fit in `budget_bytes`.
-    pub fn pages_in(budget_bytes: u64, layers: &[LayerGeometry], page_tokens: usize) -> usize {
-        let per = page_bytes(layers, page_tokens) as u64;
+    /// How many pages of this geometry, held in `formats`, fit in
+    /// `budget_bytes`.
+    pub fn pages_in(
+        budget_bytes: u64,
+        layers: &[LayerGeometry],
+        page_tokens: usize,
+        formats: Option<HostFormats>,
+    ) -> usize {
+        let per = host_page_bytes(layers, page_tokens, formats);
         if per == 0 {
             return 0;
         }
@@ -2037,15 +2135,7 @@ impl KvPool {
             return;
         };
         for layer in 0..self.layers.len() {
-            if self.layers[layer].ring.is_none() && self.layers[layer].kv_dim > 0 {
-                self.fill_device(
-                    &queue,
-                    layer,
-                    page,
-                    self.page_k(layer, page),
-                    self.page_v(layer, page),
-                );
-            }
+            self.upload_pages(&queue, layer, page, 1);
         }
     }
 
@@ -2205,19 +2295,7 @@ impl KvPool {
         let per = self.layers[layer].floats_per_page(self.page_tokens);
         assert_eq!(k_rows.len(), per, "k rows must fill the page exactly");
         assert_eq!(v_rows.len(), per, "v rows must fill the page exactly");
-        {
-            let inner = self.inner.lock().expect("kv pool poisoned");
-            assert!(
-                !inner.sealed[page as usize],
-                "page {page} is sealed; a published page is read by others and \
-                 must never be written again"
-            );
-            assert_eq!(
-                inner.refs[page as usize], 1,
-                "page {page} is not exclusively held; writing it could be \
-                 observed half-done"
-            );
-        }
+        self.assert_writable(page);
         let base = page as usize * per;
         if let Some(compact) = &self.compact {
             let dim = self.layers[layer].kv_dim;
@@ -2241,6 +2319,21 @@ impl KvPool {
         k[base..base + per].copy_from_slice(k_rows);
         let v: &mut Vec<f32> = unsafe { &mut *self.v[layer].get() };
         v[base..base + per].copy_from_slice(v_rows);
+    }
+
+    /// Refuses a page somebody else could be reading.
+    fn assert_writable(&self, page: u32) {
+        let inner = self.inner.lock().expect("kv pool poisoned");
+        assert!(
+            !inner.sealed[page as usize],
+            "page {page} is sealed; a published page is read by others and \
+             must never be written again"
+        );
+        assert_eq!(
+            inner.refs[page as usize], 1,
+            "page {page} is not exclusively held; writing it could be \
+             observed half-done"
+        );
     }
 
     /// Publishes a filled page: it becomes immutable and findable by its tag,
@@ -2305,16 +2398,14 @@ impl KvPool {
 
 #[cfg(test)]
 mod tests {
+    use super::RowFormat;
     /// A page read back from `Q8_0` device storage comes back as the host
     /// would have quantized and dequantized it.
     #[test]
     fn q8_0_storage_reads_back_as_its_dequantized_values() {
         let rows: Vec<f32> = (0..96).map(|i| ((i as f32) * 0.37).sin() * 3.0).collect();
         let bytes = crate::engine::kv_cache::f32_to_q8_0_bytes(&rows);
-        let back = crate::engine::kv_cache::device_rows_to_f32(
-            &bytes,
-            crate::engine::backend::vulkan_shaders::KvStorage::Q8_0,
-        );
+        let back = RowFormat::Q8_0.to_f32(&bytes);
         assert_eq!(back.len(), rows.len());
         for block in 0..3 {
             let src = &rows[block * 32..][..32];
@@ -3001,7 +3092,7 @@ mod tests {
         let pool = KvPool::sized_for(BUDGET, 8, layers.clone(), Policy::Lru).unwrap();
         // What the same bytes buy one slot when every slot must be covered
         // independently, which is what `footprint::kv_tokens_in` computes.
-        let per_slot_tokens = KvPool::pages_in(BUDGET / SLOTS, &layers, 8) * 8;
+        let per_slot_tokens = KvPool::pages_in(BUDGET / SLOTS, &layers, 8, None) * 8;
 
         assert_eq!(pool.token_capacity(), 512);
         assert_eq!(per_slot_tokens, 128);
@@ -3051,6 +3142,34 @@ mod tests {
         p.fill(0, got[0].page, &rows, &rows);
         p.seal(got[0].page);
         p.fill(0, got[0].page, &rows, &rows);
+    }
+
+    /// Compact host pages let a pool grow past its `f32` size only into device
+    /// memory that is really free, and never shrink it below that size.
+    #[test]
+    fn a_compact_pool_leaves_the_device_room_as_it_grows() {
+        use crate::engine::backend::vulkan_shaders::KvStorage;
+        const MIB: u64 = 1024 * 1024;
+        let layers = [LayerGeometry {
+            kv_dim: 1024,
+            stride: 1,
+            ring: None,
+        }];
+        // A page: 512 KiB of `f32` on the host, 256 KiB of `f16` on either side.
+        let half = Some(HostFormats {
+            k: RowFormat::F16,
+            v: RowFormat::F16,
+        });
+        let pages = |device: u64, formats| {
+            let device = Some(device * MIB);
+            KvPool::pages_within(1024 * MIB, device, &layers, 64, formats, KvStorage::F16)
+        };
+        assert_eq!(pages(8192, None), 2048);
+        assert_eq!(pages(8192, half), 4096, "host memory is the limit");
+        assert_eq!(pages(1024, half), (1024 - 352) * 4, "the spare stays free");
+        assert_eq!(pages(600, half), 2048, "no fewer than f32 pages");
+        assert_eq!(pages(256, None), 1024);
+        assert_eq!(pages(256, half), 1024, "a limit the device already set");
     }
 
     /// The other half: a page with two holders is not exclusively owned, so it
@@ -3167,7 +3286,7 @@ mod tests {
         let mut seen: Vec<(u64, u64)> = Vec::new();
         for page in 0..8u32 {
             let (k, v, got_stride) = pool.device_page_offsets(0, page).expect("attached");
-            assert_eq!(got_stride, stride);
+            assert_eq!(got_stride, [stride, stride]);
             seen.push((k, k + stride));
             seen.push((v, v + stride));
         }

@@ -61,6 +61,7 @@ mod layouts;
 mod meta;
 mod pipeline_cache;
 pub mod stream_chain;
+use crate::engine::kv_rows::RowFormat;
 use layouts::{
     argmax_bind_group_layout, argmax_split_bind_group_layout, attn_bind_group_layout,
     attn_paged_bind_group_layout, bind_group_layout, elem2_bind_group_layout,
@@ -1432,6 +1433,8 @@ pub struct VulkanBackend {
     /// stored KV mirror on write. `None` unless `kv_storage` is `Q8_0`.
     /// See `Self::kv_storage`.
     kv_quantize_q8_0_pipeline: Option<wgpu::ComputePipeline>,
+    /// As `kv_quantize_q8_0_pipeline`, for a side stored `q4_0`.
+    kv_quantize_q4_0_pipeline: Option<wgpu::ComputePipeline>,
     /// Activation q8 quantiser (`shader_source_quantize_q8`, `elem3` layout) and
     /// the fused-path integer-dot `Q4_K` matmul (`shader_source_reduce_q4k_mmvq`,
     /// matmul layout). `Some` only when `Self::q4_k_mmvq` is on; used together
@@ -4162,6 +4165,30 @@ pub fn set_kv_cache_preference(preference: crate::engine::settings::KvCache) {
     let _ = KV_CACHE_PREFERENCE.set(preference);
 }
 
+/// What `[orangu-server].kv_cache_values` asked for; as
+/// [`set_kv_cache_preference`].
+static KV_VALUES_PREFERENCE: std::sync::OnceLock<Option<crate::engine::settings::KvValues>> =
+    std::sync::OnceLock::new();
+
+/// Records `[orangu-server].kv_cache_values`, before any backend exists.
+pub fn set_kv_values_preference(preference: Option<crate::engine::settings::KvValues>) {
+    let _ = KV_VALUES_PREFERENCE.set(preference);
+}
+
+/// Set where the served model's KV rows are not whole 32-element blocks.
+static KV_ROWS_WITHOUT_BLOCKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Records the shape of the served model's KV rows, before any backend exists.
+/// The block formats need rows of whole blocks, so a model with others keeps
+/// the default storage whatever was asked for.
+pub fn set_kv_row_shape(n_head_kv: usize, head_dim: usize) {
+    let _ = KV_ROWS_WITHOUT_BLOCKS.set(!rows_are_whole_blocks(n_head_kv, head_dim));
+}
+
+fn rows_are_whole_blocks(n_head_kv: usize, head_dim: usize) -> bool {
+    (n_head_kv * head_dim).is_multiple_of(32)
+}
+
 /// The recorded preference, or the default for a process that never set one —
 /// every test, and every path that builds a backend without a config file.
 fn kv_cache_preference() -> crate::engine::settings::KvCache {
@@ -5088,10 +5115,37 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
                 .and_then(|raw| crate::engine::settings::KvCache::parse(&raw))
                 .unwrap_or_else(kv_cache_preference)
         };
+        let whole_blocks = !KV_ROWS_WITHOUT_BLOCKS.get().copied().unwrap_or(false);
+        let requested = if whole_blocks || requested != crate::engine::settings::KvCache::Q8_0 {
+            requested
+        } else {
+            log::warn!(
+                "orangu-server: kv_cache = q8_0 needs rows of whole 32-element blocks, which \
+                 this model does not have; using the default"
+            );
+            crate::engine::settings::KvCache::default()
+        };
         let kv_storage = match requested {
             crate::engine::settings::KvCache::Q8_0 => vulkan_shaders::KvStorage::Q8_0,
             crate::engine::settings::KvCache::F16 if supports_f16 => vulkan_shaders::KvStorage::F16,
             _ => vulkan_shaders::KvStorage::F32,
+        };
+        // Values at 4 bits beside keys at 16 or 8. Keys that ended up `f32`
+        // keep their values: that pair is an adapter's fallback, not a choice.
+        let kv_values = crate::engine::backend::tuning_profile::env_var("ORANGU_KV_CACHE_VALUES")
+            .ok()
+            .and_then(|raw| crate::engine::settings::KvValues::parse(&raw))
+            .or_else(|| KV_VALUES_PREFERENCE.get().copied().flatten());
+        let kv_storage = match kv_values {
+            Some(crate::engine::settings::KvValues::Q4_0)
+                if whole_blocks && kv_storage != vulkan_shaders::KvStorage::F32 =>
+            {
+                vulkan_shaders::KvStorage {
+                    v: RowFormat::Q4_0,
+                    ..kv_storage
+                }
+            }
+            _ => kv_storage,
         };
         // Flash split-k phase-1 kernel (coalesced-LDS-staged K). **Opt-in**
         // (`ORANGU_FLASH_ATTN=1`) and only when KV is `f16` — the staging
@@ -5926,7 +5980,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         // shape (read-only source, read-write destination, uniform meta)
         // as `rope_pipeline`/`perhead_rmsnorm_pipeline` above, just with a
         // `f16`-typed destination. `None` unless `kv_storage` is `F16`.
-        let kv_cast_pipeline = matches!(kv_storage, vulkan_shaders::KvStorage::F16).then(|| {
+        let kv_cast_pipeline = kv_storage.uses(RowFormat::F16).then(|| {
             build_elem_pipeline(
                 &elem3_pipeline_layout,
                 vulkan_shaders::shader_source_kv_cast(),
@@ -5941,13 +5995,18 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         // WGSL element type and the meta struct's *meaning* (block count/
         // offset, not element count/offset) differ. `None` unless
         // `kv_storage` is `Q8_0`.
-        let kv_quantize_q8_0_pipeline =
-            matches!(kv_storage, vulkan_shaders::KvStorage::Q8_0).then(|| {
-                build_elem_pipeline(
-                    &elem3_pipeline_layout,
-                    vulkan_shaders::shader_source_kv_quantize_q8_0(),
-                )
-            });
+        let kv_quantize_q8_0_pipeline = kv_storage.uses(RowFormat::Q8_0).then(|| {
+            build_elem_pipeline(
+                &elem3_pipeline_layout,
+                vulkan_shaders::shader_source_kv_quantize_q8_0(),
+            )
+        });
+        let kv_quantize_q4_0_pipeline = kv_storage.uses(RowFormat::Q4_0).then(|| {
+            build_elem_pipeline(
+                &elem3_pipeline_layout,
+                vulkan_shaders::shader_source_kv_quantize_q4_0(),
+            )
+        });
 
         // Fused-decode MMVQ (`ORANGU_Q4K_MMVQ`): the activation q8 quantiser
         // (elem3 layout) and the integer-dot `Q4_K` matmul (matmul layout).
@@ -6785,6 +6844,7 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
             kv_storage,
             kv_cast_pipeline,
             kv_quantize_q8_0_pipeline,
+            kv_quantize_q4_0_pipeline,
             q8_quantize_pipeline,
             q4_k_mmvq_fused_pipeline,
             mmq_q4k_pipeline,
@@ -7125,7 +7185,11 @@ than half the speed. Prefer another quantization of this model, or `backend = cp
         let mut cache =
             crate::engine::kv_cache::KvCache::new_with_dims(START_POS + N_TOKENS + 8, &[kv_dim]);
         for _ in 0..(START_POS + N_TOKENS) {
-            let (k, v) = (values(kv_dim), values(kv_dim));
+            // The values as the device stores them: rounding is the format's
+            // error, not the kernel's.
+            let vulkan_shaders::KvStorage { k: keys, v: vals } = self.kv_storage;
+            let k = keys.to_f32(&keys.to_bytes(&values(kv_dim)));
+            let v = vals.to_f32(&vals.to_bytes(&values(kv_dim)));
             cache.layers[0].push(&k, &v);
         }
         let q = values(N_TOKENS * N_HEAD * HEAD_DIM);
@@ -11949,8 +12013,11 @@ impl<'a> FusedAttnPrefillInput<'a> {
 pub struct PendingKvRows {
     /// Where in the chunk's [`KvReadbackStage`] the rows were copied.
     offset: u64,
-    /// `f32` elements per side: K's rows first, then V's.
+    /// Elements per side: K's rows first, then V's.
     kv_elems: usize,
+    /// Bytes of each side when the rows are as the device stores them, copied
+    /// from its own pages, rather than `f32`.
+    stored: Option<[u64; 2]>,
 }
 
 /// One chunk's landing area for every deferred K/V readback: a single
@@ -15198,6 +15265,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// the same layout as `ElemMeta` (see that shader's own doc comment
     /// for why this reuses `ElemMeta`'s Rust struct too, just naming its
     /// second field `offset` here instead of `_pad0`).
+    /// The pipeline that writes `f32` rows into a side stored `format`, and how
+    /// many elements one unit of its offsets and lengths stands for. An `f32`
+    /// side is copied to instead, and has none.
+    fn kv_write_pipeline(&self, format: RowFormat) -> (&wgpu::ComputePipeline, usize) {
+        let (pipeline, unit) = match format {
+            RowFormat::F32 => (None, 1),
+            RowFormat::F16 => (self.kv_cast_pipeline.as_ref(), 1),
+            RowFormat::Q8_0 => (self.kv_quantize_q8_0_pipeline.as_ref(), 32),
+            RowFormat::Q4_0 => (self.kv_quantize_q4_0_pipeline.as_ref(), 32),
+        };
+        (
+            pipeline.expect("a KV format in use has its write pipeline"),
+            unit,
+        )
+    }
+
     fn cast_meta_buffer(&self, len: u32, offset: u32) -> wgpu::Buffer {
         self.cast_meta_buffer_from(len, offset, 0)
     }
@@ -21841,7 +21924,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let (kv_k, kv_v, probs) = match (&paged, &kv_refs, &paged_probs) {
             (Some((buffer, _table, half, _base, _tokens)), _, Some(probs)) => (
                 BindSrc::Slice(buffer, 0, *half),
-                BindSrc::Slice(buffer, *half, *half),
+                BindSrc::Slice(buffer, *half, buffer.size() - *half),
                 probs,
             ),
             (None, Some(refs), _) => (
@@ -22143,6 +22226,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let bytes: &[u8] = &data;
                 for (cache_index, rows) in &pending {
                     for p in rows {
+                        if let Some([k_len, v_len]) = p.stored {
+                            let (k, v) = bytes[p.offset as usize..][..(k_len + v_len) as usize]
+                                .split_at(k_len as usize);
+                            cache.layers[*cache_index].fill_gpu_written_raw(k, v);
+                            continue;
+                        }
                         let len = (p.kv_elems * 2 * 4) as u64;
                         let all: &[f32] = bytemuck::cast_slice(
                             &bytes[p.offset as usize..(p.offset + len) as usize],
@@ -22384,7 +22473,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let probs = cache
                     .probs_scratch()
                     .expect("pool_scratch built the mirror above");
-                (p.layer_buffer.clone(), probs, 0u64, p.half, p.half, p.half)
+                (
+                    p.layer_buffer.clone(),
+                    probs,
+                    0u64,
+                    p.half,
+                    p.half,
+                    p.layer_buffer.size() - p.half,
+                )
             }
             None => {
                 // Sized for the rows this call writes (a KV-owning layer) or
@@ -22639,20 +22735,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cast: Vec<_> = if matches!(self.kv_storage, vulkan_shaders::KvStorage::F32) {
                     Vec::new()
                 } else {
-                    let per_row = match self.kv_storage {
-                        vulkan_shaders::KvStorage::Q8_0 => kv_dim / 32,
-                        _ => kv_dim,
+                    let meta = |run: &crate::engine::kv_cache::PageRun, format: RowFormat| {
+                        let per_row = kv_dim / self.kv_write_pipeline(format).1;
+                        let len = run.rows as usize * per_row;
+                        let dst = run.dst_row as usize * per_row;
+                        let src = run.src_row as usize * per_row;
+                        let buffer = self.cast_meta_buffer_from(len as u32, dst as u32, src as u32);
+                        (buffer, (len as u32).div_ceil(64))
                     };
                     write_runs
                         .iter()
                         .map(|run| {
-                            let len = run.rows as usize * per_row;
-                            let dst = run.dst_row as usize * per_row;
-                            let src = run.src_row as usize * per_row;
-                            let k_meta =
-                                self.cast_meta_buffer_from(len as u32, dst as u32, src as u32);
-                            let v_meta =
-                                self.cast_meta_buffer_from(len as u32, dst as u32, src as u32);
+                            let (k_meta, k_wg) = meta(run, self.kv_storage.k);
+                            let (v_meta, v_wg) = meta(run, self.kv_storage.v);
                             let k_bg = self.elem3_bind_group(
                                 k_g.output_src(),
                                 BindSrc::Slice(&kv_buf, k_off, k_size),
@@ -22667,7 +22762,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 BindSrc::Slice(&kv_buf, v_off, v_size),
                                 &v_meta,
                             );
-                            (k_bg, v_bg, len as u32, k_meta, v_meta)
+                            (k_bg, v_bg, [k_wg, v_wg], k_meta, v_meta)
                         })
                         .collect()
                 };
@@ -22685,8 +22780,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 )
             });
 
+        // Rows bound for host pages the device's format are read from the
+        // cache's own rows on the device, once the chain has written them:
+        // fewer bytes than the `f32` rows and nothing to convert.
+        let stored_row = [self.kv_storage.k, self.kv_storage.v].map(|f| f.bytes_for(kv_dim));
+        let stored = (kv_side.is_some()
+            && !want_attn_out_host
+            && cache.pages_hold_device_rows(self.kv_storage))
+        .then(|| {
+            let sides = stored_row.map(|row| n_tokens as u64 * row);
+            let offset = stage.as_deref_mut()?.reserve(sides[0] + sides[1])?;
+            Some((offset, sides))
+        })
+        .flatten();
         // One combined readback: attention's output, then K, then V.
-        let kv_readback = kv_side.as_ref().map_or(0, |_| n_tokens * kv_dim);
+        let kv_readback = kv_side
+            .as_ref()
+            .filter(|_| stored.is_none())
+            .map_or(0, |_| n_tokens * kv_dim);
         // Attention's output is the largest thing in the layer; it only joins
         // the readback when the caller cannot consume it on the GPU.
         let host_q = if want_attn_out_host { q_elems } else { 0 };
@@ -22917,22 +23028,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
 
                 if !cast.is_empty() {
-                    let pipeline = match self.kv_storage {
-                        vulkan_shaders::KvStorage::Q8_0 => self
-                            .kv_quantize_q8_0_pipeline
-                            .as_ref()
-                            .expect("kv_storage Q8_0 but no kv_quantize_q8_0_pipeline"),
-                        _ => self
-                            .kv_cast_pipeline
-                            .as_ref()
-                            .expect("kv_storage F16 but no kv_cast_pipeline"),
-                    };
-                    pass.set_pipeline(pipeline);
-                    for (k_bg, v_bg, len, ..) in cast {
+                    let (k_pipeline, _) = self.kv_write_pipeline(self.kv_storage.k);
+                    let (v_pipeline, _) = self.kv_write_pipeline(self.kv_storage.v);
+                    pass.set_pipeline(k_pipeline);
+                    for (k_bg, _, [k_wg, _], ..) in cast {
                         pass.set_bind_group(0, k_bg, &[]);
-                        pass.dispatch_workgroups(len.div_ceil(64), 1, 1);
+                        pass.dispatch_workgroups(*k_wg, 1, 1);
+                    }
+                    pass.set_pipeline(v_pipeline);
+                    for (_, v_bg, [_, v_wg], ..) in cast {
                         pass.set_bind_group(0, v_bg, &[]);
-                        pass.dispatch_workgroups(len.div_ceil(64), 1, 1);
+                        pass.dispatch_workgroups(*v_wg, 1, 1);
                     }
                     self.op_stamp(&mut pass, "pp.attn.kv_write");
                 }
@@ -23040,6 +23146,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 (q_elems as u64) * 4,
             );
         }
+        if let Some((offset, sides)) = stored {
+            let stage = stage.as_deref().expect("reserved above");
+            for (from, to, row) in [
+                (k_off, offset, stored_row[0]),
+                (v_off, offset + sides[0], stored_row[1]),
+            ] {
+                for run in &write_runs {
+                    encoder.copy_buffer_to_buffer(
+                        &kv_buf,
+                        from + run.dst_row as u64 * row,
+                        &stage.buffer,
+                        to + run.src_row as u64 * row,
+                        run.rows as u64 * row,
+                    );
+                }
+            }
+            self.op_stamp_encoder(&mut encoder, "pp.attn.readback_copies");
+            self.park_or_submit(encoder, grouped);
+            drop(kv_side);
+            drop(kv_guards);
+            drop(q_g);
+            cache.advance_gpu_written(n_tokens);
+            return Some((
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![PendingKvRows {
+                    offset,
+                    kv_elems: n_tokens * kv_dim,
+                    stored: Some(sides),
+                }],
+            ));
+        }
         if let Some((_, k_g, v_g, v_scratch, ..)) = &kv_side {
             let bytes = (kv_readback as u64) * 4;
             encoder.copy_buffer_to_buffer(
@@ -23093,6 +23232,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 vec![PendingKvRows {
                     offset,
                     kv_elems: kv_readback,
+                    stored: None,
                 }],
             ));
         }
@@ -24400,7 +24540,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let probs = cache
                     .probs_scratch()
                     .expect("pool_scratch built the mirror above");
-                (buffer.clone(), probs, 0u64, *half, *half, *half)
+                (
+                    buffer.clone(),
+                    probs,
+                    0u64,
+                    *half,
+                    *half,
+                    buffer.size() - *half,
+                )
             }
             None => {
                 let kv_refs = cache.sync_gpu(&self.device, &self.queue, n_head, self.kv_storage);
@@ -25727,7 +25874,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: layer_buffer,
                         offset: half,
-                        size: std::num::NonZeroU64::new(half),
+                        size: std::num::NonZeroU64::new(layer_buffer.size() - half),
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -26112,8 +26259,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Captured *before* anything below runs — this call (if `kv` is
-        // present) will append exactly one position, at this index.
-        let write_pos = cache.len;
+        // present) will append exactly one position, at this index. A layer
+        // without its own K/V reads a donor's cache, already advanced past
+        // this position: asked from `len`, the pool would hand out a page for
+        // a position nothing writes, one more than a sequence that ends on a
+        // page boundary was promised.
+        let write_pos = if kv.is_some() { cache.len } else { pos };
         let capacity = cache.capacity();
         // Served from the pool's device pages where that is possible: the keys
         // and values are then the pool's, this token's write lands in a page,
@@ -26162,7 +26313,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     0u64,
                     p.half,
                     p.half,
-                    p.half,
+                    p.layer_buffer.size() - p.half,
                     p.write_slot as usize,
                 )
             }
@@ -26866,94 +27017,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // itself above. The `f32` path is a plain byte copy.
         if let (Some(wk_guard), Some(kv_res), false) = (&wk_g, &layer.kv, kv_done) {
             match self.kv_storage {
-                vulkan_shaders::KvStorage::F16 => {
-                    let offset = (kv_row * kv_dim) as u32;
-                    let cast_meta = ElemMeta {
-                        len: kv_dim as u32,
-                        aux: offset,
-                        extra: 0.0,
-                        out_scale: 0.0,
-                    };
-                    let k_cast = dispatch
-                        .k_cast
-                        .as_ref()
-                        .expect("kv_storage F16 but no k_cast dispatch built");
-                    let v_cast = dispatch
-                        .v_cast
-                        .as_ref()
-                        .expect("kv_storage F16 but no v_cast dispatch built");
-                    self.queue
-                        .write_buffer(&k_cast.meta_buf, 0, bytemuck::bytes_of(&cast_meta));
-                    self.queue
-                        .write_buffer(&v_cast.meta_buf, 0, bytemuck::bytes_of(&cast_meta));
-                    let wg = (kv_dim as u32).div_ceil(64);
-                    let pass = cursor.pass();
-                    pass.set_pipeline(
-                        self.kv_cast_pipeline
-                            .as_ref()
-                            .expect("kv_storage F16 but no kv_cast_pipeline"),
-                    );
-                    pass.set_bind_group(0, &k_cast.bind_group, &[]);
-                    pass.dispatch_workgroups(wg, 1, 1);
-                    pass.set_bind_group(0, &v_cast.bind_group, &[]);
-                    pass.dispatch_workgroups(wg, 1, 1);
-                    self.op_stamp(pass, "attn.kv_write");
-                    self.capture_push(|| {
-                        kv_cast_capture_step(
-                            &wk_guard.output_buffer,
-                            wk_guard.output_offset,
-                            &k_buf,
-                            k_off,
-                            k_size,
-                            kv_dim,
-                            kv_row,
-                            wg,
-                        )
-                    });
-                    let (v_src, v_src_off) = match &wv_g {
-                        Some(g) => (g.output_buffer.clone(), g.output_offset),
-                        None => (kv_res.v_scratch.as_ref().unwrap().clone(), 0),
-                    };
-                    self.capture_push(|| {
-                        kv_cast_capture_step(
-                            &v_src, v_src_off, &v_buf, v_off, v_size, kv_dim, kv_row, wg,
-                        )
-                    });
-                }
-                vulkan_shaders::KvStorage::Q8_0 => {
-                    let n_blocks = (kv_dim as u32) / 32;
-                    let dst_block_offset = (kv_row as u32) * n_blocks;
-                    let quant_meta = ElemMeta {
-                        len: n_blocks,
-                        aux: dst_block_offset,
-                        extra: 0.0,
-                        out_scale: 0.0,
-                    };
-                    let k_cast = dispatch
-                        .k_cast
-                        .as_ref()
-                        .expect("kv_storage Q8_0 but no k_cast dispatch built");
-                    let v_cast = dispatch
-                        .v_cast
-                        .as_ref()
-                        .expect("kv_storage Q8_0 but no v_cast dispatch built");
-                    self.queue
-                        .write_buffer(&k_cast.meta_buf, 0, bytemuck::bytes_of(&quant_meta));
-                    self.queue
-                        .write_buffer(&v_cast.meta_buf, 0, bytemuck::bytes_of(&quant_meta));
-                    let wg = n_blocks.div_ceil(64);
-                    let pass = cursor.pass();
-                    pass.set_pipeline(
-                        self.kv_quantize_q8_0_pipeline
-                            .as_ref()
-                            .expect("kv_storage Q8_0 but no kv_quantize_q8_0_pipeline"),
-                    );
-                    pass.set_bind_group(0, &k_cast.bind_group, &[]);
-                    pass.dispatch_workgroups(wg, 1, 1);
-                    pass.set_bind_group(0, &v_cast.bind_group, &[]);
-                    pass.dispatch_workgroups(wg, 1, 1);
-                    self.op_stamp(pass, "attn.kv_write");
-                }
                 vulkan_shaders::KvStorage::F32 => {
                     let byte_offset = (kv_row * kv_dim * 4) as u64;
                     let byte_len = (kv_dim as u64) * 4;
@@ -26978,6 +27041,55 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         v_off + byte_offset,
                         byte_len,
                     );
+                }
+                storage => {
+                    let sides = [(&dispatch.k_cast, storage.k), (&dispatch.v_cast, storage.v)].map(
+                        |(cast, format)| {
+                            let cast = cast.as_ref().expect("a KV side to write has its dispatch");
+                            let (pipeline, unit) = self.kv_write_pipeline(format);
+                            let len = (kv_dim / unit) as u32;
+                            let meta = ElemMeta {
+                                len,
+                                aux: kv_row as u32 * len,
+                                extra: 0.0,
+                                out_scale: 0.0,
+                            };
+                            self.queue
+                                .write_buffer(&cast.meta_buf, 0, bytemuck::bytes_of(&meta));
+                            (pipeline, &cast.bind_group, len.div_ceil(64))
+                        },
+                    );
+                    let pass = cursor.pass();
+                    for (pipeline, bind_group, workgroups) in sides {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, bind_group, &[]);
+                        pass.dispatch_workgroups(workgroups, 1, 1);
+                    }
+                    self.op_stamp(pass, "attn.kv_write");
+                    if storage == vulkan_shaders::KvStorage::F16 {
+                        let wg = (kv_dim as u32).div_ceil(64);
+                        self.capture_push(|| {
+                            kv_cast_capture_step(
+                                &wk_guard.output_buffer,
+                                wk_guard.output_offset,
+                                &k_buf,
+                                k_off,
+                                k_size,
+                                kv_dim,
+                                kv_row,
+                                wg,
+                            )
+                        });
+                        let (v_src, v_src_off) = match &wv_g {
+                            Some(g) => (g.output_buffer.clone(), g.output_offset),
+                            None => (kv_res.v_scratch.as_ref().unwrap().clone(), 0),
+                        };
+                        self.capture_push(|| {
+                            kv_cast_capture_step(
+                                &v_src, v_src_off, &v_buf, v_off, v_size, kv_dim, kv_row, wg,
+                            )
+                        });
+                    }
                 }
             }
         }

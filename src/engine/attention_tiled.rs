@@ -461,6 +461,9 @@ fn pv_4x16(
 /// 48 KiB, and the task's value tile `32 × head_dim` another 32–64 KiB.
 const MIXED_ROWS: usize = 32;
 
+/// Rows of a compact cache one task of [`attention_mixed`] reads at a time.
+const COMPACT_ROWS: usize = 64;
+
 /// Whether [`attention_mixed`] may take a call: the CPU has `i8mm` and
 /// `bf16`, the head width is a multiple of eight, and
 /// `ORANGU_ATTENTION_MIXED=0` has not turned it off (the `f32` tiles, or
@@ -585,14 +588,33 @@ pub fn attention_mixed(
         .map(|kv_head| {
             let mut keys = vec![0f32; n_pad * head_dim];
             let mut vals = vec![0f32; n_pad * head_dim];
-            keys.par_chunks_mut(head_dim)
-                .zip(vals.par_chunks_mut(head_dim))
-                .take(n)
-                .enumerate()
-                .for_each(|(i, (k, v))| {
-                    k.copy_from_slice(cache.key_at(base + i, kv_head, head_dim));
-                    v.copy_from_slice(cache.value_at(base + i, kv_head, head_dim));
-                });
+            if cache.has_compact_rows() {
+                // Straight from the pages into the operands' own buffers.
+                keys[..n * head_dim]
+                    .par_chunks_mut(COMPACT_ROWS * head_dim)
+                    .zip(vals[..n * head_dim].par_chunks_mut(COMPACT_ROWS * head_dim))
+                    .enumerate()
+                    .for_each(|(i, (k, v))| {
+                        let rows = k.len() / head_dim;
+                        cache.read_head_rows(
+                            base + i * COMPACT_ROWS,
+                            rows,
+                            kv_head,
+                            head_dim,
+                            k,
+                            v,
+                        );
+                    });
+            } else {
+                keys.par_chunks_mut(head_dim)
+                    .zip(vals.par_chunks_mut(head_dim))
+                    .take(n)
+                    .enumerate()
+                    .for_each(|(i, (k, v))| {
+                        k.copy_from_slice(cache.key_at(base + i, kv_head, head_dim));
+                        v.copy_from_slice(cache.value_at(base + i, kv_head, head_dim));
+                    });
+            }
             let mut mean = vec![0f32; head_dim];
             for r in keys[..n * head_dim].chunks(head_dim) {
                 for (m, v) in mean.iter_mut().zip(r) {

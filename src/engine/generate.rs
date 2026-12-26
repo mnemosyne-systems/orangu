@@ -324,6 +324,12 @@ struct Carried {
     sampler: Sampler,
     text: CarriedText,
     tally: Tally,
+    /// The next prompt's rows, moved from the leg before
+    /// (`ContextShift::keep_rows`).
+    rows: Option<KvCache>,
+    /// Some rows of this request were moved at a shift: they are not what its
+    /// tokens alone give, so nothing of it is published or kept.
+    private: bool,
 }
 
 /// A reply that filled the window and goes on from a shorter prompt.
@@ -812,9 +818,12 @@ impl Engine {
             .await
             .ok_or("every slot is busy and the queue is full")?;
         let model = self.serving().model;
+        // On a device the score reads the device's own copy of the rows, which
+        // is in the serving format without a pool.
         let formats = self
             .paged_kv
             .as_ref()
+            .filter(|(pool, _)| pool.device_pages().is_none())
             .and_then(|(pool, _)| pool.host_formats());
         tokio::task::spawn_blocking(move || {
             super::cpu_pools::for_request(move || {
@@ -1566,10 +1575,11 @@ fn run_leg(
     // `prompt_yield_layers`.
     let _prompt_clock = PromptClock::start(arrived);
     let resuming = carried.is_some();
-    let (carried_sampler, carried_text, mut tally) = match carried {
-        Some(c) => (Some(c.sampler), Some(c.text), c.tally),
-        None => (None, None, Tally::default()),
+    let (carried_sampler, carried_text, mut tally, moved, private) = match carried {
+        Some(c) => (Some(c.sampler), Some(c.text), c.tally, c.rows, c.private),
+        None => (None, None, Tally::default(), None, false),
     };
+    let reads_shared = req.cache_prompt && moved.is_none();
     let mut outcome = OutcomeGuard {
         metrics,
         arrived,
@@ -1650,7 +1660,7 @@ fn run_leg(
     // page of real work to produce fresh logits from — the same reason the
     // contiguous path clamps a full match by one token.
     let resolved = paged_kv
-        .filter(|_| req.cache_prompt)
+        .filter(|_| reads_shared)
         .map(|(_, index)| index.resolve(&req.prompt_tokens, true));
     // The admission's promise is traded for the sequence's in one step, so
     // nobody else can take its pages in between.
@@ -1696,7 +1706,7 @@ fn run_leg(
     if let Some((pool, index)) = paged_kv {
         // The architecture builds its own cache — recurrent state included —
         // and only its positional layers move into the pool.
-        if let Some(resolved) = resolved.filter(|_| req.cache_prompt) {
+        if let Some(resolved) = resolved {
             if crate::engine::env::flag_on("ORANGU_KV_TRACE") {
                 eprintln!(
                     "[kv-trace] resolve: {} prompt tokens, {} pages shared of {} known",
@@ -1736,13 +1746,22 @@ fn run_leg(
         // Pages this request seals become findable under these identities. Set
         // even when nothing was adopted: this request is the one that makes the
         // prefix available to the next.
-        new_cache.set_page_tags(&super::prefix_index::page_tags(
-            &req.prompt_tokens,
-            pool.page_tokens(),
-        ));
+        if !private {
+            new_cache.set_page_tags(&super::prefix_index::page_tags(
+                &req.prompt_tokens,
+                pool.page_tokens(),
+            ));
+        }
+    }
+    if let Some(moved) = moved {
+        // One token is left to read, as after any full match.
+        let len = moved.host_committed_len().min(req.prompt_tokens.len() - 1);
+        if new_cache.push_prefix_from(&moved, len) {
+            reused_len = len;
+        }
     }
     if paged_kv.is_none()
-        && req.cache_prompt
+        && reads_shared
         && let Some(pool) = prefix_cache
     {
         reused_len = reuse_from_pool(pool, &req.prompt_tokens, &mut new_cache);
@@ -1752,7 +1771,7 @@ fn run_leg(
     // source a `restore` populated) get consulted — it applies the same
     // leave-one-token and recurrent-state rules internally.
     if paged_kv.is_none()
-        && req.cache_prompt
+        && reads_shared
         && reused_len == 0
         && let Some(store) = slot_store
     {
@@ -2082,6 +2101,9 @@ fn run_leg(
     let finish_reason;
     // The prompt the next leg reads, when the window filled during this one.
     let mut shifted_prompt: Option<Vec<u32>> = None;
+    // Where its tokens were cut, `(keep, step)`, when their rows move with it.
+    let mut moved_cut: Option<(usize, usize)> = None;
+    let mut moved_rows: Option<KvCache> = None;
     let mut context_limit = None;
     let mut last_report = Instant::now();
     let mut reported = false;
@@ -2337,6 +2359,10 @@ fn run_leg(
                 let mut prompt = history[..keep].to_vec();
                 prompt.extend_from_slice(&history[keep + step..]);
                 shifted_prompt = Some(prompt);
+                moved_cut = req
+                    .context_shift
+                    .filter(|shift| shift.keep_rows && model.moves_keys())
+                    .map(|_| (keep, step));
                 tally.dropped += step;
             }
             // The reply's own cap ends here too, when the capacity was cut to it.
@@ -2865,7 +2891,22 @@ fn run_leg(
     if let Some(mut final_cache) = cache.take() {
         workers = final_cache.request_finished();
         let history = std::mem::take(&mut history);
-        if let Some((pool, index)) = paged_kv {
+        if let Some((keep, step)) = moved_cut {
+            if let Some(vulkan) = model.vulkan_backend() {
+                if !vulkan.fetch_kv_rows(&mut final_cache) {
+                    final_cache.pull_decoded_rows(vulkan);
+                }
+                final_cache.commit_pages();
+            }
+            let len = final_cache.host_committed_len().min(history.len());
+            moved_rows =
+                final_cache.without_span(model.new_kv_cache(len), keep, step, len, |keys| {
+                    model.move_keys_back(keys, step)
+                });
+        }
+        if private {
+            drop(final_cache);
+        } else if let Some((pool, index)) = paged_kv {
             // Every whole page of the sequence, the reply's too.
             publish_pages(model, pool, index, &final_cache, &history);
             // A request that asked for a slot keeps its conversation there for
@@ -2920,6 +2961,10 @@ fn run_leg(
             guard.id(),
             dropped_tokens,
             prompt_tokens_next.len()
+                - moved_rows
+                    .as_ref()
+                    .map_or(0, KvCache::host_committed_len)
+                    .min(prompt_tokens_next.len() - 1)
         );
         // The request has not ended, so there is nothing to count yet: the
         // last leg's outcome is the request's.
@@ -2942,6 +2987,8 @@ fn run_leg(
                     workers: tally.workers,
                     dropped: 0,
                 },
+                private: private || moved_rows.is_some(),
+                rows: moved_rows,
             },
             req: GenerateRequest {
                 prompt_tokens: prompt_tokens_next,
@@ -6909,6 +6956,8 @@ mod tests {
         /// a draft that failed only where a test expected it to would not
         /// exercise the rollback at all.
         disagree_every: usize,
+        /// Rows can be moved to other positions ([`ModelForward::moves_keys`]).
+        movable: bool,
         calls: AtomicUsize,
         /// Entries into `forward`/`forward_all_logits`, however many tokens
         /// each carried. This — not the token count — is what speculation
@@ -6960,6 +7009,7 @@ mod tests {
                 },
                 forwarded_tokens: AtomicUsize::new(0),
                 disagree_every: 0,
+                movable: false,
                 calls: AtomicUsize::new(0),
                 forward_calls: AtomicUsize::new(0),
                 recurrent: false,
@@ -7032,6 +7082,14 @@ mod tests {
     impl ModelForward for DeterministicModel {
         fn config(&self) -> &ModelConfig {
             &self.config
+        }
+
+        fn moves_keys(&self) -> bool {
+            self.movable
+        }
+
+        fn move_keys_back(&self, keys: &mut [f32], back: usize) {
+            keys.iter_mut().for_each(|k| *k -= back as f32);
         }
 
         fn mtp_state_width(&self) -> Option<usize> {
@@ -8135,6 +8193,7 @@ mod tests {
             context_shift: Some(crate::engine::context_shift::ContextShift {
                 keep: 2,
                 drop_fraction: 0.5,
+                keep_rows: false,
             }),
             ..Default::default()
         };
@@ -8250,6 +8309,7 @@ mod tests {
         let plan = crate::engine::context_shift::ContextShift {
             keep: 2,
             drop_fraction: 0.5,
+            keep_rows: false,
         };
         let window = model.config.n_ctx_train;
         let (keep, step) = plan.plan(window, None).unwrap();
@@ -8289,6 +8349,47 @@ mod tests {
         shifted_tokens_match_a_cold_read(&small_window(DeterministicModel::new(26), 16), true);
     }
 
+    /// With `keep_rows`, a shift moves the rows that stay. This model's rows
+    /// hold nothing of the tokens before them, so the reply is the exact
+    /// mode's, token for token, on both cache layouts and through shift after
+    /// shift, while only one token is read at each. What was moved is never
+    /// offered to another request.
+    #[test]
+    fn a_shift_that_keeps_its_rows_reads_one_token() {
+        let prompt = vec![1u32, 2, 3, 4, 5];
+        let model = |movable| DeterministicModel {
+            movable,
+            ..small_window(DeterministicModel::new(26), 16)
+        };
+        let run = |model: &DeterministicModel, paged: bool, max_tokens: usize| {
+            let pool = paged.then(|| paged_pool_for(model));
+            let out = run_shifting(model, None, pool.as_ref(), |req| {
+                req.prompt_tokens = prompt.clone();
+                req.max_tokens = max_tokens;
+                req.context_shift.as_mut().unwrap().keep_rows = true;
+            });
+            (out, pool)
+        };
+        for paged in [false, true] {
+            let (exact, moving) = (model(false), model(true));
+            let (want, _) = run(&exact, paged, 50);
+            let (got, _) = run(&moving, paged, 50);
+            assert_eq!(got.text, want.text, "paged {paged}");
+            assert_eq!(got.stats.dropped_tokens, want.stats.dropped_tokens);
+            assert!(got.stats.dropped_tokens > 0);
+            let read = |m: &DeterministicModel| m.forwarded_tokens.load(Ordering::Relaxed);
+            assert!(
+                read(&moving) <= prompt.len() + 50,
+                "{} tokens read",
+                read(&moving)
+            );
+            assert!(read(&exact) > read(&moving));
+        }
+        // The first leg's pages are exact and shared; no later leg adds any.
+        let entries = |max_tokens| run(&model(true), true, max_tokens).1.unwrap().1.len();
+        assert_eq!(entries(50), entries(12));
+    }
+
     /// Sampled, each token after a shift is the one a cold request for the
     /// trimmed conversation draws, told how much was dropped ahead of it: a
     /// draw goes by the token's place in the whole conversation, so the
@@ -8309,6 +8410,7 @@ mod tests {
         let (keep, step) = crate::engine::context_shift::ContextShift {
             keep: 2,
             drop_fraction: 0.5,
+            keep_rows: false,
         }
         .plan(16, None)
         .unwrap();
@@ -8466,6 +8568,7 @@ mod tests {
             context_shift: Some(crate::engine::context_shift::ContextShift {
                 keep: 2,
                 drop_fraction: 0.5,
+                keep_rows: false,
             }),
             ..Default::default()
         }
