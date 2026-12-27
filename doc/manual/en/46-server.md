@@ -5719,7 +5719,8 @@ that apply to all of them.
 
 ## Scope
 
-The table lists the GGUF architectures that Orangu serves. Run
+The table lists the GGUF architectures that Orangu serves, for twenty-seven
+servable architecture families and Whisper. Run
 `orangu-server list` to see the `SUPPORTED` result for your installed build
 and local model. The check covers the architecture and tensor types that
 can be inspected from the GGUF header. Backend limits and required companion
