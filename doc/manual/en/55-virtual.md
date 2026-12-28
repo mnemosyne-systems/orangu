@@ -398,8 +398,8 @@ RETURNS TABLE (source text, title text, body text)
 LANGUAGE sql STABLE AS $$
   SELECT 'ticket/' || t.id, t.title, t.body
   FROM tickets t,
-       to_tsquery('english',
-         replace(plainto_tsquery('english', question)::text, '&', '|')) q
+       CAST(replace(plainto_tsquery('english', question)::text, '&', '|')
+            AS tsquery) q
   WHERE to_tsvector('english', t.body) @@ q
   ORDER BY ts_rank(to_tsvector('english', t.body), q) DESC
   LIMIT wanted
@@ -408,6 +408,10 @@ $$;
 
 Replacing `&` with `|` finds rows with any of the question's words. Without
 it, a row needs all of them, which few questions get.
+
+`'english'` is the language of the tickets, in the index and in the function.
+For another one, use its configuration in all of them; `\dF` in `psql` lists
+what there is.
 
 **What the query may do.** It runs in a read-only transaction and is stopped
 after eight seconds. A query that writes fails. Connect as a role that can
