@@ -3538,7 +3538,8 @@ that doesn't have `orangu-server`'s `--fit`/`--tools`/`--webui-mcp-proxy`/
   (Qwen3's among them) to skip whatever preamble tells the model to think
   first — _and_ appends an empty, already-closed `<think>\n\n</think>\n\n`
   block right after the rendered prompt, so generation resumes immediately
-  past any thinking phase rather than entering one. `<think>`/`</think>`
+  past any thinking phase rather than entering one, unless the template
+  already closed the block itself; a block it left open is closed. `<think>`/`</think>`
   is a near-universal convention (DeepSeek-R1, QwQ, Qwen3, GLM) but not a
   guaranteed one — a model using a different tag, or none at all, won't be
   affected by the prefill half of this.
