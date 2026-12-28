@@ -827,6 +827,8 @@ struct Prompt {
     /// What running code did with the client's results this request
     /// carries, when it answers calls the code made.
     resumed: Option<Resumed>,
+    /// The message a virtual model attached data to.
+    question: Option<crate::http::attach::Question>,
 }
 
 /// Paused code, given the client's results.
@@ -1066,7 +1068,7 @@ async fn prepare(
     // found by the message as the client sends it.
     let selected = crate::http::attach::select(state, model)
         .map_err(|message| Box::new(error_response(StatusCode::NOT_FOUND, message)))?;
-    let attached = match selected {
+    let (attached, question) = match selected {
         Some(served) => {
             // A reply held to a format has nowhere to put a citation.
             let cited = !matches!(output_schema(&fields), Ok(Some(_)));
@@ -1075,7 +1077,7 @@ async fn prepare(
                 .iter_mut()
                 .map(|m| (m.role.as_str(), &mut m.content))
                 .collect();
-            let system = served
+            let (system, question) = served
                 .attach_to_messages(&state.engine.tokenizer, messages, cited)
                 .await
                 .map_err(|refused| {
@@ -1084,9 +1086,9 @@ async fn prepare(
                         refused.message(),
                     ))
                 })?;
-            Some(system)
+            (Some(system), question)
         }
-        None => None,
+        None => (None, None),
     };
     files::resolve_sources(state, &mut fields.messages).await?;
     files::resolve_document_urls(&mut fields.messages).await?;
@@ -1364,6 +1366,7 @@ async fn prepare(
         citations,
         strict,
         resumed,
+        question,
     })
 }
 
@@ -1786,9 +1789,37 @@ fn stream_call(
     }
 }
 
+/// [`drive_cited`], with the reply's text told to what remembers the passages
+/// its question was given.
+pub(crate) async fn drive(
+    state: &AppState,
+    prepared: &mut Prepared,
+    sink: &mut (dyn FnMut(Piece) + Send),
+) -> Result<Outcome, Box<Response>> {
+    let Some(question) = prepared.prompt.question.take() else {
+        return drive_cited(state, prepared, sink).await;
+    };
+    let mut said = String::new();
+    let outcome = {
+        let mut heard = |piece: Piece| {
+            match &piece {
+                Piece::Text(text) => said.push_str(text),
+                Piece::Block(block) | Piece::CallClose(block) => {
+                    question.answered(block["id"].as_str().unwrap_or_default());
+                }
+                _ => {}
+            }
+            sink(piece);
+        };
+        drive_cited(state, prepared, &mut heard).await
+    };
+    question.answered(&said);
+    outcome
+}
+
 /// [`drive_turns`], with the passage numbers of a reply that cites taken
 /// out of its text as citations.
-pub(crate) async fn drive(
+async fn drive_cited(
     state: &AppState,
     prepared: &mut Prepared,
     sink: &mut (dyn FnMut(Piece) + Send),

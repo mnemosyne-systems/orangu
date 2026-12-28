@@ -1273,19 +1273,22 @@ async fn send_message(
         &extracted,
         req.reply_language.as_deref(),
     );
-    match state.virtual_model(&session.settings) {
+    let question = match state.virtual_model(&session.settings) {
         Ok(Some(served)) => {
             let attached = served
                 .attach_to_session(&state.engine.tokenizer, &mut turn.messages, &turn.written)
                 .await;
-            if let Err(refused) = attached {
-                let message = refused.message().to_string();
-                return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+            match attached {
+                Ok(question) => question,
+                Err(refused) => {
+                    let message = refused.message().to_string();
+                    return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+                }
             }
         }
-        Ok(None) => {}
+        Ok(None) => None,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
-    }
+    };
     let pictures = std::mem::take(&mut turn.pictures);
     // Image, video and audio models have returned above: what is left
     // writes text, and may call tools.
@@ -1564,6 +1567,9 @@ async fn send_message(
                     }
                     let full = state.engine.tokenizer.clean_up_tokenization_spaces(&full);
                     let reasoning = state.engine.tokenizer.clean_up_tokenization_spaces(&reasoning);
+                    if let Some(question) = &question {
+                        question.answered(&full);
+                    }
                     // Whole rather than as a delta, once: the reader's copy
                     // is now the one that gets saved, copied and re-rendered,
                     // and it costs one frame to know it matches the server's

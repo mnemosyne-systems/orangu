@@ -19,7 +19,8 @@
 //! weights are zero, so each token has one successor. Its chat template ends
 //! the prompt in one marker when the last message holds the word `walnut`
 //! and in another when it does not, and each marker's successor is its own
-//! reply. What the model says is therefore what the prompt held.
+//! reply. What the model says is therefore what the prompt held. A request
+//! with tools ends in a third marker, whose successor is a call.
 
 use std::sync::Arc;
 
@@ -43,7 +44,10 @@ const FEED_FORWARD: usize = 32;
 
 const TEMPLATE: &str = "{%- for m in messages -%}{{ '<|' + m.role + '|>' + m.content + '<|end|>' }}\
      {%- endfor -%}<|assistant|>\
-     {%- if 'walnut' in messages[-1].content -%}<|found|>{%- else -%}<|nothing|>{%- endif -%}";
+     {%- if tools -%}<|call|>{%- elif 'walnut' in messages[-1].content -%}<|found|>{%- else -%}<|nothing|>{%- endif -%}";
+
+/// The reply to a request with tools, one token of the model.
+const CALL: &str = r#"<tool_call>{"name":"look","arguments":{}}</tool_call>"#;
 
 /// Writes the model described above.
 fn write_base(path: &std::path::Path) {
@@ -67,9 +71,10 @@ fn write_base(path: &std::path::Path) {
         "<|assistant|>",
         "<|found|>",
         "<|nothing|>",
+        "<|call|>",
     ];
     tokens.extend(special.map(str::to_string));
-    tokens.extend(["FOUND", "NOTHING"].map(str::to_string));
+    tokens.extend(["FOUND", "NOTHING", CALL].map(str::to_string));
     let id = |token: &str| tokens.iter().position(|t| t == token).unwrap();
 
     let mut seed = 20261223u64;
@@ -85,6 +90,8 @@ fn write_base(path: &std::path::Path) {
     for (token, before) in [
         ("FOUND", "<|found|>"),
         ("NOTHING", "<|nothing|>"),
+        (CALL, "<|call|>"),
+        ("<|end|>", CALL),
         ("<|end|>", "FOUND"),
         ("<|end|>", "NOTHING"),
     ] {
@@ -467,4 +474,131 @@ async fn virtual_models_are_listed_and_a_bare_prompt_is_refused() {
     let (status, text) = server.post("/v1/completions", prompt("handbook")).await;
     assert!(status == 400 && text.contains("virtual model"), "{text}");
     assert_eq!(server.post("/v1/completions", prompt(BASE)).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversations_that_start_alike_keep_their_own_passages() {
+    let files = tempfile::tempdir().unwrap();
+    let note = files.path().join("codes.md");
+    let long = "The code word is almond, and it is kept in the safe on the second floor.";
+
+    for (path, stream) in [
+        ("/v1/chat/completions", false),
+        ("/v1/chat/completions", true),
+        ("/v1/messages", false),
+        ("/v1/messages", true),
+    ] {
+        // Its own memory, or an earlier round would answer for this one.
+        let data = tempfile::tempdir().unwrap();
+        let source = Directory::open(files.path(), data.path(), None).unwrap();
+        let server = Server::start(vec![("handbook", Arc::new(source))]).await;
+        let first = with(question("handbook"), "stream", json!(stream));
+        let mut prompts = Vec::new();
+        for text in ["The code word is walnut.", long] {
+            std::fs::write(&note, text).unwrap();
+            assert_eq!(server.post(path, first.clone()).await.0, 200);
+            let shown = server.json("/apply-template", question("handbook")).await;
+            prompts.push(shown["prompt"].as_str().unwrap().contains("walnut"));
+        }
+        assert_eq!(prompts, [true, false]);
+
+        let later = |reply: &str| {
+            let mut body = question("handbook");
+            body["messages"] = json!([
+                {"role": "user", "content": "What is the code word?"},
+                {"role": "assistant", "content": reply},
+                {"role": "user", "content": "zebra"},
+            ]);
+            body
+        };
+        if path == "/v1/messages" {
+            let count = async |reply| {
+                let answer = server.json("/v1/messages/count_tokens", later(reply)).await;
+                answer["input_tokens"].as_u64().unwrap()
+            };
+            assert!(count("FOUND").await + 20 < count("NOTHING").await);
+        } else {
+            let found = server.json("/apply-template", later("FOUND")).await;
+            assert!(
+                found["prompt"].as_str().unwrap().contains("walnut"),
+                "{found}"
+            );
+            let nothing = server.json("/apply-template", later("NOTHING")).await;
+            assert!(
+                nothing["prompt"].as_str().unwrap().contains("almond"),
+                "{nothing}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversations_whose_replies_are_calls_keep_their_own_passages() {
+    let files = tempfile::tempdir().unwrap();
+    let note = files.path().join("codes.md");
+    let long = "The code word is almond, and it is kept in the safe on the second floor.";
+    let schema = json!({"type": "object", "properties": {}});
+
+    for (path, stream) in [
+        ("/v1/chat/completions", false),
+        ("/v1/chat/completions", true),
+        ("/v1/messages", false),
+        ("/v1/messages", true),
+    ] {
+        // Its own memory, or an earlier round would answer for this one.
+        let data = tempfile::tempdir().unwrap();
+        let source = Directory::open(files.path(), data.path(), None).unwrap();
+        let server = Server::start(vec![("handbook", Arc::new(source))]).await;
+        let messages = path == "/v1/messages";
+        let tools = if messages {
+            json!([{"name": "look", "input_schema": schema}])
+        } else {
+            json!([{"type": "function", "function": {"name": "look", "parameters": schema}}])
+        };
+        let first = with(question("handbook"), "stream", json!(stream));
+        std::fs::write(&note, "The code word is walnut.").unwrap();
+        let (status, reply) = server.post(path, with(first, "tools", tools)).await;
+        assert_eq!(status, 200, "{reply}");
+        let mark = if messages { "\"toolu_" } else { "\"call-" };
+        let at = reply
+            .find(mark)
+            .unwrap_or_else(|| panic!("{path}: {reply}"))
+            + 1;
+        let id = reply[at..].split('"').next().unwrap();
+        // Another conversation asks the same once the file has changed.
+        std::fs::write(&note, long).unwrap();
+        assert_eq!(server.post(path, question("handbook")).await.0, 200);
+
+        let later = |id: &str| {
+            let mut body = question("handbook");
+            let turns = body["messages"].as_array_mut().unwrap();
+            if messages {
+                turns.push(json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": id, "name": "look", "input": {}}]}));
+                turns.push(json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": id, "content": "x"}]}));
+            } else {
+                turns.push(json!({"role": "assistant", "content": null, "tool_calls": [
+                    {"id": id, "type": "function",
+                     "function": {"name": "look", "arguments": "{}"}}]}));
+                turns.push(json!({"role": "tool", "tool_call_id": id, "content": "x"}));
+            }
+            body
+        };
+        if messages {
+            let count = async |id: &str| {
+                let answer = server.json("/v1/messages/count_tokens", later(id)).await;
+                answer["input_tokens"].as_u64().unwrap()
+            };
+            let other = "x".repeat(id.len());
+            assert!(
+                count(id).await + 20 < count(&other).await,
+                "{path} {stream}"
+            );
+        } else {
+            let own = server.json("/apply-template", later(id)).await;
+            let prompt = own["prompt"].as_str().unwrap();
+            assert!(prompt.contains("walnut"), "{path} {stream}: {prompt}");
+        }
+    }
 }

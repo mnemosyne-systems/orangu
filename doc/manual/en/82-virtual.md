@@ -111,7 +111,10 @@ tokenizer; the one that crosses it is cut.
 
 What a message was given is remembered under a hash of the conversation up to
 it, as the client sends it: without system messages and `cache_control`, which
-change from turn to turn. Later turns get the same passages back, so the
+change from turn to turn. Conversations that start alike have that hash in
+common, so once there is a reply, the passages are remembered under its text
+too, or under the id of its call if it has no text, and that is looked for
+first. Later turns get the same passages back, so the
 rendered prompt has the same start. The last message is always searched for
 again, except when tool results or a started reply follow it. The memory holds
 the most recently used messages and is lost on a restart, after which older
