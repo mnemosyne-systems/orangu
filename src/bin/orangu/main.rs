@@ -784,6 +784,16 @@ async fn run() -> Result<()> {
     // Credential prompts from the background git/gh/glab calls are answered in
     // the input area, since the TUI owns the terminal from here on.
     let askpass_requests = askpass::start();
+    // The TUI owns the terminal, so the log is always a file. Failing to open
+    // it is no reason not to start.
+    if let Some(home) = home::home_dir() {
+        let target = orangu::logging::LogTarget::File(home.join(".orangu").join("orangu.log"));
+        if let Err(err) =
+            orangu::logging::install(&target, orangu::logging::Console::Nothing, "orangu")
+        {
+            eprintln!("warning: {err:#}");
+        }
+    }
     let mut _terminal_ui_guard = TerminalUiGuard::new(config.mouse)?;
 
     let vw = terminal_width();
@@ -1297,12 +1307,9 @@ async fn run() -> Result<()> {
                         output_state
                             .push_text(&format!("Switched model from {old_model} to {new_model}"));
                     }
+                    // The banner shows the state; the log says why.
                     if let Some(issue) = resolution.issue {
-                        output_state.push_text(&format!(
-                            "Server '{}': {}",
-                            resolution.server,
-                            issue.message()
-                        ));
+                        log::warn!("Server '{}': {}", resolution.server, issue.message());
                     }
                     active_model = resolution.server;
                     active_model_id = resolution.active_model_id;

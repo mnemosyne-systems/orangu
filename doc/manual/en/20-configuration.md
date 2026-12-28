@@ -83,6 +83,12 @@ to the output window. If none of them respond either, it stays on the
 default (which then shows red, as usual). This happens once, at startup;
 `/server` still switches on demand exactly as before.
 
+## Log file
+
+orangu appends timestamped warnings to `~/.orangu/orangu.log`. The banner shows
+whether the server and model are available at startup; the log says why when they
+are not, for example a refused connection or a rejected API key.
+
 ## Per-session server and model
 
 Each workspace tab keeps its own active server, model, and endpoint. A `/server`
