@@ -197,6 +197,7 @@ outcome than a parse failure.
 | `init` | *(none)* | A model file to start from instead of random weights: `qwen4exp` or `qwen35moe`, or with `lora` `llama`, `qwen2`, `qwen3` and `qwen3moe`; see [Starting from a model](#starting-from-a-model) |
 | `lora` | *(none)* | Train low-rank adapters on the `init` model instead of its weights, written as a `peft` directory too: `{"rank": 16, "alpha": 32}`. See [LoRA](#lora) |
 | `conversations` | *(none)* | JSONL files of conversations to train on, alone or beside the repositories, learning only what the assistant says; needs `init`. See [Training on conversations](#training-on-conversations) |
+| `tools` | *(none)* | orangu tools, by name, offered to every conversation that lists none of its own, such as `download_url` and `git_clone`; needs `conversations`. See [Tools in conversations](#tools-in-conversations) |
 | `architecture` | `qwen4exp` | `qwen4exp` or `qwen35moe`; see [Sizes](#sizes) |
 | `training_size` | `1b` | `tiny`, `smoke`, `1b`, or any size by its name, such as `35B-A4B`, for either architecture; see [Any size, by its name](#any-size-by-its-name) |
 | `moe` | *(per size)* | The mixture of experts, where it differs from the size's own; see [Mixture of experts](#mixture-of-experts) |
@@ -1255,6 +1256,45 @@ conversations:
   - /srv/data/chat.jsonl
 ```
 
+A line may carry `tools` beside `messages`, the tools the conversation
+offers in the shape chat requests send them, and its assistant turns
+`tool_calls` and the `tool` turns that answer them. A model learns to call
+tools from such conversations:
+
+```json
+{"tools": [{"type": "function", "function": {"name": "git_clone", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}}], "messages": [{"role": "user", "content": "Get ripgrep."}, {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "git_clone", "arguments": "{\"url\": \"https://github.com/BurntSushi/ripgrep\"}"}}]}, {"role": "tool", "tool_call_id": "c1", "content": "{\"path\": \"/tmp/orangu-1/ripgrep\"}"}, {"role": "assistant", "content": "Cloned into /tmp/orangu-1/ripgrep."}]}
+```
+
+#### Tools in conversations
+
+`tools` in the manifest names orangu tools, and every conversation that
+lists no `tools` of its own is offered them, with the definitions orangu
+gives its model. A line's own `tools` wins. An unknown or repeated name is
+an error, and so is `tools` without `conversations`:
+
+```json
+{
+  "init": "/srv/models/base-tiny-F32.gguf",
+  "conversations": ["/srv/data/fetching.jsonl"],
+  "tools": ["download_url", "git_clone"]
+}
+```
+
+```yaml
+init: /srv/models/base-tiny-F32.gguf
+conversations:
+  - /srv/data/fetching.jsonl
+tools:
+  - download_url
+  - git_clone
+```
+
+The names are those of the *Tools* chapter: `show_file`, `create_file`,
+`modify_file`, `move_file`, `delete_file`, `create_directory`,
+`move_directory`, `delete_directory`, `convert_document`, `download_url`,
+`git_clone`, `list_directory` and `fetch_url` among them; the error for an
+unknown name lists them all. Changing `tools` packs the conversations again.
+
 Each conversation is rendered with the chat template of the `init` file, or
 with `chat_template` when the file has none, and read with its tokenizer:
 the text a model is served is the text it is trained on. The model reads all
@@ -2066,6 +2106,14 @@ cannot represent. `<|endoftext|>` separates documents during training and
 is the model's stop token; `<|im_start|>` and `<|im_end|>` are in the
 vocabulary from the start, and the file declares the ChatML template that
 uses them.
+
+The template also declares tools. Given a request's `tools`, it lists them
+in a system turn, and it writes each call an assistant turn makes as a
+`<tool_call>` span holding one JSON object with the call's `name` and
+`arguments`, the syntax the server reads calls back in. Without tools a
+conversation renders as plain ChatML. This is what lets a model trained
+here call `orangu`'s tools, such as `download_url` and `git_clone`, once
+it has been taught to with [conversations](#training-on-conversations).
 
 That template is about the *file*, not the model. A chat endpoint has no
 way to turn a list of messages into a prompt without one, and refuses the

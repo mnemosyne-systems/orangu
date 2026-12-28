@@ -27,6 +27,7 @@ pub mod dequantize;
 pub mod device_lost;
 pub mod diagnostics;
 pub mod diff;
+pub mod download;
 pub mod duplicates;
 pub mod embeddings;
 pub mod engine;

@@ -786,13 +786,16 @@ pub fn sweep_empty_sessions() -> Result<usize> {
 }
 
 /// Deletes a session's entire directory (`chat.json`, `session.json`, and
-/// anything else under it) — used by `orangu-server prune` for an explicit
+/// anything else under it) and its tools' download area — used by `orangu-server prune` for an explicit
 /// identifier or `all`. Rejects a malformed id the same way
 /// [`load_session`] does, before ever building a filesystem path from it.
 pub fn delete_session_dir(id: &str) -> Result<()> {
     let uuid = Uuid::parse_str(id).map_err(|_| anyhow!("'{id}' is not a valid session id"))?;
     let dir = session_dir(&uuid)?;
-    fs::remove_dir_all(&dir).with_context(|| format!("failed to delete {}", dir.display()))
+    fs::remove_dir_all(&dir).with_context(|| format!("failed to delete {}", dir.display()))?;
+    // What its tools downloaded goes with it.
+    let _ = fs::remove_dir_all(orangu::download::area_for(id));
+    Ok(())
 }
 
 /// Deletes every session directory under `sessions_dir()` — the web
@@ -827,6 +830,7 @@ pub fn delete_all_sessions() -> Result<usize> {
             continue;
         }
         if fs::remove_dir_all(&path).is_ok() {
+            let _ = fs::remove_dir_all(orangu::download::area_for(id));
             removed += 1;
         }
     }

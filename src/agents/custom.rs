@@ -91,6 +91,8 @@ const ORANGU_TOOLS: &[&str] = &[
     "move_directory",
     "delete_directory",
     "convert_document",
+    "download_url",
+    "git_clone",
     "run_shell_command",
     "fetch_url",
     "web_search",
@@ -161,7 +163,13 @@ fn map_tool(name: &str) -> Option<&'static [&'static str]> {
         "Read" => &["show_file", "expand_context"],
         "Glob" | "LS" => &["list_directory"],
         "Grep" => &["search_text"],
-        "Write" => &["create_file", "create_directory", "convert_document"],
+        "Write" => &[
+            "create_file",
+            "create_directory",
+            "convert_document",
+            "download_url",
+            "git_clone",
+        ],
         // Claude Code changes files only through Write, Edit and Bash: moving
         // counts as editing, and deleting is done with the shell.
         "Edit" | "MultiEdit" => &["modify_file", "move_file", "move_directory"],

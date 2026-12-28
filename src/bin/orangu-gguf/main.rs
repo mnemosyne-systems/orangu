@@ -1486,6 +1486,9 @@ fn chat_stamp(manifest: &Manifest, init: &init::Init) -> Result<String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
     chat_template(manifest, init).hash(&mut hasher);
+    if let Some(tools) = manifest.tool_definitions()? {
+        tools.to_string().hash(&mut hasher);
+    }
     for file in &manifest.conversations {
         fs::read(file)
             .with_context(|| format!("reading {}", file.display()))?
@@ -1514,7 +1517,8 @@ fn with_chats<T>(
         &template,
         tokenizer.spelling(init.token_id("bos")),
         tokenizer.spelling(init.token_id("eos")),
-    );
+    )
+    .with_tools(manifest.tool_definitions()?);
     body(&pack::Chats {
         files: &manifest.conversations,
         pieces: &|line| renderer.pieces(line),

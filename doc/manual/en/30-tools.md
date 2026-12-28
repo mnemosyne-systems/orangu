@@ -39,6 +39,8 @@ MCP support currently exposes tools only. Resources and prompts are not exposed;
 | `delete_directory` | Delete an empty directory | `path` |
 | `list_directory` | List files and directories below the workspace, or the files a glob matches | optional `path`, optional `max_depth`, optional `pattern` |
 | `fetch_url` | Fetch an external URL and return readable text | `url`, optional `max_chars` |
+| `download_url` | Save the file at an `http://` or `https://` URL in the session's download area | `url`, optional `path`, `overwrite` |
+| `git_clone` | Clone a remote Git repository into the session's download area | `url`, optional `path`, `branch`, `depth` |
 | `run_shell_command` | Run a shell command inside the workspace | `command`, optional `cwd`, optional `timeout_seconds` |
 | `expand_context` | Retrieve previously compressed/truncated output using its hash ID | `id` |
 | `semantic_search` | Search workspace code by meaning, refreshing the embedding index first | `query` |
@@ -260,6 +262,13 @@ Paths that attempt to escape the workspace are rejected.
 
 Absolute paths are allowed only when they still resolve inside the workspace after normalization.
 
+The one place outside the workspace a tool writes is the session's
+**download area**, `orangu-<SESSION_ID>` in the system's temporary directory
+(`/tmp/orangu-<SESSION_ID>` on Linux). `download_url` and `git_clone` write
+only there, and `show_file`, `list_directory` and `search_text` read there
+too when given an absolute path inside it. Subagents share their session's
+area.
+
 ## `show_file`
 
 `show_file` returns text content with line numbers:
@@ -365,6 +374,56 @@ Behavior:
   `show_file` reads them
 - Other responses are returned as plain text
 - Long responses are truncated and end with `[truncated]`
+
+## `download_url`
+
+`download_url` saves a file from the web in the session's download area:
+
+```json
+{
+  "url": "https://www.postgresql.org/files/documentation/pdf/19/postgresql-19-US.pdf"
+}
+```
+
+Behavior:
+
+- `url` is required and must be `http://` or `https://`
+- `path` is where to write it in the download area; without it the file is
+  named by the server's `Content-Disposition` header, then by the URL's last
+  path segment, then `index.html`
+- A file that is already there is kept unless `overwrite` is `true`
+- The body is written as it arrives, to a `.partial` file renamed into place
+  when whole; a download that fails leaves nothing behind
+- Files over 2 GiB are refused
+- Returns the file's absolute path, its size in bytes and its content type
+
+## `git_clone`
+
+`git_clone` clones a remote Git repository into a new directory of the
+session's download area:
+
+```json
+{
+  "url": "https://github.com/BurntSushi/ripgrep",
+  "branch": "master"
+}
+```
+
+Behavior:
+
+- `url` is required: an `https://`, `http://`, `ssh://`, `git://` or
+  `user@host:path` remote. Local paths, `file://` and `ext::` are refused,
+  and Git itself is limited to those four transports
+- `path` names the directory; without it, the repository's name
+- The directory must not exist yet
+- The clone is shallow; `depth` sets how many commits to fetch, and `0`
+  fetches the whole history
+- Git never asks for a password or a host key: a remote that needs one
+  fails instead. A clone that runs over 10 minutes is stopped
+- Returns the directory's absolute path, the commit checked out and its branch
+
+`download_url` and `git_clone` change files, so they are not offered in plan
+mode or to read-only subagents.
 
 ## `expand_context`
 

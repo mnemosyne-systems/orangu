@@ -31,15 +31,15 @@ use crate::engine::tool_learn::{LearnedCalls, LearnedReader};
 
 /// How a request wants its tool calls handled.
 #[derive(Clone, Default)]
-pub(super) struct CallRules {
+pub(crate) struct CallRules {
     /// `tool_choice: "none"`: nothing the reply writes is a call.
-    pub(super) withheld: bool,
+    pub(crate) withheld: bool,
     /// `parallel_tool_calls: false`: the reply makes one call at most.
-    pub(super) single: bool,
+    pub(crate) single: bool,
     /// The syntax read from the chat template, for a model with no parser.
-    pub(super) learned: Option<Arc<LearnedCalls>>,
+    pub(crate) learned: Option<Arc<LearnedCalls>>,
     /// What the reply was made to begin with, which the model will not repeat.
-    pub(super) prefix: Option<String>,
+    pub(crate) prefix: Option<String>,
 }
 
 /// The id of call `index` of choice `choice`. Choice 0 keeps the short form.
@@ -116,7 +116,7 @@ struct OpenCall {
 }
 
 /// One choice's text on its way out as deltas.
-pub(super) struct ChoiceStream {
+pub(crate) struct ChoiceStream {
     rules: CallRules,
     reader: Option<LearnedReader>,
     created: u64,
@@ -131,7 +131,7 @@ pub(super) struct ChoiceStream {
 }
 
 impl ChoiceStream {
-    pub(super) fn new(rules: CallRules, created: u64, choice: usize) -> Self {
+    pub(crate) fn new(rules: CallRules, created: u64, choice: usize) -> Self {
         Self {
             reader: rules
                 .learned
@@ -158,12 +158,12 @@ impl ChoiceStream {
     }
 
     /// Whether the reply made a call, which decides its `finish_reason`.
-    pub(super) fn made_calls(&self) -> bool {
+    pub(crate) fn made_calls(&self) -> bool {
         self.finished_calls > 0
     }
 
     /// The deltas `text` makes.
-    pub(super) fn push(&mut self, text: &str) -> Vec<Value> {
+    pub(crate) fn push(&mut self, text: &str) -> Vec<Value> {
         let mut deltas = Vec::new();
         if self.rules.withheld {
             if !text.is_empty() {
@@ -190,7 +190,7 @@ impl ChoiceStream {
     }
 
     /// The last deltas, and the choice's `finish_reason`.
-    pub(super) fn finish(&mut self, finish: FinishReason) -> (Vec<Value>, &'static str) {
+    pub(crate) fn finish(&mut self, finish: FinishReason) -> (Vec<Value>, &'static str) {
         let mut deltas = Vec::new();
         if let Some(reader) = self.reader.as_mut() {
             let rest = reader.finish();

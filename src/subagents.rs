@@ -712,6 +712,7 @@ fn spec_tools(spec: &SubagentSpec, parent: &ToolExecutor) -> (ToolExecutor, Stri
             .with_ssh_tools(parent.ssh())
             .with_allowed_tools(SSH_SUBAGENT_TOOLS.iter().map(ToString::to_string).collect())
             .with_plan_mode_of(parent)
+            .with_download_area_of(parent)
             .with_shell_of(parent, spec.tool);
         let note = plan_note(&tools);
         return (tools, note);
@@ -726,6 +727,7 @@ fn spec_tools(spec: &SubagentSpec, parent: &ToolExecutor) -> (ToolExecutor, Stri
     };
     let tools = tools
         .with_plan_mode_of(parent)
+        .with_download_area_of(parent)
         .with_shell_of(parent, spec.tool);
     let (tools, skills) = if spec.writable && spec.tool != DOCUMENT_TOOL {
         attach_skills(tools, &[])
@@ -748,6 +750,7 @@ async fn custom_tools(
     let root = worktree.map_or_else(|| workspace.to_path_buf(), |worktree| worktree.workspace());
     let mut executor = ToolExecutor::new_for_subagent(&root)
         .with_plan_mode_of(parent)
+        .with_download_area_of(parent)
         .with_shell_of(parent, &agent.name)
         .with_diagnostics_of(parent);
     if worktree.is_none() {
@@ -807,6 +810,7 @@ fn fork_tools(parent: &ToolExecutor) -> ToolExecutor {
         .with_subagent_mcp(parent.mcp())
         .with_checkpoints(parent.checkpoints().clone())
         .with_plan_mode_of(parent)
+        .with_download_area_of(parent)
         .with_shell_of(parent, "fork")
         .with_diagnostics_of(parent);
     attach_skills(tools, &[]).0

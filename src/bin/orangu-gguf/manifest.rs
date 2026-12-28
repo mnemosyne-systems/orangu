@@ -361,6 +361,10 @@ pub struct Manifest {
     /// corpus: the loss is taken on the assistant's turns only.
     #[serde(default)]
     pub conversations: Vec<PathBuf>,
+    /// orangu tools, by name, offered to every conversation that does not
+    /// list its own.
+    #[serde(default)]
+    pub tools: Vec<String>,
     /// Train low-rank pairs beside the projections of the `init` model
     /// instead of its weights, and write them as a `peft` directory too.
     #[serde(default)]
@@ -485,6 +489,31 @@ impl Manifest {
         self.excluded = drop;
     }
 
+    /// The definitions of `tools`, as orangu offers them, in the OpenAI shape
+    /// a chat request sends them in; `None` when it names none.
+    pub fn tool_definitions(&self) -> Result<Option<serde_json::Value>> {
+        if self.tools.is_empty() {
+            return Ok(None);
+        }
+        let offered = orangu::tools::ToolExecutor::new(Path::new(".")).definitions();
+        let mut seen = BTreeSet::new();
+        let mut definitions = Vec::with_capacity(self.tools.len());
+        for name in &self.tools {
+            if !seen.insert(name.as_str()) {
+                bail!("the tool {name} is listed twice");
+            }
+            let Some(definition) = offered.iter().find(|d| d.function.name == *name) else {
+                let known: Vec<&str> = offered.iter().map(|d| d.function.name.as_str()).collect();
+                bail!(
+                    "{name} is not an orangu tool; the tools are {}",
+                    known.join(", ")
+                );
+            };
+            definitions.push(serde_json::to_value(definition)?);
+        }
+        Ok(Some(serde_json::Value::Array(definitions)))
+    }
+
     /// Everything that has to be true of a manifest before a run starts —
     /// checked here, at parse time, rather than hours in when the value is
     /// first used.
@@ -500,6 +529,12 @@ impl Manifest {
                 "\"conversations\" are rendered with a model's chat template and tokenizer: \
                  name the model in \"init\""
             );
+        }
+        if !self.tools.is_empty() {
+            if self.conversations.is_empty() {
+                bail!("\"tools\" are offered to conversations: list them in \"conversations\"");
+            }
+            self.tool_definitions()?;
         }
         if self.vocab_size == 0 || self.sequence_length == 0 || self.batch == 0 {
             bail!("vocab_size, sequence_length and batch have to be nonzero");
@@ -1093,6 +1128,46 @@ mod tests {
         let err = beside("CC-BY-NC-4.0").unwrap_err();
         assert!(format!("{err:#}").contains("excluded"), "{err:#}");
         assert!(Manifest::parse("{}").is_err());
+    }
+
+    #[test]
+    fn tools_are_orangus_and_go_with_conversations() {
+        let with = |tools: &str| {
+            Manifest::parse(&format!(
+                r#"{{"init": "m.gguf", "conversations": ["c.jsonl"], "tools": {tools}}}"#
+            ))
+        };
+        let m = with(r#"["download_url", "git_clone"]"#).unwrap();
+        let definitions = m.tool_definitions().unwrap().unwrap();
+        let names: Vec<&str> = definitions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["download_url", "git_clone"]);
+        assert_eq!(definitions[0]["type"], "function");
+        assert!(definitions[1]["function"]["parameters"]["properties"]["url"].is_object());
+
+        let err = with(r#"["git_clone", "teleport"]"#).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("teleport is not an orangu tool"),
+            "{err:#}"
+        );
+        let err = with(r#"["git_clone", "git_clone"]"#).unwrap_err();
+        assert!(format!("{err:#}").contains("twice"), "{err:#}");
+        let err = Manifest::parse(
+            r#"{"repositories": [{"url": "u", "license": "MIT"}], "tools": ["git_clone"]}"#,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("conversations"), "{err:#}");
+        assert!(with("[]").unwrap().tool_definitions().unwrap().is_none());
+
+        let yaml = Manifest::parse_yaml(
+            "init: m.gguf\nconversations: [c.jsonl]\ntools:\n  - download_url\n  - git_clone\n",
+        )
+        .unwrap();
+        assert_eq!(yaml.tools, ["download_url", "git_clone"]);
     }
 
     #[test]

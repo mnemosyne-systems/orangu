@@ -4586,6 +4586,27 @@ follows on from. Sending a new question keeps the version on screen and drops
 the others — only the last turn has versions. Stopping an edit or a
 regeneration before it finishes leaves the turn as it was.
 
+### Tools in a chat
+
+A chat's model can download files from the web and clone Git repositories,
+and read what it fetched. It is offered six tools, the same as `orangu`'s
+tools of those names (see the *Tools* chapter): `download_url`, `git_clone`,
+`fetch_url`, `show_file`, `list_directory` and `search_text`.
+
+Everything a chat fetches goes in its own download area,
+`orangu-<SESSION_ID>` in the system's temporary directory
+(`/tmp/orangu-<SESSION_ID>` on Linux), and its reading tools look nowhere
+else. Deleting the chat, or **Clear all**, deletes its area too.
+
+Each call is shown in the answer as one line naming the tool, what it was
+given and where the result went, or why it failed, and the model goes on
+from the result. A turn makes at most eight rounds of calls; the answer
+after the eighth stands on what it has.
+
+The tools are declared through the model's chat template, and its calls
+are read back in the syntax the template teaches. A model whose template
+renders no tools is offered none it can see, and answers as before.
+
 ### Chat settings
 
 The **Chat** tab of **Settings** (or `Ctrl+.`) holds this chat's own

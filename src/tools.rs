@@ -130,6 +130,9 @@ pub struct ToolExecutor {
     auto_downsample_lines: usize,
     diff_file_cap: usize,
     pub session_dir: Option<PathBuf>,
+    /// Where `download_url` and `git_clone` write: `orangu-<session id>` in
+    /// the system's temporary directory. Shared with subagents.
+    download_area: Arc<Mutex<PathBuf>>,
     pub compression_store: Arc<crate::compression_cache::CompressionStore>,
     pub tool_counts: Arc<Mutex<std::collections::HashMap<String, usize>>>,
     /// Shared knowledge graph, populated by the startup scan.
@@ -409,6 +412,13 @@ impl ToolExecutor {
             compression_store: Arc::new(crate::compression_cache::CompressionStore::new(
                 session_dir.clone(),
             )),
+            download_area: Arc::new(Mutex::new(crate::download::area_for(
+                &session_dir
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            ))),
             session_dir,
             tool_counts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             graph_store: Arc::new(Mutex::new(None)),
@@ -496,6 +506,7 @@ impl ToolExecutor {
         self.web_engines = parent.web_engines.clone();
         self.tasks = parent.tasks.clone();
         self.agent_servers = parent.agent_servers.clone();
+        self.download_area = parent.download_area.clone();
         self.startable_agents = startable.map(Arc::new);
         self
     }
@@ -855,6 +866,37 @@ impl ToolExecutor {
                         "overwrite": {"type": "boolean"}
                     },
                     "required": ["target"]
+                }),
+            ));
+            defs.push(tool(
+                "download_url",
+                "Save an http(s) URL's body in this session's download area (not the \
+                     workspace); `path` defaults to the URL's file name. Returns the absolute path \
+                     for show_file/list_directory/search_text. overwrite=true replaces a file.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "path": {"type": "string"},
+                        "overwrite": {"type": "boolean"}
+                    },
+                    "required": ["url"]
+                }),
+            ));
+            defs.push(tool(
+                "git_clone",
+                "Clone a remote Git repository into this session's download area (not the \
+                     workspace); `path` defaults to the repository name. Returns the absolute \
+                     path. Shallow unless `depth` (0 = full history).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "path": {"type": "string"},
+                        "branch": {"type": "string"},
+                        "depth": {"type": "integer", "minimum": 0}
+                    },
+                    "required": ["url"]
                 }),
             ));
             if self.subagents {
@@ -1359,7 +1401,7 @@ impl ToolExecutor {
     /// for a caller that can hand a model the picture itself; `None` when
     /// the file is not one ([`picture_type`]).
     pub fn read_picture(&self, path: &str) -> Result<Option<(&'static str, Vec<u8>)>> {
-        let bytes = fs::read(self.resolve_workspace_path(path)?)?;
+        let bytes = fs::read(self.resolve_readable_path(path)?)?;
         Ok(picture_type(&bytes).map(|kind| (kind, bytes)))
     }
 
@@ -1581,6 +1623,8 @@ impl ToolExecutor {
                 }
             }
             "convert_document" => self.convert_document(arguments).await,
+            "download_url" => self.download_url(arguments).await,
+            "git_clone" => self.git_clone(arguments).await,
             "search_text" => self.search_text(arguments),
             "save_memory" => self.save_memory(arguments),
             "web_search" => self.web_search(arguments).await,
@@ -2117,7 +2161,7 @@ impl ToolExecutor {
             .map_or(DEFAULT_RESULTS, |n| n as usize)
             .clamp(1, MAX_RESULTS);
         let root = match arguments.get("path").and_then(Value::as_str) {
-            Some(path) => self.resolve_workspace_path(path)?,
+            Some(path) => self.resolve_readable_path(path)?,
             None => self.workspace.clone(),
         };
 
@@ -2183,6 +2227,66 @@ impl ToolExecutor {
         Ok(serde_json::to_string(&response)?)
     }
 
+    /// The directory `download_url` and `git_clone` write to.
+    pub fn download_area(&self) -> PathBuf {
+        self.download_area
+            .lock()
+            .map(|area| area.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Points the download area at session `id`'s, for this executor and
+    /// every subagent sharing it.
+    pub fn set_session_id(&self, id: &str) {
+        if let Ok(mut area) = self.download_area.lock() {
+            *area = crate::download::area_for(id);
+        }
+    }
+
+    /// Shares `parent`'s download area.
+    pub fn with_download_area_of(mut self, parent: &ToolExecutor) -> Self {
+        self.download_area = parent.download_area.clone();
+        self
+    }
+
+    /// `download_url`: a file from the web, saved in the download area.
+    async fn download_url(&self, arguments: &Map<String, Value>) -> Result<String> {
+        if self.read_only {
+            return Err(anyhow!("tool not available in read-only mode"));
+        }
+        let request: crate::download::DownloadRequest =
+            serde_json::from_value(Value::Object(arguments.clone()))
+                .map_err(|err| anyhow!("{err}"))?;
+        let response =
+            crate::download::download(&self.http_client, &self.download_area(), request).await?;
+        Ok(serde_json::to_string(&response)?)
+    }
+
+    /// `git_clone`: a remote repository, cloned into the download area.
+    async fn git_clone(&self, arguments: &Map<String, Value>) -> Result<String> {
+        if self.read_only {
+            return Err(anyhow!("tool not available in read-only mode"));
+        }
+        let request: crate::download::CloneRequest =
+            serde_json::from_value(Value::Object(arguments.clone()))
+                .map_err(|err| anyhow!("{err}"))?;
+        let response = crate::download::clone(&self.download_area(), request).await?;
+        Ok(serde_json::to_string(&response)?)
+    }
+
+    /// A path a reading tool may open: in the workspace, or, given absolute,
+    /// in the download area.
+    fn resolve_readable_path(&self, raw_path: &str) -> Result<PathBuf> {
+        let area = self.download_area();
+        if Path::new(raw_path).is_absolute()
+            && normalize_path(Path::new(raw_path)).starts_with(normalize_path(&area))
+            && area.is_dir()
+        {
+            return resolve_workspace_path(&area, raw_path);
+        }
+        self.resolve_workspace_path(raw_path)
+    }
+
     /// `create_file`, with this session's licence choice laid over what the
     /// model sent.
     ///
@@ -2217,7 +2321,7 @@ impl ToolExecutor {
 
     async fn show_file(&self, arguments: &Map<String, Value>) -> Result<String> {
         let args: ReadFileRequest = serde_json::from_value(Value::Object(arguments.clone()))?;
-        let path = self.resolve_workspace_path(&args.path)?;
+        let path = self.resolve_readable_path(&args.path)?;
         let read_path = path.clone();
         let pdf_options = crate::pdf::PdfReadOptions {
             start_page: args.start_page,
@@ -2395,7 +2499,7 @@ impl ToolExecutor {
     async fn list_directory(&self, arguments: &Map<String, Value>) -> Result<String> {
         let args: ListDirectoryRequest = serde_json::from_value(Value::Object(arguments.clone()))?;
         let relative = args.path.unwrap_or_else(|| ".".to_string());
-        let path = self.resolve_workspace_path(&relative)?;
+        let path = self.resolve_readable_path(&relative)?;
         if let Some(pattern) = args.pattern {
             let workspace = self.workspace.clone();
             return tokio::task::spawn_blocking(move || {

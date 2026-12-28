@@ -21,7 +21,7 @@
 pub mod anthropic;
 pub mod attach;
 pub mod audio;
-mod chat_choice;
+pub(crate) mod chat_choice;
 pub mod compaction;
 pub mod images;
 pub mod infill;

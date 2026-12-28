@@ -271,13 +271,36 @@ pub const CHATML: [&str; 2] = ["<|im_start|>", "<|im_end|>"];
 /// model look broken when it is merely untuned. The tokens it names are in
 /// the vocabulary from the start so that instruction tuning changes what the
 /// model does with them, never the format of the file.
+///
+/// It declares tools and writes calls the way the server reads them back:
+/// the `tools` a request offers go in a system turn, and each of an
+/// assistant turn's `tool_calls` is a `<tool_call>` span holding one JSON
+/// object with the call's name and arguments. Without tools a conversation
+/// renders as plain ChatML.
 pub const CHAT_TEMPLATE: &str = concat!(
+    "{% set skip_system = tools and messages and messages[0].role == 'system' %}",
+    "{% if tools %}",
+    "<|im_start|>system\n",
+    "{% if skip_system %}{{ messages[0].content }}\n\n{% endif %}",
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n",
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    "{% for tool in tools %}\n{{ tool | tojson }}{% endfor %}",
+    "\n</tools>\n\nFor each function call, return a json object with function name and ",
+    "arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n",
+    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",
+    "{% endif %}",
     "{% for message in messages %}",
-    "{{ '<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n' }}",
+    "{% if not (loop.first and skip_system) %}",
+    "<|im_start|>{{ message.role }}\n{{ message.content }}",
+    "{% for call in message.tool_calls or [] %}",
+    "{% if message.content or not loop.first %}\n{% endif %}",
+    "<tool_call>\n{\"name\": {{ call.function.name | tojson }}, ",
+    "\"arguments\": {{ call.function.arguments | tojson }}}\n</tool_call>",
     "{% endfor %}",
-    "{% if add_generation_prompt %}",
-    "{{ '<|im_start|>assistant\n' }}",
-    "{% endif %}"
+    "<|im_end|>\n",
+    "{% endif %}",
+    "{% endfor %}",
+    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
 );
 
 /// Upstream's `llama_token_type`: a normal vocabulary entry, and a control

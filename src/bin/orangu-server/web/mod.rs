@@ -34,6 +34,7 @@ pub mod plantuml;
 pub mod render;
 pub mod sessions;
 pub mod speech;
+pub mod tools;
 
 use axum::{
     Json, Router,
@@ -1285,8 +1286,17 @@ async fn send_message(
         Ok(None) => {}
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
     }
-    let pictures = turn.pictures;
-    let (prompt, head) = match render_prompt(&state, &template, &turn.messages, &pictures) {
+    let pictures = std::mem::take(&mut turn.pictures);
+    // Image, video and audio models have returned above: what is left
+    // writes text, and may call tools.
+    let console_tools = tools::ConsoleTools::new(&template, &session.id);
+    let (prompt, head) = match render_prompt(
+        &state,
+        &template,
+        &turn.messages,
+        &pictures,
+        Some(&console_tools.definitions),
+    ) {
         Ok(rendered) => rendered,
         // {err:#} (anyhow's "alternate" chain format) rather than {err} —
         // the latter only prints the outermost context, losing exactly the
@@ -1392,9 +1402,9 @@ async fn send_message(
                     json_output: false,
                     json_schema: None,
                     prompt_tokens: tokens,
-                    sampling,
+                    sampling: sampling.clone(),
                     max_tokens,
-                    stop_token_ids,
+                    stop_token_ids: stop_token_ids.clone(),
                     // The console is served by this process and has no
                     // coordinator in front of it, so it is this server's own
                     // role.
@@ -1407,12 +1417,14 @@ async fn send_message(
                     // has no notion of a slot; any free one is right.
                     id_slot: None,
                     timings_per_token: false,
+                    call_markers: console_tools.call_markers(),
                     ..Default::default()
                 })
                 .await,
             None,
         ),
     };
+    let mut messages = turn.messages;
 
     let user_message = req.content;
     let user_attachments = extracted;
@@ -1442,6 +1454,16 @@ async fn send_message(
         // [`html_delta`] for why that matters here in particular.
         let mut sent_answer = String::new();
         let mut sent_reasoning = String::new();
+        // The calls the reply makes, and where this round's text starts.
+        let rules = || crate::http::chat_choice::CallRules {
+            learned: console_tools.learned.clone(),
+            ..Default::default()
+        };
+        let mut choice = crate::http::chat_choice::ChoiceStream::new(rules(), 0, 0);
+        let mut calls = tools::Calls::default();
+        let mut round = 0;
+        let mut round_start = 0;
+        let mut earlier_ms = 0u64;
         loop {
             let Some(event) = rx.recv().await else { break };
             match event {
@@ -1460,7 +1482,16 @@ async fn send_message(
                     sent_reasoning = html;
                 }
                 StreamEvent::Token(text) => {
-                    full.push_str(&text);
+                    let before = full.len();
+                    for delta in choice.push(&text) {
+                        if let Some(content) = delta.get("content").and_then(serde_json::Value::as_str) {
+                            full.push_str(content);
+                        }
+                        calls.absorb(&delta);
+                    }
+                    if full.len() == before {
+                        continue;
+                    }
                     let html = render::render_markdown_to_html(&full, state.project_licence.as_ref());
                     let (keep, add) = html_delta(&sent_answer, &html);
                     yield Ok::<_, Infallible>(
@@ -1470,6 +1501,67 @@ async fn send_message(
                     sent_answer = html;
                 }
                 StreamEvent::Done { finish_reason, stats } => {
+                    let (deltas, _) = choice.finish(finish_reason);
+                    for delta in deltas {
+                        if let Some(content) = delta.get("content").and_then(serde_json::Value::as_str) {
+                            full.push_str(content);
+                        }
+                        calls.absorb(&delta);
+                    }
+                    let made = std::mem::take(&mut calls).finished();
+                    if !made.is_empty() && round < tools::MAX_ROUNDS {
+                        // Run the calls, show each as a line, and let the
+                        // model go on from their results.
+                        round += 1;
+                        earlier_ms += stats.generate_time.as_millis() as u64;
+                        let said = full[round_start..].to_string();
+                        let mut results = Vec::with_capacity(made.len());
+                        for call in &made {
+                            let (result, line) = console_tools.run(call).await;
+                            results.push(result);
+                            full.push_str(&line);
+                        }
+                        let html = render::render_markdown_to_html(&full, state.project_licence.as_ref());
+                        let (keep, add) = html_delta(&sent_answer, &html);
+                        yield Ok::<_, Infallible>(
+                            axum::response::sse::Event::default()
+                                .data(json!({"type": "token", "keep": keep, "add": add}).to_string()),
+                        );
+                        sent_answer = html;
+                        messages.extend(tools::turn_messages(&said, &made, &results));
+                        round_start = full.len();
+                        let prompt = match render_prompt(&state, &template, &messages, &[], Some(&console_tools.definitions)) {
+                            Ok((prompt, _)) => prompt,
+                            Err(err) => {
+                                yield Ok(axum::response::sse::Event::default()
+                                    .data(json!({"type": "error", "message": format!("{err:#}")}).to_string()));
+                                break;
+                            }
+                        };
+                        let tokens = crate::http::encode_prompt_off_runtime(&state.engine.tokenizer, prompt).await;
+                        choice = crate::http::chat_choice::ChoiceStream::new(rules(), 0, 0);
+                        rx = state
+                            .engine
+                            .generate(GenerateRequest {
+                                json_output: false,
+                                json_schema: None,
+                                prompt_tokens: tokens,
+                                sampling: sampling.clone(),
+                                max_tokens,
+                                stop_token_ids: stop_token_ids.clone(),
+                                role: None,
+                                cache_point: None,
+                                background: false,
+                                reasoning_budget: None,
+                                cache_prompt: true,
+                                id_slot: None,
+                                timings_per_token: false,
+                                call_markers: console_tools.call_markers(),
+                                ..Default::default()
+                            })
+                            .await;
+                        continue;
+                    }
                     let full = state.engine.tokenizer.clean_up_tokenization_spaces(&full);
                     let reasoning = state.engine.tokenizer.clean_up_tokenization_spaces(&reasoning);
                     // Whole rather than as a delta, once: the reader's copy
@@ -1478,7 +1570,7 @@ async fn send_message(
                     // exactly.
                     let html = render::render_markdown_to_html(&full, state.project_licence.as_ref());
                     let reasoning_html = render::render_reasoning_to_html(&reasoning);
-                    let generation_ms = stats.generate_time.as_millis() as u64;
+                    let generation_ms = earlier_ms + stats.generate_time.as_millis() as u64;
                     let answer_stats = sessions::AnswerStats {
                         prompt_tokens: stats.prompt_tokens,
                         cached_tokens: stats.cached_tokens,
@@ -2021,6 +2113,7 @@ fn render_prompt(
     template: &ChatTemplate,
     messages: &[ChatMessage],
     pictures: &[String],
+    tools: Option<&serde_json::Value>,
 ) -> anyhow::Result<(String, Option<String>)> {
     let bos = state
         .engine
@@ -2045,7 +2138,8 @@ fn render_prompt(
     // reach the stream regardless (the generate loop drops special tokens),
     // so a suppressing role gives a direct answer and a thinking role shows
     // its reasoning prose without the literal tags.
-    let mut prompt = template.render(messages, true, bos, eos, state.engine.reasoning())?;
+    let mut prompt =
+        template.render_with_tools(messages, true, bos, eos, state.engine.reasoning(), tools)?;
     crate::http::openai::append_reasoning_suppression(
         &mut prompt,
         state.engine.role,
@@ -2056,7 +2150,7 @@ fn render_prompt(
         .recurrent
         .then(|| {
             template
-                .render(messages, false, bos, eos, state.engine.reasoning())
+                .render_with_tools(messages, false, bos, eos, state.engine.reasoning(), tools)
                 .ok()
         })
         .flatten()
