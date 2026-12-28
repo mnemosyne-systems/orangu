@@ -22,6 +22,15 @@ somebody else therefore reads nothing you have not configured.
 
 ### Getting started
 
+Say where the models are, in `orangu-server.conf`. `orangu-server` looks for it in
+the current directory and in `~/.orangu`:
+
+```ini
+[orangu-server]
+models = ~/models
+model = unsloth/Qwen3-0.6B-GGUF:Q4_K_M
+```
+
 Download the base model:
 
 ```sh
@@ -48,13 +57,9 @@ Write its file into the models directory (`[orangu-server].models`):
 orangu-gguf --virtual handbook.json -o ~/models/handbook.gguf
 ```
 
-Give it its documents in `orangu-server.conf`:
+Give it its documents, in `orangu-server.conf` again:
 
 ```ini
-[orangu-server]
-models = ~/models
-model = unsloth/Qwen3-0.6B-GGUF:Q4_K_M
-
 [virtual:directory:handbook]
 model = handbook.gguf
 path = /srv/handbook
