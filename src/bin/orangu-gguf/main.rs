@@ -138,6 +138,7 @@ Options:
        --keep-split            Write a shard set as the source set is cut
        --merge <FILE>          Join a shard set, named by its first shard, into one file
        --virtual <MANIFEST>    Write the virtual model this JSON manifest describes to -o
+  -f,  --force                 With --virtual, replace an existing file without asking
        --set <KEY=TYPE:VALUE>  Set a metadata key, in place when no format is given (repeatable)
        --delete <KEY>          Delete a metadata key, in place when no format is given (repeatable)
        --override-kv <KEY=TYPE:VALUE>
@@ -290,6 +291,10 @@ struct Args {
     /// Write the virtual model this JSON manifest describes to `-o`.
     #[arg(long = "virtual", value_name = "MANIFEST", requires = "output", conflicts_with_all = ["manifest", "model"])]
     virtual_model: Option<PathBuf>,
+
+    /// With `--virtual`, replace an existing file without asking.
+    #[arg(short = 'f', long, requires = "virtual_model")]
+    force: bool,
 
     /// Set a metadata key, in place when no format is given (repeatable).
     #[arg(long, value_name = "KEY=TYPE:VALUE")]
@@ -460,7 +465,9 @@ fn main() -> Result<()> {
         return inspect::dump(&listed(path)?);
     }
     if let Some(manifest) = &args.virtual_model {
-        return virtual_model::write(manifest, args.output.as_deref());
+        return virtual_model::write(manifest, args.output.as_deref(), |output| {
+            Ok(args.force || confirm(&format!("Overwrite {}? [y/N]: ", output.display()))?)
+        });
     }
     if let Some(path) = &args.hash {
         return inspect::hash(&listed(path)?);
@@ -669,6 +676,18 @@ fn layout_of(args: &Args) -> Result<Layout> {
         no_mtp: args.no_mtp,
         edits,
     })
+}
+
+/// Asks `prompt` on the terminal; anything but yes, and no answer, is a no.
+fn confirm(prompt: &str) -> Result<bool> {
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading the answer")?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 /// Writes `source` again with every tensor as stored: cut into new shards,

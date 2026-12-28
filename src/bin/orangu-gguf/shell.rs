@@ -101,7 +101,7 @@ _orangu_gguf() {
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
             "-m --model -a --architecture -ts --training-size --moe --mtp --no-mtp -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --kl-chunks --tensor-type \
-             --info --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --virtual --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --kl --text --device --kl-save --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
+             --info --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --virtual -f --force --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --kl --text --device --kl-save --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
 
@@ -163,6 +163,7 @@ _orangu_gguf() {
         '--keep-split[Write a shard set as the source set is cut]' \
         '--merge[Join a shard set, named by its first shard, into one file]:model:_files -g "*.gguf"' \
         '--virtual[Write the virtual model this JSON manifest describes to -o]:manifest:_files -g "*.json"' \
+        '(-f --force)'{-f,--force}'[With --virtual, replace an existing file without asking]' \
         '*--set[Set a metadata key, in place when no format is given (repeatable)]:key=type\:value:' \
         '*--delete[Delete a metadata key, in place when no format is given (repeatable)]:key:' \
         '*--override-kv[Write this metadata key into the output (repeatable)]:key=type\:value:' \
@@ -231,6 +232,7 @@ complete -c orangu-gguf      -l split-max-tensors  -r -d 'Write the model as sha
 complete -c orangu-gguf      -l keep-split            -d 'Write a shard set as the source set is cut'
 complete -c orangu-gguf      -l merge              -r -k -a '(__fish_complete_suffix .gguf)' -d 'Join a shard set, named by its first shard, into one file'
 complete -c orangu-gguf      -l virtual            -r -k -a '(__fish_complete_suffix .json)' -d 'Write the virtual model this JSON manifest describes to -o'
+complete -c orangu-gguf -s f -l force                 -d 'With --virtual, replace an existing file without asking'
 complete -c orangu-gguf      -l set                -r -d 'Set a metadata key, in place when no format is given (repeatable)'
 complete -c orangu-gguf      -l delete             -r -d 'Delete a metadata key, in place when no format is given (repeatable)'
 complete -c orangu-gguf      -l override-kv        -r -d 'Write this metadata key into the output (repeatable)'
@@ -300,6 +302,8 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('--keep-split', 'Write a shard set as the source set is cut'),
         @('--merge', 'Join a shard set, named by its first shard, into one file'),
         @('--virtual', 'Write the virtual model this JSON manifest describes to -o'),
+        @('-f', 'With --virtual, replace an existing file without asking'),
+        @('--force', 'With --virtual, replace an existing file without asking'),
         @('--set', 'Set a metadata key, in place when no format is given (repeatable)'),
         @('--delete', 'Delete a metadata key, in place when no format is given (repeatable)'),
         @('--override-kv', 'Write this metadata key into the output (repeatable)'),
