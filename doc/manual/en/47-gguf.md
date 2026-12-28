@@ -620,6 +620,9 @@ model and the data sources attached to its requests.
 orangu-gguf --virtual handbook.json -o ~/models/handbook.gguf
 ```
 
+When the file is already there, it asks before it is replaced; `-f` or
+`--force` replaces it without asking.
+
 Its manifest is not the one training reads. The fields are in the *Virtual model internals* chapter, and serving the file is the
 *Virtual models* chapter.
 
@@ -665,6 +668,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--keep-split` | Write a shard set cut where the source set is cut |
 | `--merge FIRST` | Join a shard set into one file |
 | `--virtual MANIFEST` | Write the virtual model a JSON manifest describes to `-o`; see the *Virtual model internals* chapter |
+| `-f`, `--force` | With `--virtual`, replace an existing file without asking |
 | `--set`, `--delete`, `--override-kv` | Change metadata, in place or in the file written |
 | `--pure` | Quantize every tensor that may be to the format's base type |
 | `--allow-requantize` | Accept a quantized source |

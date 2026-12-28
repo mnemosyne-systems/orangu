@@ -21,8 +21,13 @@ use anyhow::{Context, Result, bail};
 use orangu::gguf::GgufFile;
 use orangu::virtual_model::{self, VirtualModel};
 
-/// Writes what `manifest` describes to `output`.
-pub fn write(manifest: &Path, output: Option<&Path>) -> Result<()> {
+/// Writes what `manifest` describes to `output`, which `replace` is asked about
+/// when it is there already.
+pub fn write(
+    manifest: &Path,
+    output: Option<&Path>,
+    replace: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<()> {
     let output = output.context("--virtual needs -o FILE")?;
     let text = std::fs::read_to_string(manifest)
         .with_context(|| format!("reading {}", manifest.display()))?;
@@ -38,6 +43,12 @@ pub fn write(manifest: &Path, output: Option<&Path>) -> Result<()> {
             "warning: the base model '{}' is not on this machine, so it is not checked: {err:#}",
             model.base_model
         ),
+    }
+    if output.exists() && !replace(output)? {
+        bail!(
+            "{} exists and is kept; --force replaces it",
+            output.display()
+        );
     }
     model.write(output)?;
     println!("wrote       {} ('{}')", output.display(), model.name);
@@ -78,7 +89,7 @@ mod tests {
             let manifest = serde_json::json!({"name": "v", "base_model": base,
                                               "sources": [{"source": "directory"}]});
             std::fs::write(path("v.json"), manifest.to_string()).unwrap();
-            write(&path("v.json"), Some(out))
+            write(&path("v.json"), Some(out), |_| unreachable!())
         };
         make(&path("chat.gguf"), &path("v.gguf")).unwrap();
         assert_eq!(VirtualModel::open(&path("v.gguf")).unwrap().name, "v");
@@ -90,5 +101,12 @@ mod tests {
         // Not on this machine: written with a warning.
         make(&path("elsewhere.gguf"), &path("w.gguf")).unwrap();
         assert!(path("w.gguf").exists());
+        // What is there is replaced only when that is wanted.
+        std::fs::write(path("w.gguf"), "a model").unwrap();
+        let again = |yes| write(&path("v.json"), Some(&path("w.gguf")), |_| Ok(yes));
+        assert!(again(false).unwrap_err().to_string().contains("--force"));
+        assert_eq!(std::fs::read(path("w.gguf")).unwrap(), b"a model");
+        again(true).unwrap();
+        assert_eq!(VirtualModel::open(&path("w.gguf")).unwrap().name, "v");
     }
 }
