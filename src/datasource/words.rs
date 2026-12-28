@@ -25,6 +25,73 @@ const MAX_QUERY_TERMS: usize = 256;
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
+/// Fewer passages than this are few: what most of them have may be what the
+/// question is about.
+const FEW_PASSAGES: usize = 10;
+
+/// The words of a question that name nothing. In a few passages, or in short
+/// ones, they would otherwise count as rare.
+pub(super) const FILLER: &[&str] = &[
+    "a",
+    "about",
+    "am",
+    "an",
+    "and",
+    "any",
+    "are",
+    "as",
+    "at",
+    "be",
+    "been",
+    "by",
+    "can",
+    "could",
+    "current",
+    "currently",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "give",
+    "had",
+    "has",
+    "have",
+    "how",
+    "i",
+    "in",
+    "is",
+    "it",
+    "its",
+    "many",
+    "me",
+    "much",
+    "my",
+    "now",
+    "of",
+    "on",
+    "or",
+    "please",
+    "right",
+    "show",
+    "so",
+    "tell",
+    "that",
+    "the",
+    "there",
+    "this",
+    "to",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "which",
+    "with",
+    "you",
+    "your",
+];
+
 /// The words of one passage.
 pub(super) struct Terms {
     /// `(hash of the word, times it appears)`, by hash.
@@ -136,9 +203,13 @@ pub(super) fn by_words(chunks: &[&Terms], query: &str) -> Vec<usize> {
         })
         .filter(|(_, having)| *having > 0)
         .collect();
+    let filler: HashSet<u64> = FILLER.iter().map(|word| hash(word)).collect();
+    if found.iter().any(|(term, _)| !filler.contains(term)) {
+        found.retain(|(term, _)| !filler.contains(term));
+    }
     // A word most passages have says nothing about which one is meant. On its
     // own it would make every passage an answer to every question.
-    if found.iter().any(|(_, having)| having * 2 <= chunks.len()) {
+    if chunks.len() >= FEW_PASSAGES && found.iter().any(|(_, having)| having * 2 <= chunks.len()) {
         found.retain(|(_, having)| having * 2 <= chunks.len());
     }
     let mut scored: Vec<(f64, usize)> = chunks
@@ -160,4 +231,42 @@ pub(super) fn by_words(chunks: &[&Terms], query: &str) -> Vec<usize> {
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, at)| at).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(passages: &[(&str, &str)], question: &str) -> Vec<usize> {
+        let terms: Vec<Terms> = passages
+            .iter()
+            .map(|(title, text)| Terms::of(&[(title, 2), (text, 1)]))
+            .collect();
+        by_words(&terms.iter().collect::<Vec<_>>(), question)
+    }
+
+    #[test]
+    fn a_few_passages_are_found_by_what_most_of_them_have() {
+        let question = "How long is parental leave?";
+        let short = [
+            ("", "Parental leave: 26 weeks."),
+            ("", "HR handles parental leave."),
+            ("", "Coffee is free."),
+        ];
+        assert_eq!(found(&short, question), [0, 1]);
+        let mut sections = vec![
+            ("Parental leave", "Parental leave is 26 weeks."),
+            (
+                "Parental leave",
+                "Ask HR for parental leave 8 weeks before.",
+            ),
+            ("Canteen", "A long table is in the hall. How is the food?"),
+        ];
+        assert_eq!(found(&sections, question), [0, 1, 2]);
+        // Nothing but filler is still searched for.
+        assert_eq!(found(&short, "What is there?"), [2]);
+        // In many passages, a word most of them have is left out.
+        sections.extend([("Parental leave", "Forms."); 8]);
+        assert_eq!(found(&sections, question), [2]);
+    }
 }

@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url, header};
 
-use super::words::{Terms, by_words, words};
+use super::words::{FILLER, Terms, by_words, words};
 use super::{BoxFuture, DataSource, Passage, Query};
 
 /// How long one reading may take: less than a request waits for a source.
@@ -37,69 +37,6 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// The series of one metric a passage holds.
 const MAX_SERIES: usize = 20;
-
-/// The words of a question that name nothing. A metric's description is one
-/// short sentence, where they would otherwise count as rare.
-const FILLER: &[&str] = &[
-    "a",
-    "about",
-    "am",
-    "an",
-    "and",
-    "any",
-    "are",
-    "as",
-    "at",
-    "be",
-    "been",
-    "by",
-    "can",
-    "could",
-    "current",
-    "currently",
-    "did",
-    "do",
-    "does",
-    "for",
-    "from",
-    "give",
-    "had",
-    "has",
-    "have",
-    "how",
-    "i",
-    "in",
-    "is",
-    "it",
-    "its",
-    "many",
-    "me",
-    "much",
-    "my",
-    "now",
-    "of",
-    "on",
-    "or",
-    "please",
-    "right",
-    "show",
-    "so",
-    "tell",
-    "that",
-    "the",
-    "there",
-    "this",
-    "to",
-    "was",
-    "we",
-    "were",
-    "what",
-    "when",
-    "which",
-    "with",
-    "you",
-    "your",
-];
 
 pub struct Prometheus {
     /// What the passages say they are from, ahead of the metric.
