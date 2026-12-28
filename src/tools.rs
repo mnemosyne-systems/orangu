@@ -2995,7 +2995,7 @@ fn normalize_path(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => result.push(prefix.as_os_str()),
-            Component::RootDir => result.push(Path::new("/")),
+            Component::RootDir => result.push(component),
             Component::CurDir => {}
             Component::ParentDir => {
                 result.pop();
@@ -3811,13 +3811,14 @@ mod file_lifecycle_tool_tests {
     /// 6982 characters of JSON (~1700 tokens) once, trimmed to under 4700
     /// until the graph tools, under 6000 with semantic search included, under
     /// 6500 with the `write_tests` and `write_docs` subagents, under 7300 with
-    /// `convert_document` and the `write_document` subagents.
+    /// `convert_document` and the `write_document` subagents, under 8200 with
+    /// `download_url` and `git_clone`.
     #[test]
     fn the_tool_definitions_stay_small() {
         let workspace = tempfile::tempdir().unwrap();
         let json =
             serde_json::to_string(&ToolExecutor::new(workspace.path()).definitions()).unwrap();
-        assert!(json.len() < 7300, "{} characters", json.len());
+        assert!(json.len() < 8200, "{} characters", json.len());
     }
 
     /// `/license`'s answer reaches the file the model writes — the whole
