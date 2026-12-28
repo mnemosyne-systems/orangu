@@ -19,6 +19,7 @@
 //! of results, each with its own source, title and text, or plain text, one
 //! passage a part.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,13 +194,13 @@ impl DataSource for Mcp {
 fn passages(result: &CallToolResult, call: &Call) -> Vec<Passage> {
     let value = serde_json::to_value(result).unwrap_or_default();
     let origin = format!("{}/{}", call.server, call.tool);
-    if let Some(listed) = value.get("structuredContent").and_then(results) {
-        return listed
-            .iter()
-            .filter_map(|r| of_result(r, &origin))
-            .collect();
-    }
     let mut out = Vec::new();
+    if let Some(listed) = value.get("structuredContent").and_then(results) {
+        out.extend(listed.iter().filter_map(|r| of_result(r, &origin)));
+        if !out.is_empty() {
+            return out;
+        }
+    }
     for part in value["content"].as_array().into_iter().flatten() {
         // An embedded file names itself.
         let resource = &part["resource"];
@@ -211,10 +212,14 @@ fn passages(result: &CallToolResult, call: &Call) -> Vec<Passage> {
             },
         };
         let json = serde_json::from_str::<Value>(text).ok();
-        match json.as_ref().and_then(results) {
-            Some(listed) => out.extend(listed.iter().filter_map(|r| of_result(r, source))),
-            None => out.extend(passage(source, None, text)),
+        if let Some(listed) = json.as_ref().and_then(results) {
+            let before = out.len();
+            out.extend(listed.iter().filter_map(|r| of_result(r, source)));
+            if listed.is_empty() || out.len() > before {
+                continue;
+            }
         }
+        out.extend(passage(source, None, text));
     }
     out
 }
@@ -222,7 +227,7 @@ fn passages(result: &CallToolResult, call: &Call) -> Vec<Passage> {
 /// The list of results `value` is or has.
 fn results(value: &Value) -> Option<&Vec<Value>> {
     let list = value.as_array().or_else(|| {
-        ["results", "passages", "documents", "items"]
+        ["results", "passages", "documents", "items", "result"]
             .iter()
             .find_map(|key| value.get(key)?.as_array())
     })?;
@@ -231,15 +236,23 @@ fn results(value: &Value) -> Option<&Vec<Value>> {
 
 fn of_result(result: &Value, origin: &str) -> Option<Passage> {
     let first = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| result.get(key)?.as_str())
-            .filter(|text| !text.trim().is_empty())
+        keys.iter().find_map(|key| {
+            result
+                .get(key)?
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+        })
     };
-    passage(
-        first(&["source", "url", "uri", "path", "id"]).unwrap_or(origin),
-        first(&["title", "name"]),
-        first(&["text", "body", "content", "snippet"])?,
-    )
+    let text = first(&["text", "body", "content", "snippet"])?;
+    let source = first(&["source", "url", "uri", "path", "id"])
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            result["id"]
+                .as_number()
+                .map(|id| Cow::Owned(id.to_string()))
+        })
+        .unwrap_or(Cow::Borrowed(origin));
+    passage(&source, first(&["title", "name"]), text)
 }
 
 fn passage(source: &str, title: Option<&str>, text: &str) -> Option<Passage> {
@@ -255,6 +268,19 @@ fn passage(source: &str, title: Option<&str>, text: &str) -> Option<Passage> {
 mod tests {
     use super::*;
     use crate::test_support::{McpFake, serve_mcp_fake};
+
+    #[test]
+    fn empty_fields_do_not_hide_later_values() {
+        let result = json!({
+            "text": "", "body": "valid content", "source": "  ",
+            "url": "https://example.com", "title": "", "name": "Document"
+        });
+        let passage = of_result(&result, "docs/find").unwrap();
+        assert_eq!(passage.text, "valid content");
+        assert_eq!(passage.source, "https://example.com");
+        assert_eq!(passage.title.as_deref(), Some("Document"));
+        assert!(of_result(&json!({"text": "  ", "body": ""}), "docs/find").is_none());
+    }
 
     fn schema() -> Value {
         json!({"type": "object", "required": ["query"],
@@ -302,6 +328,80 @@ mod tests {
             .collect();
         assert_eq!(found, expected);
         assert_eq!(fake.token(), "Bearer t0ken");
+    }
+
+    #[tokio::test]
+    async fn a_structured_result_list_keeps_sources_and_titles() {
+        let listed = json!([
+            {"url": "https://example.com/a", "id": 41, "title": "A", "body": "one"},
+            {"id": 42, "body": "two"},
+        ]);
+        let fake = McpFake::new("find", schema(), move |_| {
+            json!({
+                "structuredContent": {"result": listed},
+                "content": listed.as_array().unwrap().iter().map(|entry| {
+                    json!({"type": "text", "text": entry.to_string()})
+                }).collect::<Vec<_>>()
+            })
+        });
+        let source = source(&serve_mcp_fake(fake).await);
+        let found = source
+            .retrieve(&Query {
+                limit: 4,
+                ..query()
+            })
+            .await
+            .unwrap();
+        let found: Vec<_> = found
+            .iter()
+            .map(|p| (p.source.as_str(), p.title.as_deref(), p.text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("https://example.com/a", Some("A"), "one"),
+                ("42", None, "two")
+            ]
+        );
+    }
+
+    #[test]
+    fn result_wrappers_still_require_a_list_of_objects() {
+        let call = source("").call;
+        for wrapped in [json!("text"), json!([1, 2]), json!([{"body": "one"}, 2])] {
+            let text = json!({"result": wrapped}).to_string();
+            let response = serde_json::from_value(json!({
+                "structuredContent": {"result": wrapped},
+                "content": [{"type": "text", "text": text}]
+            }))
+            .unwrap();
+            let found = passages(&response, &call);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].source, "docs/find");
+            assert_eq!(found[0].text, text);
+        }
+    }
+
+    #[test]
+    fn an_unusable_structured_list_falls_back_to_content() {
+        let call = source("").call;
+        let listed = json!({"result": [{"id": 42, "answer": "one"}, {"body": " "}]});
+        let text = listed.to_string();
+        let response = serde_json::from_value(json!({
+            "structuredContent": listed,
+            "content": [
+                {"type": "text", "text": "fallback"},
+                {"type": "text", "text": text},
+            ],
+        }))
+        .unwrap();
+
+        let found = passages(&response, &call);
+        let found: Vec<_> = found
+            .iter()
+            .map(|p| (p.source.as_str(), p.text.as_str()))
+            .collect();
+        assert_eq!(found, [("docs/find", "fallback"), ("docs/find", &text)]);
     }
 
     #[test]
