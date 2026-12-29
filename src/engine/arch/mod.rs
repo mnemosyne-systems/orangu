@@ -3893,6 +3893,10 @@ pub fn run_layers_resident<'a>(
     let n_tokens = tokens.len();
     let n_embd = x.len() / n_tokens.max(1);
     let kv_dim = n_head_kv * head_dim;
+    cache.discard_pending_rows();
+    if !vulkan.prepare_kv_for_host_append(&mut cache.layers[layers.clone()]) {
+        return Ok(None);
+    }
     // The chunk's stage for every layer's K/V rows; declined when the
     // chain must wait per layer (`ORANGU_PREFILL_KV_WAIT`) or the rows do
     // not fit one buffer.
@@ -3902,7 +3906,6 @@ pub fn run_layers_resident<'a>(
     else {
         return Ok(None);
     };
-    cache.discard_pending_rows();
     // The two buffers the residual alternates between; whole tiles past
     // `n_tokens`, since a striped chain writes its padded tail.
     let device_rows = crate::engine::backend::vulkan::prefill_rows_capacity(n_tokens);
@@ -4090,6 +4093,12 @@ pub fn run_layers_resident_batch<'a>(
     );
     let q_dim = n_head * head_dim;
     let kv_dim = n_head_kv * head_dim;
+    for row in &mut rows[n_dec..] {
+        row.cache.discard_pending_rows();
+        if !vulkan.prepare_kv_for_host_append(&mut row.cache.layers[layers.clone()]) {
+            return Ok(None);
+        }
+    }
     // A stage per verifying row for its K/V rows, as its solo verify has.
     let mut stages = Vec::with_capacity(rows.len() - n_dec);
     for &w in &widths[n_dec..] {
@@ -4103,9 +4112,6 @@ pub fn run_layers_resident_batch<'a>(
     }
     let mut pending_kv: Vec<Vec<(usize, Vec<crate::engine::backend::vulkan::PendingKvRows>)>> =
         (n_dec..rows.len()).map(|_| Vec::new()).collect();
-    for row in &mut rows[n_dec..] {
-        row.cache.discard_pending_rows();
-    }
     let first = layers.start;
     let device_rows = crate::engine::backend::vulkan::prefill_rows_capacity(n_rows);
     let mut bufs: [wgpu::Buffer; 2] =
@@ -4773,11 +4779,9 @@ pub trait ModelForward: Send + Sync {
         anyhow::bail!("this architecture has no multi-token-prediction state to export")
     }
 
-    /// Whether a multi-token verify on a device runs its layers on the host,
-    /// over the cache's host rows: a row a fused decode step left on the
-    /// device alone has to come home before it, and a cache whose rows
-    /// cannot (a device ring that wrote over them, a compact storage) is not
-    /// verified over.
+    /// Whether a multi-token verify needs complete host rows, either to
+    /// read them or append to them. A device-only prefix that cannot be
+    /// fetched is ineligible for such a verify.
     fn verify_reads_host_rows(&self) -> bool {
         false
     }

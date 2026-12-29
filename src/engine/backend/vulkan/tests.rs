@@ -18512,8 +18512,8 @@ fn q6k_layout_filled_in_pieces_matches_the_whole_tensor_layout() {
 }
 
 /// A paged layer whose decode steps wrote rows to the pool's device pages
-/// alone brings them home in position order, through the block table: the
-/// host then holds every position, and the next push lands behind them.
+/// alone brings them home in position order, through the block table, before
+/// a resident verify fills its next row.
 #[test]
 fn a_paged_layer_brings_its_device_only_rows_home() {
     use crate::engine::backend::vulkan_shaders::KvStorage;
@@ -18587,10 +18587,23 @@ fn a_paged_layer_brings_its_device_only_rows_home() {
     }
     assert!(layer.has_device_only_rows());
 
-    assert!(vulkan.fetch_layer_kv_rows(layer), "the rows come home");
+    assert!(
+        vulkan.prepare_kv_for_host_append(&mut cache.layers),
+        "the rows come home before verify appends"
+    );
+    let layer = &mut cache.layers[0];
     assert!(!layer.has_device_only_rows());
     let (last_k, last_v) = &rows[total];
-    layer.push(last_k, last_v);
+    layer.advance_gpu_written(1);
+    assert!(layer.has_device_only_rows());
+    assert!(!layer.has_unstaged_device_rows());
+    assert!(
+        vulkan.prepare_kv_for_host_append(&mut cache.layers),
+        "an already staged row does not force another readback"
+    );
+    let layer = &mut cache.layers[0];
+    layer.fill_gpu_written(last_k, last_v);
+    assert!(!layer.has_device_only_rows());
     let tolerance = if matches!(storage, KvStorage::F32) {
         0.0
     } else {

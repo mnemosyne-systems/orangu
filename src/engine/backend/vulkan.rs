@@ -21827,6 +21827,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         layer.fetch_device_rows(&self.device, &self.queue)
     }
 
+    /// Restore decode rows before a resident pass stages new host rows.
+    /// Prefill rows with a readback already scheduled keep their usual wait.
+    pub(crate) fn prepare_kv_for_host_append(
+        &self,
+        layers: &mut [crate::engine::kv_cache::LayerCache],
+    ) -> bool {
+        layers
+            .iter_mut()
+            .filter(|layer| layer.has_unstaged_device_rows())
+            .all(|layer| self.fetch_layer_kv_rows(layer))
+    }
+
     /// Brings home the rows only `cache`'s device mirrors hold — see
     /// [`crate::engine::kv_cache::LayerCache::fetch_device_rows`].
     pub fn fetch_kv_rows(&self, cache: &mut crate::engine::kv_cache::KvCache) -> bool {

@@ -1863,26 +1863,9 @@ impl LayerCache {
     /// inside the same encoder that computed them, at byte offset
     /// `self.len * kv_dim * 4` — see `VulkanBackend::fused_attention`)
     /// instead of going through `push` + `sync_gpu`'s CPU round trip.
-    /// Just advances the position counters; the CPU-side `k`/`v` vecs at
-    /// this position are **not** populated (left at their zeroed
-    /// default).
-    ///
-    /// That's safe *today* only because nothing ever reads them back:
-    /// this module's own doc comment already establishes "no
-    /// cross-sequence sharing (no prompt-prefix reuse)," so a cache's
-    /// lifetime is strictly one prefill (CPU-computed, uses `push`) then
-    /// decode-only pushes — never prefill again after decode has started
-    /// (confirmed against `engine::generate::run`, which creates a fresh
-    /// `KvCache` per request and never reuses one across requests) — and
-    /// `sync_gpu`'s `gpu.synced_len < self.len` check means it will never
-    /// try to re-upload (and so never exposes the zeroed gap) once this
-    /// advances `synced_len` to match. **If prompt-prefix reuse (slot
-    /// save/restore) is ever built, this becomes unsafe** — a resumed
-    /// cache could need this position's real data for a later multi-token
-    /// prefill's CPU attention path, which
-    /// would silently read zeros instead. Whoever builds that should
-    /// either make this always mirror to CPU too, or make prompt-prefix
-    /// continuation itself GPU-resident.
+    /// Just advances the position counters and leaves the host vectors
+    /// unchanged. A pass that reads or appends host rows must first bring
+    /// these positions home with [`Self::fetch_device_rows`].
     #[allow(dead_code)]
     pub fn advance_gpu_only(&mut self) {
         assert!(
@@ -2971,6 +2954,11 @@ impl LayerCache {
     /// device that wrote them while this is true.
     pub fn has_device_only_rows(&self) -> bool {
         self.len > self.host_len()
+    }
+
+    /// Rows left on the device without a prefill readback to fill them.
+    pub(crate) fn has_unstaged_device_rows(&self) -> bool {
+        self.len - self.pending_rows > self.host_len()
     }
 
     /// The first `n_rows` rows derived from this layer's keys, each `width`
