@@ -181,7 +181,7 @@ pub struct ClientAppConfiguration {
     /// `[orangu].ssh`: whether `use_ssh` is offered, and who approves hosts.
     pub ssh: SshMode,
     pub shell: ShellConfig,
-    /// `[orangu].diagnostics`, `diagnostics_command`, `diagnostics_timeout`.
+    /// Post-edit compiler checks and language server diagnostics.
     pub diagnostics: crate::diagnostics::DiagnosticsConfig,
     /// `[orangu].knowledge`: knowledge bundles to read besides the ones in
     /// `~/.orangu/knowledge/` and `<workspace>/.orangu/knowledge/`; a
@@ -636,6 +636,17 @@ pub fn load_client_configuration(path: &Path) -> Result<ClientAppConfiguration> 
             .get("diagnostics_command")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
+        lsp_enabled: client
+            .get("diagnostics_lsp")
+            .is_none_or(|value| parse_feedback_bool(value)),
+        lsp_servers: client
+            .iter()
+            .filter_map(|(key, value)| {
+                let extension = key.strip_prefix("diagnostics_lsp_")?;
+                let program = value.trim();
+                (!program.is_empty()).then(|| (extension.to_owned(), program.to_owned()))
+            })
+            .collect(),
         timeout_seconds: parse_client_field(
             &client,
             "diagnostics_timeout",
@@ -1486,6 +1497,16 @@ pub fn load_agents_instructions(workspace: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn loads_language_server_diagnostics_settings() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "[orangu]\ndiagnostics_lsp = off\ndiagnostics_lsp_go = custom-gopls\ndiagnostics_lsp_py = off\n\n[test]\nendpoint = http://localhost:8100/v1\nmodel = test-model").unwrap();
+        let config = load_client_configuration(file.path()).unwrap().diagnostics;
+        assert!(!config.lsp_enabled);
+        assert_eq!(config.lsp_servers["go"], "custom-gopls");
+        assert_eq!(config.lsp_servers["py"], "off");
+    }
 
     #[test]
     fn loads_ini_style_profiles() {
