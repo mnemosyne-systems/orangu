@@ -119,11 +119,10 @@ pub fn activation_budget_set() -> bool {
 }
 
 /// Where [`cache_limit`] starts before any step has said what the machine
-/// has to spare: a quarter of what it had free at startup, which leaves
-/// room for everything else a step takes.
+/// has to spare: nothing, so the first step recomputes every block and its
+/// low point measures what a step takes without them.
 fn first_limit() -> usize {
-    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| orangu::hardware::detect_cpu().available_memory_bytes as usize / 4)
+    0
 }
 
 /// Memory the machine keeps free while training: block intermediates are
@@ -226,6 +225,7 @@ impl Available {
         if low == usize::MAX {
             return false;
         }
+        LAST_LOW.store(low, Relaxed);
         let limit = self.limit(budget, first);
         let next = if low < reserve {
             peak.min(limit).saturating_sub(reserve - low)
@@ -237,15 +237,27 @@ impl Available {
     }
 }
 
+/// The least the machine had available during the last step that ended,
+/// `usize::MAX` before one has.
+static LAST_LOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// See [`LAST_LOW`].
+pub fn last_low() -> Option<usize> {
+    match LAST_LOW.load(std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => None,
+        low => Some(low),
+    }
+}
+
 /// Starts sampling what the machine has available, on a thread of its own,
 /// so a step's low point is seen wherever it falls.
-fn sample_memory() {
+pub fn sample_memory() {
     static SAMPLER: std::sync::Once = std::sync::Once::new();
     SAMPLER.call_once(|| {
         let _ = std::thread::Builder::new().name("memory".into()).spawn(|| {
             while let Some(now) = crate::train::available_memory() {
                 let now = now as usize;
-                AVAILABLE.sample(now);
+                AVAILABLE.sample(now + crate::aligned::pooled());
                 // Below the reserve, freed buffers go back to the machine at
                 // once, so a smaller cache shows up as free memory.
                 crate::aligned::keep_freed(now >= memory_reserve());
@@ -283,8 +295,7 @@ pub fn room_for(bytes: usize) -> bool {
     room
 }
 
-/// The limit on intermediates kept at once: from a quarter of what was free
-/// at startup, raised after each step by half of what it left over the
+/// The limit on intermediates kept at once: none in the first step, raised after each step by half of what it left over the
 /// reserve and lowered after one that went below it; never past
 /// [`activation_budget`].
 pub fn cache_limit() -> usize {

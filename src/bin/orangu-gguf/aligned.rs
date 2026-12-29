@@ -386,7 +386,6 @@ mod map {
             drop(pooled);
         }
 
-        #[cfg(test)]
         pub fn held(&self) -> usize {
             self.free.lock().unwrap_or_else(|e| e.into_inner()).1
         }
@@ -581,6 +580,16 @@ impl Aligned {
         out.copy_from_slice(values);
         out
     }
+}
+
+/// Bytes of freed buffers kept for reuse: memory the process holds but
+/// takes back at once.
+pub fn pooled() -> usize {
+    #[cfg(unix)]
+    let mapped = map::FREE.held();
+    #[cfg(not(unix))]
+    let mapped = 0;
+    mapped + POOLED.load(Relaxed)
 }
 
 /// Gives the memory of freed buffers kept for reuse back to the machine.

@@ -359,6 +359,11 @@ impl Status {
             let left = self.target.saturating_sub(self.total) as f64;
             out += &format!("  eta {}", format_duration(left / overall));
         }
+        // A run the system stops for want of memory says nothing more: the
+        // last line says how close it was.
+        if let Some(free) = available_memory() {
+            out += &format!("  available {}", gib(free as usize));
+        }
         out
     }
 }
@@ -417,24 +422,37 @@ impl Drop for Reporter {
     }
 }
 
-/// How many of a batch's sequences run at once: as many as the memory
-/// available holds a gradient buffer for, past the first, with a quarter
-/// again for each one's activations. Half of what is free is spent, and
-/// all of the batch where the free memory cannot be read.
-fn sequences_at_once(batch: usize, parameters: usize) -> usize {
-    // `ORANGU_GGUF_SEQUENCES` names the count; 0 or unset sizes it here.
-    if let Some(n) = std::env::var("ORANGU_GGUF_SEQUENCES")
+fn gib(bytes: usize) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// How many of a batch's sequences run at once, as `ORANGU_GGUF_SEQUENCES`
+/// names it; `None` when it is unset or 0, and the count is measured
+/// ([`sequences_measured`]).
+fn sequences_named(batch: usize) -> Option<usize> {
+    std::env::var("ORANGU_GGUF_SEQUENCES")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
-    {
-        return n.min(batch.max(1));
-    }
-    let per = parameters as u64 * 4 * 5 / 4;
-    match available_memory() {
-        Some(free) => (1 + (free / 2 / per.max(1)) as usize).clamp(1, batch.max(1)),
-        None => batch.max(1),
-    }
+        .map(|n| n.min(batch.max(1)))
+}
+
+/// How many of a batch's sequences run at once after a first step that ran
+/// one: `before` was available as it started and `low` the least during
+/// it, so each sequence takes `before - low`, and `extra` more where it
+/// needs a gradient buffer of its own. Half of what the step left over
+/// `reserve` is spent on more sequences; the cache of intermediates grows
+/// into the other half.
+fn sequences_measured(
+    batch: usize,
+    before: usize,
+    low: usize,
+    reserve: usize,
+    extra: usize,
+) -> usize {
+    let per = before.saturating_sub(low) + extra;
+    let room = low.saturating_sub(reserve) / 2;
+    (1 + room / per.max(1)).clamp(1, batch.max(1))
 }
 
 /// One step's gradient into `grads`, which is zero on the way in: each of
@@ -847,7 +865,9 @@ pub fn run<N: Network>(
 
     let len = model.gradient_len();
     let mut grads = Aligned::state(len, Aligned::resident)?;
-    let at_once = sequences_at_once(options.batch, len);
+    let named = sequences_named(options.batch);
+    // Unnamed, the first step runs one sequence and measures it.
+    let mut at_once = named.unwrap_or(1);
     // A model folded a block at a time gives every sequence a buffer that
     // holds only its blocks not yet added, so it is not made resident.
     // Otherwise one for each sequence that runs beside the first; always
@@ -869,6 +889,7 @@ pub fn run<N: Network>(
             options.batch
         );
     }
+    crate::model::sample_memory();
     let started = Instant::now();
     let status = Arc::new(Mutex::new(Status {
         done: start_step,
@@ -936,6 +957,7 @@ pub fn run<N: Network>(
         let windows: Vec<Vec<u32>> = (0..options.batch)
             .map(|_| order.next(tokens, need))
             .collect();
+        let before = available_memory().map(|a| a as usize + crate::aligned::pooled());
         // A checkpoint the last step asked for is written while this one
         // computes its gradient, which only reads the weights; the update
         // below waits for it.
@@ -1031,9 +1053,46 @@ pub fn run<N: Network>(
         let done = step + 1;
         stages::phase(&format!("step {done} done, loss {loss:.4}"));
         let short = crate::model::step_ended();
+        if named.is_none()
+            && step == start_step
+            && let (Some(before), Some(low)) = (before, crate::model::last_low())
+        {
+            let extra = if by_block { 0 } else { len * 4 };
+            let wider = sequences_measured(
+                options.batch,
+                before,
+                low,
+                crate::model::memory_reserve(),
+                extra,
+            );
+            println!(
+                "step {done}: a sequence took {}, the least available was {} over a reserve of {}",
+                gib(before.saturating_sub(low)),
+                gib(low),
+                gib(crate::model::memory_reserve())
+            );
+            if wider > at_once {
+                let make = if by_block {
+                    Aligned::zeros
+                } else {
+                    Aligned::resident
+                };
+                let want = if by_block { wider } else { wider - 1 };
+                while spare.len() < want {
+                    spare.push(make(len));
+                }
+                at_once = wider;
+            }
+            println!(
+                "{at_once} of the batch's {} sequences run at once",
+                options.batch
+            );
+        }
         if short || crate::model::refused_since() > 0 {
             eprintln!(
-                "orangu-gguf: step {done}: activations kept up to {} MiB to leave {} MiB of memory free",
+                "orangu-gguf: step {done}: the least available was {}; activations kept up to {} MiB \
+                 to leave {} MiB of memory free",
+                crate::model::last_low().map_or_else(|| "unknown".into(), gib),
                 crate::model::cache_limit() >> 20,
                 crate::model::memory_reserve() >> 20
             );
@@ -1515,6 +1574,21 @@ mod tests {
 
     /// A step's gradient and losses are the same, to the bit, whether its
     /// sequences run one at a time or several at once.
+    #[test]
+    fn sequences_are_sized_from_the_first_steps_low_point() {
+        const GIB: usize = 1 << 30;
+        // 8 GiB a sequence; 10 left over a 4 GiB reserve, half of it spent.
+        assert_eq!(sequences_measured(32, 20 * GIB, 12 * GIB, 4 * GIB, 0), 1);
+        // 1 GiB a sequence and 2 of gradient: 3 each into 8 of room.
+        assert_eq!(
+            sequences_measured(32, 21 * GIB, 20 * GIB, 4 * GIB, 2 * GIB),
+            3
+        );
+        // Below the reserve, one; never past the batch.
+        assert_eq!(sequences_measured(32, 10 * GIB, 2 * GIB, 4 * GIB, 0), 1);
+        assert_eq!(sequences_measured(2, 50 * GIB, 49 * GIB, 4 * GIB, 0), 2);
+    }
+
     #[test]
     fn a_step_is_the_same_however_many_sequences_run_at_once() {
         let model = crate::model4::Model::new(crate::model4::tests::tiny(), 3);

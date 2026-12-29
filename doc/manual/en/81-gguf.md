@@ -174,10 +174,13 @@ intermediates while the cache has room for them; for the other blocks the
 backward pass re-runs `layer_forward` on the input. Both give the same
 gradients bit for bit, so how much is kept decides only the speed.
 
-The room follows the machine. It starts at a quarter of the memory free at
-the start, and after each step moves by the step's lowest point of free
-memory: it grows by half of what was left above the reserve, or shrinks by
-what was missing. A step that went below the reserve, or kept fewer blocks
+The room follows the machine. The first step keeps nothing and runs one of
+the batch's sequences at a time, so its lowest point of free memory measures
+what a sequence takes. More sequences then run at once on half of what that
+step left above the reserve, and the cache grows into the other half. After
+each step the cache moves by the step's lowest point of free memory: it
+grows by half of what was left above the reserve, or shrinks by what was
+missing. A step that went below the reserve, or kept fewer blocks
 to stay above it, prints an `activations kept up to` line. When free memory
 falls below half the reserve inside a step, the backward drops every
 intermediate it still holds and recomputes them.
@@ -497,8 +500,8 @@ the accelerators the machine has:
 | `ORANGU_GGUF_CARD_SETS` | Sets of staging buffers the card's products share; a product waits while all are in use. Each set grows to the largest product it has carried. The default is 2. |
 | `ORANGU_GGUF_NPU_MIN_MFLOP` | Smallest product offered to the NPU, in MFLOP. |
 | `ORANGU_NPU_WEIGHTS_GB` | NPU memory for product buffers, in GiB. |
-| `ORANGU_GGUF_SEQUENCES` | How many of a batch's sequences run at once, each with a gradient buffer of its own; `0` sizes it from the memory available. |
-| `ORANGU_GGUF_CACHE_MIB` | The most memory for block intermediates kept from the forward pass for the backward, in MiB, shared by the sequences that run at once; blocks past it are recomputed. `0` recomputes every block. By default there is no ceiling: the cache starts at a quarter of the memory free at the start and follows what each step leaves above `ORANGU_GGUF_RESERVE_MIB`. |
+| `ORANGU_GGUF_SEQUENCES` | How many of a batch's sequences run at once, each with a gradient buffer of its own; `0` runs one in the first step and sizes it from what that step left above `ORANGU_GGUF_RESERVE_MIB`. |
+| `ORANGU_GGUF_CACHE_MIB` | The most memory for block intermediates kept from the forward pass for the backward, in MiB, shared by the sequences that run at once; blocks past it are recomputed. `0` recomputes every block. By default there is no ceiling: the cache is empty in the first step and follows what each step leaves above `ORANGU_GGUF_RESERVE_MIB`. |
 | `ORANGU_GGUF_RESERVE_MIB` | Memory left free for the rest of the machine, in MiB. A block's intermediates are kept only while the memory available stays above it after them; after each step the cache grows by half of what the step left above it, or shrinks by what it fell short. Below half of it within a step, the intermediates still held are dropped and recomputed. The default is an eighth of the machine's memory, and at least 4096. |
 | `ORANGU_GGUF_MAPPED_POOL_MIB` | Freed buffers of 2 MiB and more kept for reuse by any thread, in MiB. The default is half the machine's memory; while free memory is below `ORANGU_GGUF_RESERVE_MIB` the pool is emptied and keeps nothing. |
 | `ORANGU_GGUF_PREFAULT_BLOCKS` | How many blocks ahead of a sequence's backward pass its gradient memory is made ready, on a thread of its own; `0` leaves that to the backward pass. The default is 2. |

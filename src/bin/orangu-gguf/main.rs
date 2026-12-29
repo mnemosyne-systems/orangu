@@ -1708,14 +1708,14 @@ fn train_and_write(run: &Run, cfg: Config) -> Result<u64> {
             println!("activations recomputed (ORANGU_GGUF_CACHE_MIB=0)");
         } else if model::activation_budget_set() {
             println!(
-                "activations cached up to {}, from {}, leaving {reserve} free",
-                bytes(budget as u64),
-                bytes(model::cache_limit() as u64)
+                "activations recomputed in the first step, then cached up to {} as the memory it \
+                 left allows, leaving {reserve} free",
+                bytes(budget as u64)
             );
         } else {
             println!(
-                "activations cached as memory allows, from {}, leaving {reserve} free",
-                bytes(model::cache_limit() as u64)
+                "activations recomputed in the first step, then cached as the memory it left \
+                 allows, leaving {reserve} free"
             );
         }
         println!();
