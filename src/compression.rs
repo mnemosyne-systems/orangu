@@ -58,74 +58,73 @@ pub fn compress_shell_output_with_stats(
     // all reach the same pattern checks as their bare form.
     let normalised = strip_command_prefix(command);
 
-    let (compressed, pattern) =
-        if normalised.contains("cargo build") || normalised.contains("cargo check") {
-            (
-                compress_cargo_build(output),
-                Some("cargo_build".to_string()),
-            )
-        } else if normalised.starts_with("make ")
-            || normalised == "make"
-            || normalised.starts_with("cmake ")
-            || normalised.starts_with("ninja ")
-            || normalised == "ninja"
-            || normalised.starts_with("gcc ")
-            || normalised.starts_with("g++ ")
-            || normalised.starts_with("clang ")
-            || normalised.starts_with("clang++ ")
-        {
-            (
-                compress_c_cpp_build(output),
-                Some("c_cpp_build".to_string()),
-            )
-        } else if normalised.contains("cargo test") {
-            (compress_cargo_test(output), Some("cargo_test".to_string()))
-        } else if normalised.contains("pytest") || normalised.contains("python -m unittest") {
-            (compress_pytest(output), Some("pytest".to_string()))
-        } else if normalised.contains("npm test")
-            || normalised.contains("jest")
-            || normalised.contains("yarn test")
-        {
-            (compress_node_test(output), Some("node_test".to_string()))
-        } else if normalised.contains("mvn test")
-            || normalised.contains("mvnw test")
-            || normalised.contains("gradle test")
-            || normalised.contains("gradlew test")
-        {
-            (compress_java_test(output), Some("java_test".to_string()))
-        } else if normalised.starts_with("git log") {
-            (compress_git_log(output), Some("git_log".to_string()))
-        } else if normalised.starts_with("git diff") || normalised.starts_with("git show") {
-            (
-                compress_git_diff(output, diff_file_cap),
-                Some("git_diff".to_string()),
-            )
-        } else if normalised.starts_with("ls")
-            || normalised.starts_with("find .")
-            || normalised.starts_with("find /")
-        {
-            (compress_ls_output(output), Some("ls_find".to_string()))
-        } else if normalised.contains("rg ")
-            || normalised.contains("grep ")
-            || normalised.contains("git grep ")
-        {
-            (compress_search_output(output), Some("search".to_string()))
-        } else if normalised.contains("npm install")
-            || normalised.contains("npm i")
-            || normalised.contains("yarn install")
-            || normalised.contains("yarn add")
-            || normalised.contains("pip install")
-            || normalised.contains("pip3 install")
-        {
-            (
-                compress_package_install(output),
-                Some("package_install".to_string()),
-            )
-        } else if original_lines > 300 {
-            (compress_generic(output), Some("generic".to_string()))
-        } else {
-            (output.to_string(), None)
-        };
+    let (compressed, pattern) = if has_cargo_subcommand(normalised, &["build", "check"]) {
+        (
+            compress_cargo_build(output),
+            Some("cargo_build".to_string()),
+        )
+    } else if normalised.starts_with("make ")
+        || normalised == "make"
+        || normalised.starts_with("cmake ")
+        || normalised.starts_with("ninja ")
+        || normalised == "ninja"
+        || normalised.starts_with("gcc ")
+        || normalised.starts_with("g++ ")
+        || normalised.starts_with("clang ")
+        || normalised.starts_with("clang++ ")
+    {
+        (
+            compress_c_cpp_build(output),
+            Some("c_cpp_build".to_string()),
+        )
+    } else if has_cargo_subcommand(normalised, &["test"]) {
+        (compress_cargo_test(output), Some("cargo_test".to_string()))
+    } else if normalised.contains("pytest") || normalised.contains("python -m unittest") {
+        (compress_pytest(output), Some("pytest".to_string()))
+    } else if normalised.contains("npm test")
+        || normalised.contains("jest")
+        || normalised.contains("yarn test")
+    {
+        (compress_node_test(output), Some("node_test".to_string()))
+    } else if normalised.contains("mvn test")
+        || normalised.contains("mvnw test")
+        || normalised.contains("gradle test")
+        || normalised.contains("gradlew test")
+    {
+        (compress_java_test(output), Some("java_test".to_string()))
+    } else if normalised.starts_with("git log") {
+        (compress_git_log(output), Some("git_log".to_string()))
+    } else if normalised.starts_with("git diff") || normalised.starts_with("git show") {
+        (
+            compress_git_diff(output, diff_file_cap),
+            Some("git_diff".to_string()),
+        )
+    } else if normalised.starts_with("ls")
+        || normalised.starts_with("find .")
+        || normalised.starts_with("find /")
+    {
+        (compress_ls_output(output), Some("ls_find".to_string()))
+    } else if normalised.contains("rg ")
+        || normalised.contains("grep ")
+        || normalised.contains("git grep ")
+    {
+        (compress_search_output(output), Some("search".to_string()))
+    } else if normalised.contains("npm install")
+        || normalised.contains("npm i")
+        || normalised.contains("yarn install")
+        || normalised.contains("yarn add")
+        || normalised.contains("pip install")
+        || normalised.contains("pip3 install")
+    {
+        (
+            compress_package_install(output),
+            Some("package_install".to_string()),
+        )
+    } else if original_lines > 300 {
+        (compress_generic(output), Some("generic".to_string()))
+    } else {
+        (output.to_string(), None)
+    };
 
     let compressed_lines = compressed.lines().count();
 
@@ -184,6 +183,29 @@ pub fn strip_command_prefix(command: &str) -> &str {
     }
 
     s
+}
+
+/// Returns `true` if `command` invokes `cargo <subcommand>` or
+/// `cargo +<toolchain> <subcommand>` for any name in `subcommands`.
+fn has_cargo_subcommand(command: &str, subcommands: &[&str]) -> bool {
+    let mut tokens = command.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "cargo" {
+            let Some(mut next) = tokens.next() else {
+                return false;
+            };
+            if next.starts_with('+') {
+                let Some(after_toolchain) = tokens.next() else {
+                    return false;
+                };
+                next = after_toolchain;
+            }
+            if subcommands.contains(&next) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// If `s` starts with a shell `KEY=value` assignment, return the remainder
@@ -1227,6 +1249,37 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n
         let output = "running 1 test\ntest t ... ok\ntest result: ok.\n";
         let (_, stats) = compress_shell_output_with_stats("time, cargo test --release", output, 20);
         assert_eq!(stats.pattern_matched.as_deref(), Some("cargo_test"));
+    }
+
+    #[test]
+    fn dispatch_cargo_toolchain_selector() {
+        let build_output = "Compiling foo v0.1.0\nFinished dev target(s) in 1.0s\n";
+        for cmd in [
+            "cargo +nightly build",
+            "cargo +stable check --all-targets",
+            "CARGO_TERM_COLOR=always cargo +1.85 build",
+        ] {
+            let (_, stats) = compress_shell_output_with_stats(cmd, build_output, 20);
+            assert_eq!(
+                stats.pattern_matched.as_deref(),
+                Some("cargo_build"),
+                "expected cargo_build for {cmd}"
+            );
+        }
+
+        let test_output = "running 1 test\ntest t ... ok\ntest result: ok.\n";
+        for cmd in [
+            "cargo +nightly test",
+            "cargo +stable test --lib",
+            "time cargo +nightly test --release",
+        ] {
+            let (_, stats) = compress_shell_output_with_stats(cmd, test_output, 20);
+            assert_eq!(
+                stats.pattern_matched.as_deref(),
+                Some("cargo_test"),
+                "expected cargo_test for {cmd}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
