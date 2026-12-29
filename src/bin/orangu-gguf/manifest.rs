@@ -415,6 +415,23 @@ pub struct Manifest {
     pub excluded: Vec<Repository>,
 }
 
+/// Explicit settings for a new wizard manifest, sharing the parser's defaults.
+pub fn wizard_defaults() -> serde_json::Value {
+    serde_json::json!({
+        "mtp": default_mtp(), "vocab_size": default_vocab_size(),
+        "sequence_length": default_sequence_length(), "batch": default_batch(),
+        "epochs": default_epochs(), "seed": default_seed(),
+        "log_every": default_log_every(), "eval_every": default_eval_every(),
+        "checkpoint_every": default_checkpoint_every(), "jobs": default_jobs(),
+        "max_file_size": default_max_file_size(), "tokenizer_sample": default_tokenizer_sample(),
+        "near_duplicates": default_near_duplicates(), "exclude": [],
+        "resume": false, "export_only": false, "offline": false, "rebuild": false,
+        "allow_any_license": false,
+        "state": match Place::default() { Place::Memory => "memory", Place::Disk => "disk" },
+        "moments": match Moments::default() { Moments::F32 => "f32", Moments::Bf16 => "bf16", Moments::Byte => "8bit" },
+    })
+}
+
 impl Manifest {
     /// Reads and validates a manifest.
     pub fn load(path: &Path) -> Result<Self> {

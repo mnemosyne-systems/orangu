@@ -29,7 +29,7 @@ use serde::Deserialize;
 const ROW_BLOCK: usize = 256;
 
 /// The most experts a block may have.
-const MOST_EXPERTS: usize = 512;
+pub(super) const MOST_EXPERTS: usize = 512;
 
 /// The parts of a mixture that differ from the training size's own.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
