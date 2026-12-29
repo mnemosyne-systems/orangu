@@ -358,6 +358,8 @@ impl Status {
             let overall = self.total as f64 / elapsed.as_secs_f64();
             let left = self.target.saturating_sub(self.total) as f64;
             out += &format!("  eta {}", format_duration(left / overall));
+        } else {
+            out += "  eta after the first sequence";
         }
         // A run the system stops for want of memory says nothing more: the
         // last line says how close it was.

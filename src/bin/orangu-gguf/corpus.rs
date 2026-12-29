@@ -26,9 +26,12 @@
 //! the classification is reported.
 //!
 //! Cloning is `git clone --depth 1` and nothing else — no dataset library,
-//! no hosting API. A clone that is already on disk is left alone, so a run
-//! interrupted halfway resumes by re-running the same command, and a corpus
-//! can be inspected, edited, or deleted with ordinary tools between runs.
+//! no hosting API. A clone that is already on disk is not cloned again: a
+//! run fetches its branch's newest commit into it and resets to that, so a
+//! run interrupted halfway resumes by re-running the same command and every
+//! run trains on the sources as they stand. A change made to a clone by
+//! hand is reset away; `offline` leaves the clones as they are, and a
+//! corpus can be inspected or deleted with ordinary tools between runs.
 //!
 //! A PDF is a source too, named alone (`url` ending in `.pdf`, local or
 //! remote) or found inside another source: its text is extracted once and
@@ -297,10 +300,10 @@ pub fn home(repo: &Repository, dir: &Path) -> PathBuf {
     }
 }
 
-/// `git clone --depth 1`, or nothing if the clone is already there.
+/// `git clone --depth 1`, or the clone already there brought up to date.
 fn clone(repo: &Repository, dest: &Path) -> Result<(PathBuf, &'static str)> {
     if dest.is_dir() {
-        return Ok((dest.to_path_buf(), "already cloned"));
+        return update(repo, dest);
     }
     let mut cmd = Command::new("git");
     cmd.args(["clone", "--depth", "1", "--quiet"]);
@@ -319,6 +322,52 @@ fn clone(repo: &Repository, dest: &Path) -> Result<(PathBuf, &'static str)> {
         );
     }
     Ok((dest.to_path_buf(), "cloned"))
+}
+
+/// A clone already in `dest` moved to the newest commit of its branch, or
+/// of the remote's default one. It is shallow, so this is a `git fetch
+/// --depth 1` and a reset to what it fetched rather than a `git pull`,
+/// which would have to merge into history the clone does not have. A
+/// fetch that fails leaves the clone as it was and says so: what is there
+/// is still a whole source.
+fn update(repo: &Repository, dest: &Path) -> Result<(PathBuf, &'static str)> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(dest)
+            .args(args)
+            .output()
+            .with_context(|| format!("running git {} in {}", args.join(" "), dest.display()))
+    };
+    let head = |out: std::process::Output| String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let before = head(git(&["rev-parse", "HEAD"])?);
+    let wanted = repo.branch.as_deref().unwrap_or("HEAD");
+    let fetched = git(&["fetch", "--depth", "1", "--quiet", "origin", wanted])?;
+    if !fetched.status.success() {
+        eprintln!(
+            "orangu-gguf: {}: git fetch failed, training on the clone as it is: {}",
+            repo.slug(),
+            String::from_utf8_lossy(&fetched.stderr).trim()
+        );
+        return Ok((dest.to_path_buf(), "already cloned, not updated"));
+    }
+    let reset = git(&["reset", "--hard", "--quiet", "FETCH_HEAD"])?;
+    if !reset.status.success() {
+        bail!(
+            "git reset in {} failed: {}",
+            dest.display(),
+            String::from_utf8_lossy(&reset.stderr).trim()
+        );
+    }
+    let after = head(git(&["rev-parse", "HEAD"])?);
+    Ok((
+        dest.to_path_buf(),
+        if after == before {
+            "up to date"
+        } else {
+            "updated"
+        },
+    ))
 }
 
 /// `url` downloaded to `path` through a `.partial` file, so an interrupted
@@ -795,6 +844,46 @@ pub fn read_document(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clone already there is brought to its remote's newest commit, and
+    /// one already at it is left as it is.
+    #[test]
+    fn a_clone_already_there_is_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        fs::create_dir_all(&origin).unwrap();
+        run(&["init", "--quiet"]);
+        fs::write(origin.join("a.txt"), "one").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", "one"]);
+        let repo = Repository {
+            url: format!("file://{}", origin.display()),
+            license: "MIT".into(),
+            branch: None,
+            weight: 1.0,
+        };
+        let dest = dir.path().join("clone");
+        assert_eq!(clone(&repo, &dest).unwrap().1, "cloned");
+        assert_eq!(clone(&repo, &dest).unwrap().1, "up to date");
+        fs::write(origin.join("a.txt"), "two").unwrap();
+        run(&["commit", "--quiet", "-am", "two"]);
+        assert_eq!(clone(&repo, &dest).unwrap().1, "updated");
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "two");
+    }
 
     /// A pattern without a `/` leaves out a name anywhere, one with a `/` a
     /// path inside the source, and what they leave out is counted.

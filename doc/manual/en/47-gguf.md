@@ -300,7 +300,7 @@ of the corpus.
 | `mixture` | *(by size)* | The share of the training that is `code`, `prose`, `pdf` and `conversations`; see [Weights and the mixture](#weights-and-the-mixture) |
 | `max_file_size` | `1048576` | Largest corpus file read, in bytes |
 | `tokenizer_sample` | `268435456` | Bytes of corpus text the tokenizer is trained on |
-| `offline` | `false` | Use the corpus already in the work directory; clone nothing |
+| `offline` | `false` | Use the corpus already in the work directory; clone and update nothing |
 | `rebuild` | `false` | Retrain the tokenizer and repack, discarding what is there |
 | `allow_any_license` | `false` | Train on sources whose licence is not an OSI-approved one, instead of excluding them |
 
@@ -403,7 +403,7 @@ it is by looking rather than assuming:
 
 | `url` | What happens |
 |:---|:---|
-| `https://…`, `git@…` | `git clone --depth 1` into the work directory |
+| `https://…`, `git@…` | `git clone --depth 1` into the work directory; a later run fetches the newest commit of its branch into that clone and resets to it |
 | a local path containing `.git` | the same clone, which Git makes nearly free by hard-linking |
 | a local directory | **read where it is** — a corpus directory can be tens of gigabytes, and copying it to look at it would be absurd |
 | `*.tar.gz`, `*.tgz`, `*.tar.bz2`, `*.tar`, `*.zip` | unpacked into the work directory, downloading it first if it is remote |
