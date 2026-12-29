@@ -1568,6 +1568,22 @@ gemma 4 checkpoint."
         // Nor K/V positions it counted and never brought home.
         if let Some(cache) = one.as_deref_mut() {
             cache.discard_pending_rows();
+            // Attention can read a shared cache whose donor sits on another
+            // device. Restore each missing prefix on the donor's device before
+            // either fused attention or its host fallback appends rows.
+            for il in layers.clone() {
+                let donor = self.layers[il].kv_donor;
+                let layer = &mut cache.layers[donor];
+                if layer.has_unstaged_device_rows() {
+                    let vulkan = backend
+                        .as_wgpu_on(self.kv_device(il))
+                        .context("Gemma K/V rows have no device backend")?;
+                    anyhow::ensure!(
+                        vulkan.prepare_kv_for_host_append(std::slice::from_mut(layer)),
+                        "cannot restore Gemma K/V rows for cache layer {donor}"
+                    );
+                }
+            }
         }
         // K/V rows the attention chains leave in flight this chunk, per
         // layer cache, in one stage sized for every KV-owning layer's rows —
@@ -1607,6 +1623,11 @@ gemma 4 checkpoint."
                 .as_wgpu()
                 .context("a batched verify needs the device")?;
             for (row, &w) in rows[n_dec..].iter_mut().zip(&widths[n_dec..]) {
+                row.cache.discard_pending_rows();
+                anyhow::ensure!(
+                    vulkan.prepare_kv_for_host_append(&mut row.cache.layers),
+                    "cannot restore Gemma K/V rows for a batched verify"
+                );
                 let bytes: usize = self
                     .layers
                     .iter()
@@ -1620,7 +1641,6 @@ gemma 4 checkpoint."
                         .context("no K/V readback stage for a verifying row")?,
                 );
                 verify_pending.push(Vec::new());
-                row.cache.discard_pending_rows();
             }
         }
 
@@ -3751,6 +3771,12 @@ impl ModelForward for GemmaModel {
         self.decode_batch(&mut rows, &[tokens.len()], tokens, Some(&row_samples))
     }
 
+    fn verify_reads_host_rows(&self) -> bool {
+        // Even device attention mirrors newly verified rows back to the host.
+        // The scheduler must skip drafts when a prefix cannot be restored.
+        true
+    }
+
     fn verifies_rows_on_split_devices(&self) -> bool {
         true
     }
@@ -5032,7 +5058,8 @@ mod real_model_tests {
     /// run on the cores over the holes in the host copy. Its logits match
     /// the same tokens verified on a cache that never left the host. Run
     /// with `ORANGU_TEST_MODEL=/path/to/gemma-4-E2B.gguf cargo test
-    /// --release --bin orangu-server verify_after_device_steps -- --ignored`.
+    /// --lib verify_after_device_steps -- --ignored` to keep debug cache
+    /// assertions enabled.
     #[test]
     #[ignore]
     fn gemma4_verify_after_device_steps_keeps_to_the_device() {
@@ -5050,37 +5077,72 @@ mod real_model_tests {
             .collect();
         let steps = [911u32, 57, 1302];
         let draft = [400u32, 12, 808];
-        let mut stepped = model.new_kv_cache(96);
-        model.forward(&mut stepped, &prompt, 0, 0).expect("prefill");
-        for (k, &t) in steps.iter().enumerate() {
+        let device_prefix = |slot| {
+            let mut cache = model.new_kv_cache(96);
             model
-                .forward(&mut stepped, &[t], prompt.len() + k, 0)
-                .expect("decode step");
-        }
-        assert!(
-            stepped.layers.iter().any(|l| l.has_device_only_rows()),
-            "the decode steps left rows on the device alone"
-        );
+                .forward(&mut cache, &prompt, 0, slot)
+                .expect("prefill");
+            for (k, &t) in steps.iter().enumerate() {
+                model
+                    .forward(&mut cache, &[t], prompt.len() + k, slot)
+                    .expect("decode step");
+            }
+            assert!(
+                cache.layers.iter().any(|l| l.has_unstaged_device_rows()),
+                "the decode steps left rows on the device alone"
+            );
+            cache
+        };
+        let mut stepped = device_prefix(0);
         let pos = prompt.len() + steps.len();
         let got = model
             .forward_verify(&mut stepped, &draft, pos, 0)
             .expect("verify after device steps");
+        assert!(stepped.host_holds_rows(pos + draft.len()));
+
+        let mut batched = device_prefix(1);
+        let mut rows = [crate::engine::arch::DecodeRow {
+            cache: &mut batched,
+            pos,
+            slot: 1,
+        }];
+        let outcomes = model
+            .decode_batch(&mut rows, &[draft.len()], &draft, None)
+            .expect("batched verify after device steps")
+            .expect("the dense Gemma model takes the batched path");
+        assert_eq!(outcomes.len(), draft.len());
+        assert!(batched.host_holds_rows(pos + draft.len()));
+
         let mut host = model.new_kv_cache(96);
         let history: Vec<u32> = prompt.iter().chain(&steps).copied().collect();
         model.forward(&mut host, &history, 0, 0).expect("prefill");
         let want = model
             .forward_verify(&mut host, &draft, pos, 0)
             .expect("verify on the host cache");
-        for (k, (g, w)) in got.iter().zip(&want).enumerate() {
-            let (mut diff2, mut val2) = (0f64, 0f64);
-            for (x, y) in g.iter().zip(w) {
-                diff2 += f64::from((x - y) * (x - y));
-                val2 += f64::from(y * y);
+        let check_rms = |path: &str, logits: &[&[f32]]| {
+            assert_eq!(logits.len(), want.len(), "{path} draft logit count");
+            for (k, (&g, w)) in logits.iter().zip(&want).enumerate() {
+                let (mut diff2, mut val2) = (0f64, 0f64);
+                for (x, y) in g.iter().zip(w) {
+                    diff2 += f64::from((x - y) * (x - y));
+                    val2 += f64::from(y * y);
+                }
+                let rms = (diff2 / val2).sqrt();
+                println!("{path} draft position {k}: rms {rms:.2e}");
+                assert!(rms < 0.25, "{path} draft position {k} rms {rms}");
             }
-            let rms = (diff2 / val2).sqrt();
-            println!("draft position {k}: rms {rms:.2e}");
-            assert!(rms < 0.25, "draft position {k} rms {rms}");
-        }
+        };
+        let solo_logits: Vec<&[f32]> = got.iter().map(Vec::as_slice).collect();
+        let batched_logits: Vec<&[f32]> = outcomes
+            .iter()
+            .enumerate()
+            .map(|(k, outcome)| match outcome {
+                crate::engine::arch::ForwardOutcome::Logits(logits) => logits.as_slice(),
+                _ => panic!("batched draft position {k}: expected logits outcome"),
+            })
+            .collect();
+        check_rms("solo", &solo_logits);
+        check_rms("batched", &batched_logits);
     }
 
     /// A verify sampled on the device picks, row by row, a token its rows'

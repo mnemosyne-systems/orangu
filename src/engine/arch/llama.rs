@@ -2473,7 +2473,7 @@ impl ModelForward for LlamaModel {
     }
 
     fn verify_reads_host_rows(&self) -> bool {
-        self.backend.as_wgpu().is_some() && !self.resident_prefill_serves(2)
+        self.backend.as_wgpu().is_some()
     }
 
     fn forward_decode_batch_verify(
