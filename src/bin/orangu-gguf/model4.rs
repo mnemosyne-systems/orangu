@@ -4273,10 +4273,11 @@ impl Model {
             _ => self.mix(self.layout.head, &x, t).0,
         };
         let head = self.layout.mtp.expect("a model with a head");
-        let c = self.mtp_forward(head, &state, tokens, tokens, false);
+        let c = self.mtp_forward(head, &state, tokens, tokens, false, None);
         let mut logits = Aligned::zeros(t * vocab);
         let out_w = self.tensor(self.layout.output, vocab * h);
-        matmul(&mut logits, &c.collapsed, out_w, t, h, vocab);
+        let (collapsed, _) = self.mix(head.head, &c.out, t);
+        matmul(&mut logits, &collapsed, out_w, t, h, vocab);
         logits.to_vec()
     }
 
@@ -4486,13 +4487,17 @@ impl Model {
         }
         let (collapsed, head_mix) = time(mix, || self.mix(self.layout.head, &x, t));
         let want = grads.is_some();
-        let (logits, ce) = self.output(&collapsed, targets, 1.0, want);
+        let mut grads = grads;
+        // Each head's backward runs with its forward, a chunk of rows at a
+        // time, so no pass holds a head's `[t, vocab]` logits whole.
+        let main = self.head(&collapsed, targets, 1.0, grads.as_deref_mut());
+        let ce = main.ce;
         let head = self.layout.mtp.map(|m| {
             let state = match cfg.arch {
                 Arch::Qwen4Exp => &x,
                 _ => &collapsed,
             };
-            self.mtp_forward(m, state, tokens, targets, want)
+            self.mtp_forward(m, state, tokens, targets, want, grads.as_deref_mut())
         });
         if let Some(c) = &head {
             aux += c.aux;
@@ -4507,7 +4512,7 @@ impl Model {
                 agreed: if want {
                     0.0
                 } else {
-                    agreement(&logits, &c.logits, cfg.vocab)
+                    agreement(&main.top, &c.top)
                 },
             }),
         };
@@ -4522,9 +4527,9 @@ impl Model {
             }
             d
         });
-        let mut d_collapsed = time(Stage::OutputHeadBackward, || {
-            self.output_backward(&collapsed, &logits, grads, t)
-        });
+        let mut d_collapsed = main
+            .dx
+            .expect("a head given a gradient returns its input's");
         let mut dx = Aligned::zeros(t * w);
         if let Some(d) = d_state {
             let into = match cfg.arch {
@@ -4586,55 +4591,90 @@ impl Model {
         loss
     }
 
-    /// The output projection's backward: the gradient of its input `x` from
-    /// that of its logits.
-    fn output_backward(&self, x: &[f32], logits: &[f32], grads: &mut [f32], t: usize) -> Aligned {
-        let (at, h, vocab) = (self.layout.output, self.cfg.hidden, self.cfg.vocab);
-        let mut dx = Aligned::zeros(t * h);
-        let grad = self.weight_grad(grads, at, vocab * h);
-        self.weight(at, vocab * h)
-            .backward(&mut dx, grad, logits, x, t, h, vocab);
-        dx
-    }
-
     /// The output projection over `x` (`[t, hidden]`) and the mean
-    /// cross-entropy of `targets`. The rows come back as the softmax's
-    /// unnormalized terms, or, when `want`, as the gradient of `weight`
-    /// times that mean.
-    fn output(&self, x: &[f32], targets: &[u32], weight: f32, want: bool) -> (Aligned, f32) {
+    /// cross-entropy of `targets`, a chunk of [`head_rows`] rows at a time.
+    /// Given `grads`, each chunk's backward follows its forward: the output
+    /// weight's gradient, `weight` times the mean's, is added into `grads`,
+    /// and the gradient of `x` comes back. Without, each row's largest logit
+    /// does.
+    fn head(&self, x: &[f32], targets: &[u32], weight: f32, grads: Option<&mut [f32]>) -> Head {
         let (t, h, vocab) = (targets.len(), self.cfg.hidden, self.cfg.vocab);
-        let out_w = self.weight(self.layout.output, vocab * h);
-        time(Stage::OutputHead, || {
-            let mut logits = Aligned::to_overwrite(t * vocab);
-            out_w.forward(&mut logits, x, t, h, vocab);
-            // The mean is over the targets that are learned.
-            let ignored = targets.iter().filter(|&&id| id == IGNORED).count();
-            let counted = (t - ignored).max(1);
-            let inv = weight / counted as f32;
-            // Each row's softmax side by side; the losses summed in row order.
-            let losses: Vec<f64> = logits
-                .par_chunks_mut(vocab)
-                .zip(targets.par_iter())
-                .map(|(row, &target)| {
-                    if target == IGNORED {
-                        if want {
-                            row.fill(0.0);
+        let at = self.layout.output;
+        let out_w = self.weight(at, vocab * h);
+        // The mean is over the targets that are learned.
+        let ignored = targets.iter().filter(|&&id| id == IGNORED).count();
+        let counted = (t - ignored).max(1);
+        let inv = weight / counted as f32;
+        let mut grads = grads.map(|g| self.weight_grad(g, at, vocab * h));
+        let mut dx = grads.as_ref().map(|_| Aligned::zeros(t * h));
+        let mut top = Vec::new();
+        let mut losses: Vec<f64> = Vec::with_capacity(t);
+        let rows = head_rows(vocab);
+        let mut logits = Aligned::to_overwrite(rows.min(t) * vocab);
+        for first in (0..t).step_by(rows) {
+            let n = rows.min(t - first);
+            let (x, targets) = (&x[first * h..(first + n) * h], &targets[first..first + n]);
+            let logits = &mut logits[..n * vocab];
+            let want = grads.is_some();
+            time(Stage::OutputHead, || {
+                out_w.forward(logits, x, n, h, vocab);
+                if !want {
+                    let chunk: Vec<u32> = logits
+                        .par_chunks(vocab)
+                        .map(|row| {
+                            row.iter()
+                                .enumerate()
+                                .max_by(|a, b| a.1.total_cmp(b.1))
+                                .map_or(0, |(i, _)| i as u32)
+                        })
+                        .collect();
+                    top.extend(chunk);
+                }
+                // Each row's softmax side by side; the losses summed in row
+                // order once every chunk is in.
+                let chunk: Vec<f64> = logits
+                    .par_chunks_mut(vocab)
+                    .zip(targets.par_iter())
+                    .map(|(row, &target)| {
+                        if target == IGNORED {
+                            if want {
+                                row.fill(0.0);
+                            }
+                            return 0.0;
                         }
-                        return 0.0;
-                    }
-                    let sum = vector::exp_shifted(row);
-                    let loss = ((row[target as usize] / sum).max(f32::MIN_POSITIVE) as f64).ln();
-                    if want {
-                        let scale = V8::splat(inv / sum);
-                        vector::update(row, [], |v, []| v * scale);
-                        row[target as usize] -= inv;
-                    }
-                    loss
-                })
-                .collect();
-            let loss = -losses.iter().sum::<f64>();
-            (logits, (loss / counted as f64) as f32)
-        })
+                        let sum = vector::exp_shifted(row);
+                        let loss =
+                            ((row[target as usize] / sum).max(f32::MIN_POSITIVE) as f64).ln();
+                        if want {
+                            let scale = V8::splat(inv / sum);
+                            vector::update(row, [], |v, []| v * scale);
+                            row[target as usize] -= inv;
+                        }
+                        loss
+                    })
+                    .collect();
+                losses.extend(chunk);
+            });
+            if let (Some(grad), Some(dx)) = (grads.as_deref_mut(), dx.as_mut()) {
+                time(Stage::OutputHeadBackward, || {
+                    out_w.backward(
+                        &mut dx[first * h..(first + n) * h],
+                        grad,
+                        logits,
+                        x,
+                        n,
+                        h,
+                        vocab,
+                    )
+                });
+            }
+        }
+        let loss = -losses.iter().sum::<f64>();
+        Head {
+            ce: (loss / counted as f64) as f32,
+            dx,
+            top,
+        }
     }
 
     /// The multi-token-prediction head over the model's `state` (`[t, hc ·
@@ -4647,6 +4687,7 @@ impl Model {
         tokens: &[u32],
         targets: &[u32],
         keep: bool,
+        grads: Option<&mut [f32]>,
     ) -> MtpCache {
         let cfg = &self.cfg;
         let (t, h, hc, w) = (tokens.len(), cfg.hidden, cfg.hc, cfg.wide());
@@ -4682,7 +4723,7 @@ impl Model {
         let block = if keep { Kept::new(block) } else { None };
         let [mix, _] = cfg.mix_stages();
         let (collapsed, head_mix) = time(mix, || self.mix(o.head, &out, t));
-        let (logits, ce) = self.output(&collapsed, targets, MTP_WEIGHT, keep);
+        let Head { ce, dx, top } = self.head(&collapsed, targets, MTP_WEIGHT, grads);
         MtpCache {
             before,
             embd,
@@ -4693,8 +4734,8 @@ impl Model {
             block,
             out,
             head_mix,
-            collapsed,
-            logits,
+            d_collapsed: dx,
+            top,
             ce,
             aux,
             idx_loss,
@@ -4713,9 +4754,9 @@ impl Model {
     ) -> Aligned {
         let cfg = &self.cfg;
         let (h, hc, w, vocab) = (cfg.hidden, cfg.hc, cfg.wide(), cfg.vocab);
-        let d_collapsed = time(Stage::OutputHeadBackward, || {
-            self.output_backward(&c.collapsed, &c.logits, grads, t)
-        });
+        let d_collapsed = c
+            .d_collapsed
+            .expect("a head given a gradient returns its input's");
         let mut d_out = Aligned::zeros(t * w);
         let [_, mix_backward] = cfg.mix_stages();
         time(mix_backward, || {
@@ -4817,29 +4858,36 @@ struct MtpCache {
     block: Option<Kept>,
     out: Aligned,
     head_mix: MixCache,
-    collapsed: Aligned,
-    /// As [`Model::output`] returns them.
-    logits: Aligned,
+    /// As [`Model::head`] returns them.
+    d_collapsed: Option<Aligned>,
+    top: Vec<u32>,
     ce: f32,
     aux: f32,
     idx_loss: f32,
 }
 
-/// The share of positions at which two sets of `[t, vocab]` rows have the
-/// same largest entry.
-fn agreement(a: &[f32], b: &[f32], vocab: usize) -> f32 {
-    let top = |row: &[f32]| {
-        row.iter()
-            .enumerate()
-            .max_by(|x, y| x.1.total_cmp(y.1))
-            .map(|(i, _)| i)
-    };
-    let same = a
-        .par_chunks(vocab)
-        .zip(b.par_chunks(vocab))
-        .filter(|(a, b)| top(a) == top(b))
-        .count();
-    same as f32 / (a.len() / vocab) as f32
+/// The share of positions at which two heads' largest logits are the same
+/// token.
+fn agreement(a: &[u32], b: &[u32]) -> f32 {
+    let same = a.iter().zip(b).filter(|(a, b)| a == b).count();
+    same as f32 / a.len().max(1) as f32
+}
+
+/// What [`Model::head`] returns: the mean cross-entropy, and the gradient of
+/// the head's input when it was given one, or else each row's largest logit.
+struct Head {
+    ce: f32,
+    dx: Option<Aligned>,
+    top: Vec<u32>,
+}
+
+/// The logits [`Model::head`] makes at once: a pass's largest buffer, and
+/// the largest operand its products give a card.
+const HEAD_LOGIT_BYTES: usize = 64 << 20;
+
+/// Rows of `vocab` logits that fit [`HEAD_LOGIT_BYTES`].
+fn head_rows(vocab: usize) -> usize {
+    (HEAD_LOGIT_BYTES / 4 / vocab.max(1)).max(1)
 }
 
 /// One query's share of the indexer loss: its predicted and target

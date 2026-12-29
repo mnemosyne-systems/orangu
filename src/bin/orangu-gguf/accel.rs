@@ -1332,7 +1332,8 @@ fn for_card(
     if m < CARD_MIN_SIDE || n < CARD_MIN_SIDE || (2 * m * n * p) as u64 / 1_000_000 < min {
         return None;
     }
-    card()
+    // Operands past the card's largest buffer stay on the processor.
+    card().filter(|card| card.holds(m * p + p * n) && card.holds(m * n))
 }
 
 #[cfg(test)]
