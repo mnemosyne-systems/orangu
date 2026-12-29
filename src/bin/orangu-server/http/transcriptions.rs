@@ -90,17 +90,19 @@ pub struct Request {
     pub format: Format,
 }
 
-/// `form` checked against the languages the model hears.
-pub fn check(form: Form, languages: &[String]) -> Result<Request, String> {
+/// `form` checked against the languages the model hears; `detects` is
+/// whether it can do without being told which.
+pub fn check(form: Form, languages: &[String], detects: bool) -> Result<Request, String> {
     let format = Format::parse(form.response_format.as_deref())?;
-    let language = form.language.map(|l| l.to_ascii_lowercase());
-    if let Some(code) = &language
-        && !languages.iter().any(|l| l == code)
-    {
-        return Err(format!(
-            "the speech model does not know the language '{code}'"
-        ));
-    }
+    let language = match form.language {
+        Some(code) => Some(
+            speech::resolve_language(languages, &code)
+                .cloned()
+                .ok_or_else(|| format!("the speech model does not know the language '{code}'"))?,
+        ),
+        None if detects => None,
+        None => return Err(speech::language_needed(languages)),
+    };
     let bytes = form.file.ok_or("the request carries no `file` field")?;
     let audio = speech::wav::decode(&bytes).map_err(|e| format!("`file` must be a WAV: {e:#}"))?;
     Ok(Request {
@@ -179,7 +181,7 @@ pub async fn transcribe(
         Ok(form) => form,
         Err(response) => return *response,
     };
-    let request = match check(form, &model.languages()) {
+    let request = match check(form, &model.languages(), model.detects_language()) {
         Ok(request) => request,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err),
     };
@@ -227,6 +229,7 @@ pub fn props_json(model: &Served) -> serde_json::Value {
         "path": model.path.display().to_string(),
         "architecture": model.family(),
         "languages": model.languages(),
+        "detects_language": model.detects_language(),
     })
 }
 
@@ -267,7 +270,7 @@ mod tests {
         form.set("language", b" AR ".to_vec());
         form.set("temperature", b"0".to_vec());
         form.set("file", wav(&[0; 160]));
-        let request = check(form, &languages()).unwrap();
+        let request = check(form, &languages(), true).unwrap();
         assert_eq!(request.options.language.as_deref(), Some("ar"));
         assert_eq!(request.format, Format::Json);
         assert_eq!(request.audio.len(), 160);
@@ -275,17 +278,27 @@ mod tests {
 
     #[test]
     fn a_form_without_a_wav_or_with_an_unknown_language_is_refused() {
-        let err = check(Form::default(), &languages()).unwrap_err();
+        let err = check(Form::default(), &languages(), true).unwrap_err();
         assert!(err.contains("`file`"), "{err}");
 
         let mut form = Form::default();
         form.set("file", b"not a wav".to_vec());
-        assert!(check(form, &languages()).unwrap_err().contains("WAV"));
+        assert!(check(form, &languages(), true).unwrap_err().contains("WAV"));
 
         let mut form = Form::default();
         form.set("file", wav(&[0; 16]));
         form.set("language", b"xx".to_vec());
-        assert!(check(form, &languages()).unwrap_err().contains("'xx'"));
+        assert!(
+            check(form, &languages(), true)
+                .unwrap_err()
+                .contains("'xx'")
+        );
+
+        // A model that cannot detect the language has to be told it.
+        let mut form = Form::default();
+        form.set("file", wav(&[0; 16]));
+        let err = check(form, &languages(), false).unwrap_err();
+        assert!(err.contains("en, ar"), "{err}");
     }
 
     #[test]

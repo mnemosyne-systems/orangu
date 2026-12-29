@@ -3638,7 +3638,7 @@ suppress. The header cannot move a request off it or onto it either.
 `/v1/audio/speech` speak their text, one clip at a time (a single slot),
 with the speech model's own sampling and no reasoning to suppress. The
 header cannot move a request off it or onto it either. A speech-to-text
-model (`whisper`) served alone is `audio` too, answering
+model (`whisper`, `tinyasr`) served alone is `audio` too, answering
 `/v1/audio/transcriptions` only.
 
 The role in effect is, in order: the model's own, when it has one (a
@@ -5741,7 +5741,7 @@ that apply to all of them.
 ## Scope
 
 The table lists the GGUF architectures that Orangu serves, for twenty-seven
-servable architecture families and Whisper. Run
+servable architecture families and the speech recognizers. Run
 `orangu-server list` to see the `SUPPORTED` result for your installed build
 and local model. The check covers the architecture and tensor types that
 can be inspected from the GGUF header. Backend limits and required companion
@@ -5774,15 +5774,17 @@ files still apply.
 | [Image generation](#image-generation) | `qwen_image`, `qwen_image_2_1`, `flux2_klein`, `moss_image`, `minimax_h3_image` |
 | [Video generation](#video-generation) | `ltxv` |
 | [Speech generation](#speech-generation) | `qwen3tts` |
-| Speech recognition (Whisper) | `whisper` |
+| Speech recognition | `whisper`, `tinyasr` |
 
 Most files use the listed name in `general.architecture`. Orangu recognizes
 FLUX.2 [klein] files labeled `flux` and MiniMax-H3-Image files labeled `hyvid`
 by their tensor names and reports `flux2_klein` and `minimax_h3_image`,
-respectively. It also recognizes Qwen-Image 2.1 by its tensors when
+respectively. TinyASR files are labeled `audiocpp` and name their family in
+`audiocpp.model_spec.family`; Orangu reports them as `tinyasr`. It also
+recognizes Qwen-Image 2.1 by its tensors when
 `general.architecture` is missing or set to `qwen_image`.
 
-Whisper can be served on its own in the `audio` role for
+Whisper and TinyASR can be served on their own in the `audio` role for
 `/v1/audio/transcriptions` or loaded alongside another model with `speech`.
 
 The Llama-style `qwen2vl` and `qwen3vl` entries cover their text backbones

@@ -739,6 +739,20 @@ pub struct FimTokens {
 }
 
 impl Tokenizer {
+    /// The tokenizer of a model that reads no text: it knows no token.
+    pub fn empty() -> Result<Self> {
+        Self::from_gguf(&GgufFile {
+            version: 3,
+            metadata: vec![(
+                "tokenizer.ggml.tokens".to_string(),
+                GgufValue::Array(Vec::new()),
+            )],
+            tensors: Vec::new(),
+            alignment: 32,
+            data_offset: 0,
+        })
+    }
+
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
         let tokens = string_array(gguf, "tokenizer.ggml.tokens")
             .ok_or_else(|| anyhow!("GGUF file is missing tokenizer.ggml.tokens"))?;
@@ -2150,6 +2164,14 @@ mod tests {
         tokens.push("hi".to_string());
         let owned_tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
         build_gguf(&owned_tokens, &["h i"], 1, 2)
+    }
+
+    #[test]
+    fn an_empty_tokenizer_encodes_to_nothing() {
+        let tokenizer = Tokenizer::empty().unwrap();
+        assert_eq!(tokenizer.vocab_size(), 0);
+        assert!(tokenizer.encode("Any text, 1 2 3.", false).is_empty());
+        assert_eq!(tokenizer.decode(&[]), "");
     }
 
     /// GLM vocabs share llama3's split pattern but not its

@@ -380,6 +380,7 @@ placed on. `prepare` hangs it on `Engine::video`; `build_model` refuses the
 family.
 
 `qwen3tts`, Qwen3-TTS, is the third, in `engine::audio`: text to speech.
+(Speech to text, Whisper and TinyASR, is `engine::speech`.)
 Its file holds the *talker*, a Qwen3 decoder that writes codebook 0 of a
 12 Hz speech codec one frame at a time, and the *code predictor*, a small
 decoder that fills codebooks 1–15 of each frame from the talker's hidden

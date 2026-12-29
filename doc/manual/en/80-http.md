@@ -1125,7 +1125,7 @@ OpenAI's transcription API, a `multipart/form-data` upload of at most
 |---|---|
 | `file` | the recording, a WAV (any rate, depth and channel count) |
 | `model` | taken whatever it says: a server has one speech model |
-| `language` | the spoken language's code (`en`, `ar`, ...); detected when absent, `400` when the model does not know it |
+| `language` | the spoken language's code (`en`, `ar`, ...); `en-US` is taken as `en`. Detected when absent; `400` when the model does not know it, or when it is absent and the model cannot detect it |
 | `response_format` | `json` (default), `text` or `verbose_json`; `srt` and `vtt` are `400` |
 
 Other fields (`prompt`, `temperature`, ...) change nothing.
@@ -1135,9 +1135,10 @@ Other fields (`prompt`, `temperature`, ...) change nothing.
 ```
 
 `text` is the text alone, as `text/plain`. `verbose_json` adds `task`,
-`duration` and `segments`, one per thirty-second window, each with
-`start`, `end`, `text` and `no_speech_prob`; a window above 0.6 is
-silent and has no text. `501` when the server has no speech-to-text
+`duration` and `segments`, each with `start`, `end`, `text` and
+`no_speech_prob`. Whisper has one segment per thirty-second window, and a
+window above 0.6 is silent and has no text; TinyASR has one per
+utterance, none for silence, and a `no_speech_prob` of 0. `501` when the server has no speech-to-text
 model.
 
 #### Citations

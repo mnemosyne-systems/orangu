@@ -51,6 +51,7 @@ turns the encoder's output into text is each family's own.
 | Family | `general.architecture` | How it writes text | In orangu |
 |---|---|---|---|
 | Whisper | `whisper` | Its own text decoder, attending to the audio encoder | **Yes** |
+| TinyASR | `tinyasr` | Voice activity detection, a Zipformer2 encoder and a transducer; told the language, never detects it | **Yes** |
 | Higgs Audio v3 | `higgs-stt` | The shared audio encoder into a Qwen3 language model | Not yet |
 | Voxtral Mini | `voxtral` | The shared audio encoder into a Mistral language model | Not yet |
 | Qwen3-ASR | `qwen3asr` | Its own audio encoder into a Qwen3 language model | Not yet |
@@ -59,7 +60,9 @@ turns the encoder's output into text is each family's own.
 | Kyutai STT, Voxtral Realtime | `kyutai-stt`, `voxtral4b` | Streaming: text while the sound comes in | Not yet |
 
 A file of a family orangu does not read yet is refused with its
-architecture named.
+architecture named. TinyASR files say `audiocpp` in
+`general.architecture` and `tinyasr` in `audiocpp.model_spec.family`;
+orangu goes by the second.
 
 ## Whisper models
 
@@ -83,6 +86,66 @@ languages other than English.
 The English-only checkpoints (`whisper-tiny.en` and the rest) and
 distilled ones (`distil-whisper/*`) have the same architecture and
 convert, but have not been tested yet.
+
+## TinyASR models
+
+TinyASR comes in packs of one to four languages, each a single GGUF that
+holds the recognizer, its vocabulary and the voice activity detector.
+They are small, run on the CPU, and write punctuation and capitals.
+Nothing is converted:
+
+```sh
+orangu-server download amx-community/TinyASR-GGUF:Q8_0
+orangu-server transcribe tinyasr-en-ru-uk-q8_0.gguf recording.wav --language ru
+```
+
+or, in `orangu-server.conf`, beside a chat model or as `model` on its own:
+
+```ini
+speech = amx-community/TinyASR-GGUF:Q8_0
+```
+
+| Pack | Languages |
+|---|---|
+| `ar` | `ar`, and regional ones such as `ar-EG` |
+| `en-es-it-pt` | `en`, `es`, `it`, `pt` |
+| `en-fa` | `en`, `fa` |
+| `en-km` | `en`, `km` |
+| `en-ru-uk` | `en`, `ru`, `uk` |
+| `fr-de` | `fr`, `de` |
+| `hi-mr-ur` | `hi`, `mr`, `ur`, `hi-Deva`, `mr-Deva` |
+| `id-ms` | `id`, `ms` |
+| `pl-cs-sk` | `pl`, `cs`, `sk` |
+| `tr-az` | `tr`, `az` |
+| `uz` | `uz-Latn`, `uz-Latin-Russian`, `uz-Cyrl`, `en` |
+| `zh` | `zh-Hans`, `zh-Hant` |
+
+`en-ru-uk` and `fr-de` have been tested with orangu. `en-ru-uk` is the
+one pack published as `Q8_0`, `F16` and `F32` as well as `Q4_0`; the
+other packs are `Q4_0` only and share one repository, so fetch the file
+of the pack you want into the models directory and name that file in
+`speech`.
+
+What differs from Whisper:
+
+- **The language has to be named**, with `--language`, `language` on a
+  request, or `speech_language` in the client and the console. A request
+  without it is refused with the pack's languages listed. English words in
+  the other languages' speech are written as English.
+- **The sound is cut at its pauses**, not every thirty seconds. Three
+  seconds of silence end an utterance; the `en-ru-uk` and `en-es-it-pt`
+  packs can also tell at a pause of half a second that the speaker has
+  finished. An utterance longer than twenty seconds is cut at a pause or
+  where it is quietest, and its text goes on across the cut.
+- **`verbose_json` has one segment per utterance**, with its times.
+- **Silence and noise without speech give no text**, as nothing is decoded
+  where nobody speaks.
+- **`--full-window` changes nothing.**
+- **The model runs on the CPU whole**, whatever device the chat model is
+  on: its matrices are too small to gain from one.
+
+TinyASR's weights are under the GPL, version 3 or later, and its voice
+activity detector's under the MIT license.
 
 ## Converting a model
 
@@ -122,12 +185,12 @@ encoder (1000 positions): conv 0.10s, norm+gelu 0.58s, matmul 11.04s, attention 
 ```
 
 `--language` names the spoken language (`en`, `ar`, `de`, ...) instead
-of detecting it. Detection listens to the first thirty seconds, so name
+of detecting it; TinyASR needs it. Detection listens to the first thirty seconds, so name
 the language when a recording starts with silence or music.
 
-A window shorter than thirty seconds is encoded only as far as its sound
-goes, plus a second, and never less than twenty seconds: below that,
-speech other than English loses words. `--full-window` encodes every
+Whisper encodes a window shorter than thirty seconds only as far as its
+sound goes, plus a second, and never less than twenty seconds: below
+that, speech other than English loses words. `--full-window` encodes every
 window in full, as the encoder was trained, at about half again the time
 for a short recording.
 
@@ -180,7 +243,8 @@ and `/v1/audio/voices` to the profile with a `tts`.
 
 ### Where the encoder runs
 
-The audio encoder is the slow half of a transcription. When the chat
+A TinyASR model runs on the CPU. Whisper's audio encoder is the slow half
+of a transcription. When the chat
 model runs on a Vulkan or Metal device, the encoder runs there too, with
 the cross-attention keys and values it hands the decoder. The decoder
 writes one token at a time, which the CPU does sooner than a round trip
@@ -238,7 +302,7 @@ speech = whisper-large-v3-turbo-q6_k.gguf
 
 | Key | Default | |
 |---|---|---|
-| `speech_language` | `auto` | The language you speak, as a code such as `en`; `auto` detects it |
+| `speech_language` | `auto` | The language you speak, as a code such as `en`; `auto` detects it, which TinyASR cannot |
 | `reply_language` | `same` | The language of the answers; `same` leaves it to the model |
 | `output` | `text` | `speech` also reads each final answer aloud |
 | `auto_send` | `on` | `off` leaves the transcript in the input to edit |
@@ -273,8 +337,9 @@ answers better.
 ## Languages
 
 Which languages a model hears is the model's own: Whisper's are the
-ones its tokenizer lists, from `en` to `yue`. These are the ones tested
-with orangu so far, each by saying "Write a Hello World example in
+ones its tokenizer lists, from `en` to `yue`, and TinyASR's the ones of
+its pack. These are the ones Whisper was
+tested with in orangu so far, each by saying "Write a Hello World example in
 Python":
 
 | Language | Code | whisper-tiny | whisper-large-v3-turbo |
@@ -286,6 +351,8 @@ A language not in the table is very likely to work with
 `whisper-large-v3-turbo`, but has not been checked yet.
 
 ## What to expect, and what not
+
+Of Whisper; what differs with TinyASR is listed under _TinyASR models_.
 
 - **Thirty-second windows.** The audio encoder reads sound thirty
   seconds at a time. A longer recording is cut into back-to-back windows

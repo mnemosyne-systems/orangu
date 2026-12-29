@@ -18,13 +18,17 @@
 //! [`load`] opens a speech-to-text GGUF and picks its model family from
 //! `general.architecture`; every family is a [`Recognizer`]. What the
 //! families share lives beside them: the WAV reader ([`wav`]), the log-mel
-//! spectrogram ([`mel`]), the layers ([`nn`]) and the audio encoder many
-//! of them carry ([`encoder`]). Each family's own file holds only what is
-//! its own.
+//! spectrogram ([`mel`]) and filterbank ([`fbank`]), the layers ([`nn`]),
+//! the audio encoder many of them carry ([`encoder`]) and voice activity
+//! detection ([`silero`]). Each family's own file holds only what is its
+//! own.
 
 pub mod encoder;
+pub mod fbank;
 pub mod mel;
 pub mod nn;
+pub mod silero;
+pub mod tinyasr;
 pub mod wav;
 pub mod whisper;
 
@@ -37,16 +41,42 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The `general.architecture` of every speech-to-text family [`load`] reads.
-pub const ARCHITECTURES: &[&str] = &[whisper::ARCH];
+pub const ARCHITECTURES: &[&str] = &[whisper::ARCH, tinyasr::ARCH];
 
 pub fn is_speech_architecture(architecture: &str) -> bool {
     ARCHITECTURES.contains(&architecture)
 }
 
+/// The one of `languages` that `code` names, whatever its case: itself, or
+/// the first with its base language (`en-US` is `en`, and `uz` is `uz-Latn`
+/// where there is no plain `uz`).
+pub fn resolve_language<'a>(languages: &'a [String], code: &str) -> Option<&'a String> {
+    let code = code.trim().replace('_', "-");
+    let base = |l: &str| l.split('-').next().unwrap_or_default().to_string();
+    languages
+        .iter()
+        .find(|l| l.eq_ignore_ascii_case(&code))
+        .or_else(|| {
+            let wanted = base(&code);
+            languages
+                .iter()
+                .find(|l| !wanted.is_empty() && base(l).eq_ignore_ascii_case(&wanted))
+        })
+}
+
+/// What to say when a model that cannot detect the language is not told it.
+pub fn language_needed(languages: &[String]) -> String {
+    format!(
+        "the speech model does not detect the language: set `language` to one of {}",
+        languages.join(", ")
+    )
+}
+
 /// How to transcribe.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// The spoken language's code (`en`, `ar`, ...); detected when `None`.
+    /// The spoken language's code (`en`, `ar`, ...); detected when `None`,
+    /// by a model that can.
     pub language: Option<String>,
     /// Encode full thirty-second windows, not only the sound in them.
     pub full_windows: bool,
@@ -91,6 +121,16 @@ pub trait Recognizer: Send + Sync {
     /// The codes of the languages it hears.
     fn languages(&self) -> Vec<String>;
 
+    /// Whether it can do without being told the language.
+    fn detects_language(&self) -> bool {
+        true
+    }
+
+    /// Whether its encoder runs on the CPU whatever device there is.
+    fn encoder_needs_cpu(&self) -> bool {
+        false
+    }
+
     /// The weights of the encoder and of what reads its output once a
     /// window: what runs on the encoder's backend.
     fn encoder_matrices(&self) -> Vec<&QuantMatrix>;
@@ -109,6 +149,12 @@ pub trait Recognizer: Send + Sync {
 pub fn load(path: &Path, backend: Arc<dyn Backend>) -> Result<Box<dyn Recognizer>> {
     let loaded =
         LoadedModel::open_companion(path).with_context(|| format!("opening {}", path.display()))?;
+    if tinyasr::is_family(&loaded) {
+        return Ok(Box::new(
+            tinyasr::TinyAsr::load(&loaded, backend)
+                .with_context(|| format!("loading {}", path.display()))?,
+        ));
+    }
     let arch = meta::string(&loaded, "general.architecture").unwrap_or_default();
     match arch.as_str() {
         whisper::ARCH => Ok(Box::new(
@@ -118,7 +164,7 @@ pub fn load(path: &Path, backend: Arc<dyn Backend>) -> Result<Box<dyn Recognizer
         _ => bail!(
             "{} is a {arch:?} model, not a speech-to-text family orangu reads ({})",
             path.display(),
-            whisper::ARCH
+            ARCHITECTURES.join(", ")
         ),
     }
 }
@@ -202,8 +248,33 @@ impl Served {
         self.recognizer.languages()
     }
 
+    pub fn detects_language(&self) -> bool {
+        self.recognizer.detects_language()
+    }
+
+    pub fn encoder_needs_cpu(&self) -> bool {
+        self.recognizer.encoder_needs_cpu()
+    }
+
     pub fn transcribe(&self, audio: &[f32], options: &Options) -> Result<Transcript> {
         let _busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         self.recognizer.transcribe(audio, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_language_is_found_by_its_code_or_its_base() {
+        let known: Vec<String> = ["en", "uz-Latn", "uz-Cyrl"].map(str::to_string).to_vec();
+        let find = |code: &str| resolve_language(&known, code).map(String::as_str);
+        assert_eq!(find("EN"), Some("en"));
+        assert_eq!(find("en-US"), Some("en"));
+        assert_eq!(find("uz"), Some("uz-Latn"));
+        assert_eq!(find("uz_cyrl"), Some("uz-Cyrl"));
+        assert_eq!(find("e"), None);
+        assert_eq!(find(""), None);
     }
 }

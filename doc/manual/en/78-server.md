@@ -2964,6 +2964,24 @@ model is `Engine::speech`, the served model when it hears or
 `qwen3tts` model or `[orangu-server].tts`. Text endpoints are refused
 by the `audio` role, not by either being loaded.
 
+`engine::speech::load` picks the `Recognizer`: `whisper`, or `tinyasr`
+for a file `model_spec::is_tinyasr` names. `check` resolves the language
+with `speech::resolve_language` and refuses a request without one when
+`Recognizer::detects_language` says the model cannot do without, which
+`/props` reports as `speech.detects_language`. `encoder_needs_cpu` keeps a
+model out of `place_speech_encoder` and the memory plan.
+
+`engine::speech::tinyasr` reads its configuration and vocabulary from the
+JSON files embedded in the metadata. `silero` finds the speech,
+`tinyasr::spans::Planner` cuts it into spans of at most twenty seconds,
+`fbank` and `tinyasr::encoder` (a Zipformer2) turn a span into 25 Hz
+frames, and `tinyasr::decoder` (a transducer whose tokens carry a duration)
+searches them with a beam of four. At a short pause `Decoder::ended` asks
+the end-of-utterance head; when it declines, the planner offers a longer
+span from the same start. A span cut by the length limit hands its
+predictor `State` to the next. `tinyasr::text::sentence` writes the tokens
+out.
+
 **What is verified, and what is not.** The unit tests pin the pieces: the
 rotary embedding, the codec transformer's sliding window and causal
 attention, the causal, dilated and transposed convolutions, greedy and

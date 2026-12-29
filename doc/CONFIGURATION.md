@@ -97,7 +97,7 @@ theme = classic
 | `quotes` | No | Quote set shown while the model is thinking. Defaults to `none`. Options: `none`, `star_trek`, `star_wars`, `marco_pierre_white`, `gordon_ramsay`, `calvin_and_hobbes`, `sun_tzu_mandarin`, `sun_tzu_english`, `attila_the_hun`, `all` |
 | `feedback` | No | Show a green or red dot in the output window after each command to indicate success or failure, blink an `orangu ●` progress title and ring the terminal bell when a `/auto_review` finishes. Defaults to `off`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
 | `prime` | No | When a TUI tab opens a fresh session, send its opening — the system prompt and tool definitions every turn starts with, ~1900 tokens on `gemma-4-E2B` — to the server as a one-token request in the background, so the server has it prefilled by the time the first prompt is typed. Measured on the CIX P1: the first turn of a fresh server goes from a full prefill to the cached one. Defaults to `on`. Options: `on`, `true`, `1`, `off`, `false`, `0` |
-| `speech_language` | No | Language you speak after `Ctrl+S`, as an ISO 639-1 code such as `en`. Defaults to `auto`, which detects it |
+| `speech_language` | No | Language you speak after `Ctrl+S`, as an ISO 639-1 code such as `en`. Defaults to `auto`, which detects it; a TinyASR model needs a code |
 | `reply_language` | No | Language the model answers in, as an ISO 639-1 code. Defaults to `same`, which leaves it to the model |
 | `output` | No | `speech` also reads each final answer aloud, on a server with a `tts` model. Defaults to `text` |
 | `auto_send` | No | Send a spoken message as soon as it is transcribed. Defaults to `on`; `off` leaves it in the input to edit. Options: `on`, `true`, `1`, `off`, `false`, `0` |

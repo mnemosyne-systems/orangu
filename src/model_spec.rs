@@ -155,11 +155,29 @@ pub fn architecture_of(gguf: &GgufFile) -> Option<String> {
     architecture_from_tensors(gguf)
         .map(str::to_string)
         .or_else(|| {
-            gguf.metadata.iter().find_map(|(k, v)| match v {
-                crate::gguf::GgufValue::String(s) if k == "general.architecture" => Some(s.clone()),
-                _ => None,
-            })
+            let text = |key: &str| {
+                gguf.metadata.iter().find_map(|(k, v)| match v {
+                    crate::gguf::GgufValue::String(s) if k == key => Some(s.clone()),
+                    _ => None,
+                })
+            };
+            if is_tinyasr(text) {
+                return Some(TINYASR_ARCHITECTURE.to_string());
+            }
+            text("general.architecture")
         })
+}
+
+/// The architecture of a TinyASR speech recognizer — a name this project
+/// gives it: its GGUFs say `general.architecture = audiocpp`, the name every
+/// family in that layout carries, and name the family in
+/// `audiocpp.model_spec.family`.
+pub const TINYASR_ARCHITECTURE: &str = "tinyasr";
+
+/// Whether the file whose metadata strings `text` looks up is TinyASR's.
+pub fn is_tinyasr(text: impl Fn(&str) -> Option<String>) -> bool {
+    text("general.architecture").as_deref() == Some("audiocpp")
+        && text("audiocpp.model_spec.family").as_deref() == Some(TINYASR_ARCHITECTURE)
 }
 
 /// `general.architecture` of a Qwen-Image 2.1 diffusion transformer — a
@@ -2443,6 +2461,28 @@ fn format_last_used(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every family in the `audiocpp` layout says so; only TinyASR's
+    /// files take their family's name.
+    #[test]
+    fn a_tinyasr_file_is_named_by_its_family() {
+        let file = |architecture: &str, family: &str| GgufFile {
+            version: 3,
+            metadata: [
+                ("general.architecture", architecture),
+                ("audiocpp.model_spec.family", family),
+            ]
+            .map(|(k, v)| (k.to_string(), crate::gguf::GgufValue::String(v.to_string())))
+            .to_vec(),
+            tensors: Vec::new(),
+            alignment: 32,
+            data_offset: 0,
+        };
+        let named = |a, f| architecture_of(&file(a, f));
+        assert_eq!(named("audiocpp", "tinyasr").as_deref(), Some("tinyasr"));
+        assert_eq!(named("audiocpp", "whisper").as_deref(), Some("audiocpp"));
+        assert_eq!(named("llama", "tinyasr").as_deref(), Some("llama"));
+    }
 
     /// A Qwen-Image 2.1 transformer is `qwen_image_2_1` with no metadata
     /// and under a `qwen_image` label alike (the Turbo GGUF's), while a

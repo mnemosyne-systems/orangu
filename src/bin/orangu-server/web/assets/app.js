@@ -3889,7 +3889,7 @@
     const names = new Map(props.languages.map((l) => [l.code, l.name]));
     const byName = (a, b) => names.get(a).localeCompare(names.get(b));
     const heard = (props.speech?.languages || []).filter((code) => names.has(code)).sort(byName);
-    fillSelect(voiceFields.speech_language, ["auto", ...heard], (code) => names.get(code) || "Auto — from the sound");
+    fillSelect(voiceFields.speech_language, ["auto", ...heard], (code) => names.get(code) || (props.speech?.detects_language === false ? "Choose one — this model cannot detect it" : "Auto — from the sound"));
     fillSelect(voiceFields.reply_language, ["same", ...[...names.keys()].sort(byName)], (code) => names.get(code) || "Same — up to the model");
     document.getElementById("voice-output-field").hidden = !voice.canSpeak;
     document.getElementById("voice-speech-language-field").hidden = !props.speech;

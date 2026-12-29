@@ -601,7 +601,7 @@ enum Command {
         model: PathBuf,
         /// A WAV file to transcribe.
         audio: PathBuf,
-        /// The spoken language (`en`, `de`, ...); detected when omitted.
+        /// The spoken language (`en`, `de`, ...); detected when omitted, if the model can.
         #[arg(long)]
         language: Option<String>,
         /// Encode full thirty-second windows, not only the sound.
@@ -3890,8 +3890,10 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
         }
     );
     let gguf = source.gguf()?;
-    let hears = orangu::model_spec::architecture_of(&gguf)
-        .is_some_and(|arch| engine::speech::is_speech_architecture(&arch));
+    let named = orangu::model_spec::architecture_of(&gguf);
+    let hears = named
+        .as_deref()
+        .is_some_and(engine::speech::is_speech_architecture);
     let (pipeline, speech) = if hears {
         let served = load_speech_from(&path, model_label.clone())?;
         (load_tts(&conf)?, Some(Arc::new(served)))
@@ -3901,14 +3903,20 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
             load_speech(&conf)?.map(Arc::new),
         )
     };
-    let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf).context("building tokenizer")?);
+    let reads_text = named.as_deref() != Some(engine::speech::tinyasr::ARCH);
+    let tokenizer = if reads_text {
+        Tokenizer::from_gguf(&gguf)
+    } else {
+        Tokenizer::empty()
+    };
+    let tokenizer = Arc::new(tokenizer.context("building tokenizer")?);
     let loaded = if hears {
         LoadedModel::open_companion(&path)
     } else {
         LoadedModel::open(&path)
     }
     .context("reading the speech model's shape")?;
-    let architecture = loaded.config.architecture.clone();
+    let architecture = named.unwrap_or_else(|| loaded.config.architecture.clone());
     let model: Arc<dyn ModelForward> = Arc::new(engine::audio::placeholder::Placeholder::new(
         loaded.config.clone(),
     ));
@@ -4258,7 +4266,9 @@ fn place_speech_encoder(
         .filter(|&&t| !backend.supports_type(t))
         .map(|&t| ggml_type_name(t))
         .collect();
-    let placed = if backend.is_host() {
+    let placed = if speech.encoder_needs_cpu() {
+        Err(format!("a {} model runs there whole", speech.family()))
+    } else if backend.is_host() {
         Err("the chat model runs on the CPU".to_string())
     } else if !unsupported.is_empty() {
         Err(format!(
@@ -6337,9 +6347,9 @@ fn run_command(
                         0
                     } else {
                         match load_speech(&conf) {
-                            Ok(speech) => {
-                                speech.map_or(0, |s| s.encoder_footprint().device_bytes())
-                            }
+                            Ok(speech) => speech
+                                .filter(|s| !s.encoder_needs_cpu())
+                                .map_or(0, |s| s.encoder_footprint().device_bytes()),
                             Err(err) => {
                                 problems.push(format!("speech: {err:#}"));
                                 0
