@@ -53,7 +53,7 @@ _orangu_gguf_paths() {
 }
 
 _orangu_gguf() {
-    local cur prev
+    local cur prev candidate
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     COMPREPLY=()
@@ -63,6 +63,20 @@ _orangu_gguf() {
         case "${COMP_WORDS[COMP_CWORD-2]}" in
             --compare|--kl) prev="${COMP_WORDS[COMP_CWORD-2]}" ;;
         esac
+    fi
+
+    if [[ "${COMP_WORDS[1]}" == suggest ]]; then
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "--fetch -h --help" -- "$cur") )
+        else
+            _orangu_gguf_paths < <(
+                compgen -f -X '!*.json' -- "$cur"
+                compgen -f -X '!*.yaml' -- "$cur"
+                compgen -f -X '!*.yml' -- "$cur"
+                compgen -d -- "$cur"
+            )
+        fi
+        return 0
     fi
 
     case "$prev" in
@@ -105,6 +119,9 @@ _orangu_gguf() {
         return 0
     fi
 
+    if [[ "$COMP_CWORD" == 1 ]]; then
+        while IFS= read -r candidate; do COMPREPLY+=("$candidate"); done < <(compgen -W suggest -- "$cur")
+    fi
     _orangu_gguf_paths < <(
         compgen -f -X '!*.json' -- "$cur"
         compgen -f -X '!*.yaml' -- "$cur"
@@ -135,7 +152,18 @@ _orangu_gguf_quantizations() {
     compadd -a candidates
 }
 
+_orangu_gguf_manifest_or_command() {
+    _alternative 'commands:command:(suggest)' 'manifests:manifest:_files -g "*.(json|yaml|yml)"'
+}
+
 _orangu_gguf() {
+    if [[ "$words[2]" == suggest ]]; then
+        local -a words=("${words[@]:1}")
+        local CURRENT=$(( CURRENT - 1 ))
+        _arguments '--fetch[Fetch missing training sources]' \
+            '(-h --help)'{-h,--help}'[Print help]' '1:manifest:_files -g "*.(json|yaml|yml)"'
+        return
+    fi
     _arguments \
         '(-m --model)'{-m,--model}'[Convert this GGUF file, checkpoint directory or HF repo instead of training]:model:_files -g "*.gguf"' \
         '(-a --architecture)'{-a,--architecture}'[Architecture trained, overriding the manifest]:architecture:(qwen4exp qwen35moe)' \
@@ -185,7 +213,7 @@ _orangu_gguf() {
         '(-s --shell-completions)'{-s,--shell-completions}'[Print shell completion script for the detected shell and exit]' \
         '(-h --help)'{-h,--help}'[Print help]' \
         '(-V --version)'{-V,--version}'[Print version]' \
-        '1:manifest:_files -g "*.(json|yaml|yml)"'
+        '1:manifest or command:_orangu_gguf_manifest_or_command'
 }
 
 _orangu_gguf "$@"
@@ -206,6 +234,8 @@ function __orangu_gguf_quantizations
 end
 
 # The positional MANIFEST: a JSON or YAML file.
+complete -c orangu-gguf -n '__fish_is_first_arg' -f -a suggest -d 'Suggest model settings from training data'
+complete -c orangu-gguf -n '__fish_seen_subcommand_from suggest' -l fetch -d 'Fetch missing training sources'
 complete -c orangu-gguf -n '__fish_is_first_arg' -k -a '(__fish_complete_suffix .json; __fish_complete_suffix .yaml; __fish_complete_suffix .yml)'
 complete -c orangu-gguf -s m -l model              -r -k -a '(__fish_complete_suffix .gguf)' -d 'Convert this GGUF file, checkpoint directory or HF repo instead of training'
 complete -c orangu-gguf -s a -l architecture       -x -a 'qwen4exp qwen35moe' -d 'Architecture trained, overriding the manifest'
@@ -276,6 +306,17 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         $words = $words[0..($words.Count - 2)]
     }
     $prev = $words[-1]
+
+    if ($words.Count -gt 1 -and $words[1] -eq 'suggest') {
+        if ($wordToComplete.StartsWith('-')) {
+            foreach ($name in @('--fetch', '-h', '--help')) {
+                if ($name -like "$wordToComplete*") {
+                    [System.Management.Automation.CompletionResult]::new($name, $name, 'ParameterName', 'Suggest model settings')
+                }
+            }
+        }
+        return
+    }
 
     $flags = @(
         @('-m', '--model', 'Convert this GGUF file, checkpoint directory or HF repo instead of training'),
@@ -351,6 +392,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         { $_ -in '-ts', '--training-size', '--moe', '-cs', '--context-size', '--flamegraph-freq' } { return }
     }
 
+    if ($words.Count -eq 1 -and -not $wordToComplete.StartsWith('-')) { Offer @('suggest') }
     if ($wordToComplete.StartsWith('-')) {
         foreach ($flag in $flags) {
             $tooltip = $flag[-1]
@@ -518,6 +560,17 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
         for previous in [&[][..], &["-m"][..], &["--output"][..]] {
             assert!(complete(previous, "missing", &["model.gguf"], &[]).is_empty());
         }
+    }
+
+    #[test]
+    fn bash_offers_suggest_and_its_manifest_and_fetch_flag() {
+        assert_eq!(complete(&[], "sug", &[], &[]), ["suggest"]);
+        assert_eq!(complete(&["suggest"], "--fe", &[], &[]), ["--fetch"]);
+        assert_eq!(
+            complete(&["suggest"], "my", &["my data.yaml"], &[]),
+            ["my data.yaml"]
+        );
+        assert!(complete(&["suggest"], "--mo", &[], &[]).is_empty());
     }
 
     #[test]
