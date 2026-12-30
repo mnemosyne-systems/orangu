@@ -213,8 +213,12 @@ pub fn select<'a>(
     let mut tables: Vec<Vec<Cost>> = Vec::with_capacity(picked.len());
     for (n, &i) in picked.iter().enumerate() {
         let plan = &plans[i];
-        print!("\r  measuring {}/{} {}    ", n + 1, picked.len(), plan.name);
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        crate::background::progress(format_args!(
+            "  measuring {}/{} {}    ",
+            n + 1,
+            picked.len(),
+            plan.name
+        ));
         let ncols = plan.ncols();
         let matrix = importance(&plan.name);
         let pin = pinned(&options.overrides, &plan.name);

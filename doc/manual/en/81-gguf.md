@@ -40,6 +40,7 @@ user-facing chapter is *Building a model*.
 | `cotrain.rs` | A step's sequences spread over the gguf nodes of a `[workers]` channel. `Wire` keeps the last step's parameters and their version, codes the change once a step for every node, on a thread beside the step and a piece at a time so each is sent as it is ready, and decides per link (`Coding`, from `ORANGU_GGUF_WIRE`) from the link's measured rate and the coding's; a node answers `open` with the version it holds, so one that missed a step, or an older node that answers with nothing, is sent floats. |
 | `wire.rs` | What co-training sends: a parameter change as the XOR of the bits, split into byte planes with the high two deflated, in blocks coded in parallel; a gradient as a bitmap of non-zero blocks and those blocks. Both are exact, negative zeros included. |
 | `stages.rs` | `ORANGU_GGUF_STAGES`: elapsed time by stage. |
+| `background.rs` | `--background`: the process detached with its output in the log file, and the progress lines of a terminal or a log. |
 | `quant.rs` | Float encodings, block quantizations, and the per-tensor type rules. |
 | `auto.rs`, `speed.rs`, `choose.rs`, `kl.rs`, `interval.rs`, `optimize.rs` | `-q auto`: what each type costs a tensor in error, what it costs in time on this machine, the choice between them, the KL divergence that checks it, how sure that is, and the order it all runs in. |
 | `write.rs` | The GGUF writer, shared with the library (`orangu::gguf_write`). |

@@ -101,7 +101,7 @@ _orangu_gguf() {
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W \
             "-m --model -a --architecture -ts --training-size --moe --mtp --no-mtp -q --quantization -cs --context-size -o --output --imatrix --calibration --imatrix-out --list-quantizations --max-size --max-kl --kl-chunks --tensor-type \
-             --info --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --virtual -f --force --set --delete --override-kv --pure --allow-requantize --worker --channel --config --perplexity --kl --text --device --kl-save --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
+             --info --dump --hash --compare --split-max-size --split-max-tensors --keep-split --merge --virtual -f --force --set --delete --override-kv --pure --allow-requantize --worker --channel --config --background --perplexity --kl --text --device --kl-save --flamegraph --flamegraph-freq --flamegraph-call-graph --flamegraph-png -s --shell-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
 
@@ -172,6 +172,7 @@ _orangu_gguf() {
         '--worker[Join the \[workers\] channel as a node that takes a share of building a model]' \
         '--channel[List the nodes of the \[workers\] channel, servers and gguf nodes]' \
         '--config[Read \[workers\] from this file instead of orangu-gguf.conf]:file:_files' \
+        '--background[Run in the background, with all output in the log file and none on the console]' \
         '--perplexity[Print the perplexity of the -m model over this text]:text:_files' \
         '--kl[Print how far CANDIDATE'"'"'s predictions are from SOURCE'"'"'s over --text]:source:_files -g "*.gguf":candidate:_files -g "*.gguf"' \
         '--text[With --kl, the text both models read]:text:_files' \
@@ -241,6 +242,7 @@ complete -c orangu-gguf      -l allow-requantize      -d 'Accept a quantized sou
 complete -c orangu-gguf      -l worker                -d 'Join the [workers] channel as a node that takes a share of building a model'
 complete -c orangu-gguf      -l channel               -d 'List the nodes of the [workers] channel, servers and gguf nodes'
 complete -c orangu-gguf      -l config             -r -d 'Read [workers] from this file instead of orangu-gguf.conf'
+complete -c orangu-gguf      -l background            -d 'Run in the background, with all output in the log file and none on the console'
 complete -c orangu-gguf      -l perplexity         -r -d 'Print the perplexity of the -m model over this text'
 complete -c orangu-gguf      -l kl                 -r -k -a '(__fish_complete_suffix .gguf)' -d 'Print how far CANDIDATE\'s predictions are from SOURCE\'s over --text'
 complete -c orangu-gguf      -l text               -r -d 'With --kl, the text both models read'
@@ -312,6 +314,7 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         @('--worker', 'Join the [workers] channel as a node that takes a share of building a model'),
         @('--channel', 'List the nodes of the [workers] channel, servers and gguf nodes'),
         @('--config', 'Read [workers] from this file instead of orangu-gguf.conf'),
+        @('--background', 'Run in the background, with all output in the log file and none on the console'),
         @('--perplexity', 'Print the perplexity of the -m model over this text'),
         @('--kl', 'Print how far CANDIDATE''s predictions are from SOURCE''s over --text'),
         @('--text', 'With --kl, the text both models read'),

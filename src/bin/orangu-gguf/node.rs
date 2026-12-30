@@ -206,11 +206,16 @@ pub fn config_path() -> Option<PathBuf> {
     find_config(CONFIG.get().and_then(|p| p.as_deref()))
 }
 
+/// `[orangu-gguf].<key>` of `text`, when it has one.
+pub fn own_key(text: &str, key: &str) -> Option<String> {
+    let sections = orangu::config::parse_ini_sections(text).ok()?;
+    let value = sections.get("orangu-gguf")?.get(key)?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 /// `[orangu-gguf].models` of `text`, when it names one.
 pub fn models_of(text: &str) -> Option<String> {
-    let sections = orangu::config::parse_ini_sections(text).ok()?;
-    let models = sections.get("orangu-gguf")?.get("models")?.trim();
-    (!models.is_empty()).then(|| models.to_string())
+    own_key(text, "models")
 }
 
 fn default_paths() -> Vec<PathBuf> {

@@ -50,6 +50,7 @@ use std::{
 mod accel;
 mod aligned;
 mod auto;
+mod background;
 mod bf16;
 mod chat;
 mod choose;
@@ -148,6 +149,7 @@ Options:
        --worker                Join the [workers] channel as a node that takes a share of building a model
        --channel               List the nodes of the [workers] channel, servers and gguf nodes
        --config <FILE>         Read [workers] from this file instead of orangu-gguf.conf
+       --background            Run in the background, with all output in the log file and none on the console
        --perplexity <TEXT>     Print the perplexity of the -m model over this text
        --kl <SOURCE> <CANDIDATE>
                                Print how far CANDIDATE's predictions are from SOURCE's over --text
@@ -328,6 +330,10 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Run in the background, with all output in the log file and none on the console.
+    #[arg(long)]
+    background: bool,
+
     /// Print the perplexity of the -m model over this text.
     #[arg(long, value_name = "TEXT", requires = "model")]
     perplexity: Option<PathBuf>,
@@ -398,6 +404,20 @@ fn main() -> Result<()> {
         return shell_completions::print("orangu-gguf", &COMPLETION_SCRIPTS);
     }
 
+    node::configure(args.config.clone());
+    if args.background {
+        // There is nobody to ask once detached.
+        if let (Some(_), Some(output), false) = (&args.virtual_model, &args.output, args.force)
+            && output.exists()
+        {
+            bail!(
+                "{} exists; --background needs --force to replace it",
+                output.display()
+            );
+        }
+        background::start()?;
+    }
+
     tune_allocator();
     stages::init();
     stages::machine();
@@ -409,7 +429,6 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    node::configure(args.config.clone());
     if let Some(text) = &args.perplexity {
         let model = listed(
             args.model
@@ -1224,13 +1243,12 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
                         bytes(settings.max_bytes)
                     );
                     let report = wikipedia::fetch(&dir, settings, &|report| {
-                        print!(
-                            "\r  {} articles, {} across {} shards    ",
+                        crate::background::progress(format_args!(
+                            "  {} articles, {} across {} shards    ",
                             report.articles,
                             bytes(report.bytes),
                             report.shards
-                        );
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        ));
                     })?;
                     println!(
                         "\nwikipedia: {} articles, {} across {} shards",
@@ -1292,8 +1310,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
                 );
                 let started = std::time::Instant::now();
                 let vocabulary = vocab::train(&sample, manifest.vocab_size, &|done, total| {
-                    print!("\r  merges {done}/{total}");
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    crate::background::progress(format_args!("  merges {done}/{total}"));
                 })?;
                 println!();
                 println!(
@@ -1335,8 +1352,7 @@ fn build(args: &Args, manifest_path: &Path) -> Result<()> {
                     pack::documents(&files, &roots, &corpus_dir, &work.join("wikipedia"));
                 let pack = |chats: Option<&pack::Chats<'_>>| {
                     pack::pack(&documents, encoder, &streams, near, chats, &|line| {
-                        print!("\r  {line}    ");
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        crate::background::progress(format_args!("  {line}    "));
                     })
                 };
                 let report = match (&init, &file_tokenizer) {
@@ -1899,13 +1915,12 @@ fn export(
                 .ok_or_else(|| anyhow::anyhow!("no weights for {}", plan.name))
         },
         &|n, total, plan| {
-            print!(
-                "\r  writing {}/{total} {} as {}    ",
+            crate::background::progress(format_args!(
+                "  writing {}/{total} {} as {}    ",
                 n + 1,
                 plan.name,
                 quant::type_name(plan.ggml_type)
-            );
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            ));
         },
     )?;
     println!();
@@ -2344,13 +2359,12 @@ fn convert(
         let keys = shards::shard_metadata(&metadata, no, count, plans.len());
         let part: Vec<write::TensorPlan> = group.iter().map(|&i| plans[i].clone()).collect();
         let progress = |n: usize, total: usize, plan: &write::TensorPlan| {
-            print!(
-                "\r  writing {}/{total} {} as {}    ",
+            crate::background::progress(format_args!(
+                "  writing {}/{total} {} as {}    ",
                 n + 1,
                 plan.name,
                 quant::type_name(plan.ggml_type)
-            );
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            ));
         };
         let importance = |plan: &write::TensorPlan| matrix.and_then(|m| m.for_plan(plan));
         written += match spread.as_mut() {

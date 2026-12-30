@@ -578,8 +578,11 @@ pub fn copy(
             })
             .collect();
         total += write::write_raw(&path, &keys, &tensors, source.alignment, &|n, all, name| {
-            print!("\r  {} {}/{all} {name}    ", path.display(), n + 1);
-            let _ = std::io::stdout().flush();
+            crate::background::progress(format_args!(
+                "  {} {}/{all} {name}    ",
+                path.display(),
+                n + 1
+            ));
         })?;
         println!();
     }

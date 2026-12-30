@@ -951,7 +951,10 @@ pub fn perplexity(
         &mut |i, t| {
             tally.add(t);
             let (p, _) = tally.perplexity();
-            eprint!("\rperplexity {p:.4} after {} of {total} windows", i + 1);
+            crate::background::progress_stderr(format_args!(
+                "perplexity {p:.4} after {} of {total} windows",
+                i + 1
+            ));
             Ok(())
         },
     )?;

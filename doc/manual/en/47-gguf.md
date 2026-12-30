@@ -675,6 +675,7 @@ orangu-gguf -m ./my-model-BF16.gguf -q q4_k_m
 | `--worker` | Join the `[workers]` channel as a gguf node; see [Several machines](#several-machines) |
 | `--channel` | List the channel's nodes, servers and gguf nodes |
 | `--config FILE` | Read this file instead of `orangu-gguf.conf` |
+| `--background` | Run in the background, with all output in the log file and none on the console; see [In the background](#in-the-background) |
 | `--perplexity TEXT` | Print the perplexity of the `-m` model over the text, divided over the channel's gguf nodes when there are any |
 | `--kl SOURCE CANDIDATE` | Print how far one file's predictions are from another's over `--text`, divided the same way; see [Comparing the answers](#comparing-the-answers) |
 | `--text FILE` | With `--kl`, the text both models read |
@@ -712,6 +713,37 @@ env SHELL=fish orangu-gguf -s | source
 # PowerShell — add to $PROFILE:
 orangu-gguf -s | Out-String | Invoke-Expression
 ```
+
+### In the background
+
+`--background` detaches the run from the terminal, so it goes on when the
+terminal is closed. It goes with any other option:
+
+```sh
+orangu-gguf corpus.json --background
+tail -f orangu-gguf.log
+```
+
+The command returns at once and prints nothing. Everything the run would have
+printed, errors included, is appended to the log file: `log_path` in the
+`[orangu-gguf]` section of `orangu-gguf.conf`, else `orangu-gguf.log` in the
+directory the run was started from.
+
+```ini
+[orangu-gguf]
+log_path = ~/logs/orangu-gguf.log
+```
+
+A run's first line in the log has the time, the process id to stop it with,
+and its arguments. Progress that a terminal shows on one changing line is
+written as a line at most every ten seconds.
+
+Only what keeps the run from starting is reported on the terminal, with a
+non-zero exit: options that do not parse, or a log file that cannot be
+written. Later errors, such as a manifest that does not exist, are in the
+log. There is nobody to ask, so `--virtual` needs `--force` to replace a file.
+
+`--background` is not available on Windows.
 
 ## Converting a Hugging Face checkpoint
 
@@ -1959,6 +1991,7 @@ secret = a-long-shared-secret
 | Key | Default | Meaning |
 |:---|:---|:---|
 | `models` | `[orangu-server].models` | The models directory checkpoints are found in and downloaded to |
+| `log_path` | `orangu-gguf.log` in the current directory | The file a `--background` run writes its output to; see [In the background](#in-the-background) |
 
 `[workers]`:
 

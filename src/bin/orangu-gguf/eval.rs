@@ -330,11 +330,11 @@ fn compare(
         &Compared::decode,
         &mut |i, c| {
             out.add(c);
-            eprint!(
-                "\rKL {:.4} after {} of {total} chunks",
+            crate::background::progress_stderr(format_args!(
+                "KL {:.4} after {} of {total} chunks",
                 out.measured.mean(),
                 i + 1
-            );
+            ));
             Ok(())
         },
     )?;

@@ -1390,13 +1390,12 @@ pub fn run(
         |plan| by_name[plan.name.as_str()].weights(&weights, plan.ggml_type),
         &|plan| matrix.and_then(|m| m.for_plan(plan)),
         &|n, total, plan| {
-            print!(
-                "\r  writing {}/{total} {} as {}    ",
+            crate::background::progress(format_args!(
+                "  writing {}/{total} {} as {}    ",
                 n + 1,
                 plan.name,
                 quant::type_name(plan.ggml_type)
-            );
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            ));
         },
     )?;
     println!(
