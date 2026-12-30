@@ -1615,7 +1615,21 @@ pub async fn chat_completions(
         Ok(on) => on,
         Err(message) => return invalid_request(message),
     };
-    let served = super::attach::named(&state, req.model.as_ref().and_then(|m| m.as_str()));
+    let served = match super::attach::select(&state, req.model.as_ref().and_then(|m| m.as_str())) {
+        Ok(served) => served,
+        Err(message) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found",
+                }})),
+            )
+                .into_response();
+        }
+    };
     if let Some(served) = served
         && let Err(refused) = served
             .attach_to_chat(&state.engine.tokenizer, &mut req.messages)

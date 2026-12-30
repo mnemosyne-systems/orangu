@@ -2001,6 +2001,8 @@ pub struct ModelSupport {
     /// (`crate::virtual_model`): it is served beside its base, and is
     /// nothing to load.
     pub virtual_on: Option<String>,
+    /// The API name declared by a valid virtual model file.
+    pub virtual_name: Option<String>,
 }
 
 impl ModelSupport {
@@ -2031,6 +2033,9 @@ impl ModelSupport {
     pub fn cell(&self) -> String {
         let arch = self.architecture.as_deref().unwrap_or("unknown");
         if let Some(base) = &self.virtual_on {
+            if let Some(name) = &self.virtual_name {
+                return format!("Virtual ({base}, model: {name})");
+            }
             return format!("Virtual ({base})");
         }
         if let Some(model) = self.companion_of {
@@ -2059,6 +2064,7 @@ mod support_cell_tests {
             audio: arch == "qwen3tts",
             companion_of: super::companion_of(arch),
             virtual_on: None,
+            virtual_name: None,
         }
     }
 
@@ -2084,6 +2090,11 @@ mod support_cell_tests {
         let mut virtual_model = support(crate::virtual_model::ARCHITECTURE, false, None);
         virtual_model.virtual_on = Some("user/base:Q4_K_M".to_string());
         assert_eq!(virtual_model.cell(), "Virtual (user/base:Q4_K_M)");
+        virtual_model.virtual_name = Some("handbook".to_string());
+        assert_eq!(
+            virtual_model.cell(),
+            "Virtual (user/base:Q4_K_M, model: handbook)"
+        );
         assert!(!virtual_model.selectable(super::Dimming::Unsupported));
         assert!(!virtual_model.selectable(super::Dimming::TextModels));
     }
@@ -3599,6 +3610,7 @@ mod tests {
             audio: false,
             companion_of: None,
             virtual_on: None,
+            virtual_name: None,
         }];
         let output = format_groups_with_last_used(
             &groups,

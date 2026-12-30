@@ -338,7 +338,7 @@ async fn a_directory_reaches_the_reply_on_every_chat_api() {
     source.check().await.unwrap();
     let server = Server::start(vec![("handbook", Arc::new(source))]).await;
 
-    for (model, reply) in [("handbook", "FOUND"), (BASE, "NOTHING"), ("any", "NOTHING")] {
+    for (model, reply) in [("handbook", "FOUND"), (BASE, "NOTHING")] {
         let chat = server.json("/v1/chat/completions", question(model)).await;
         assert_eq!(chat["choices"][0]["message"]["content"], reply, "{chat}");
         assert_eq!(
@@ -399,6 +399,46 @@ async fn a_directory_reaches_the_reply_on_every_chat_api() {
         assert!(text.contains("directory data source"), "{text}");
         assert_eq!(server.post(path, question(BASE)).await.0, 200);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_chat_model_does_not_fall_back_when_virtual_models_are_served() {
+    let source = Arc::new(Memory::new(Vec::new()));
+    let server = Server::start(vec![("handbook", source)]).await;
+    for path in [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/apply-template",
+    ] {
+        let (status, text) = server.post(path, question("hanbook")).await;
+        assert_eq!(status, 404, "{path}: {text}");
+        assert!(
+            text.contains("hanbook") && text.contains("/v1/models"),
+            "{text}"
+        );
+        assert_eq!(server.post(path, question(BASE)).await.0, 200);
+    }
+    let (status, text) = server
+        .post(
+            "/v1/responses",
+            json!({"model": "hanbook", "input": "What is the code word?"}),
+        )
+        .await;
+    assert_eq!(status, 404, "{text}");
+
+    let mut omitted = question(BASE);
+    omitted.as_object_mut().unwrap().remove("model");
+    assert_eq!(server.post("/v1/chat/completions", omitted).await.0, 200);
+
+    let plain = Server::start(Vec::new()).await;
+    assert_eq!(
+        plain
+            .post("/v1/chat/completions", question("alias"))
+            .await
+            .0,
+        200
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

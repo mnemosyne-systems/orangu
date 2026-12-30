@@ -394,6 +394,27 @@ pub(super) fn named<'a>(state: &'a AppState, model: Option<&str>) -> Option<&'a 
     state.virtual_models.iter().find(|v| v.model.name == model)
 }
 
+/// Resolves a model for an endpoint that can attach data sources.
+pub(super) fn select<'a>(
+    state: &'a AppState,
+    model: Option<&str>,
+) -> Result<Option<&'a Arc<Virtual>>, String> {
+    let Some(model) = model.filter(|model| !model.is_empty()) else {
+        return Ok(None);
+    };
+    let served = named(state, Some(model));
+    if served.is_none()
+        && model != state.model_label
+        && !state.virtual_models.is_empty()
+        && !crate::workers::node::counts_demand()
+    {
+        let name = &model[..model.floor_char_boundary(256)];
+        log::warn!("refusing unserved model {name:?}");
+        return Err(format!("model {name:?} is not served here; see /v1/models"));
+    }
+    Ok(served)
+}
+
 /// Why `endpoint` refuses a request naming a virtual model, if it names one:
 /// a bare prompt has no message to attach to, and answering from the base
 /// model alone would look like an answer from the data.
