@@ -826,7 +826,17 @@ mod tests {
         // Without the server the words still decide.
         served.abort();
         let _ = served.await;
-        assert_eq!(sources(&ask(&source, "vacation").await), ["b.md"]);
+        // A connection that is open closes on its own, and may answer until
+        // it has.
+        let mut found = ask(&source, "vacation").await;
+        for _ in 0..200 {
+            if found.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            found = ask(&source, "vacation").await;
+        }
+        assert_eq!(sources(&found), ["b.md"]);
         let error = format!("{:#}", open().check().await.unwrap_err());
         assert!(error.contains("embeddings"), "{error}");
     }
