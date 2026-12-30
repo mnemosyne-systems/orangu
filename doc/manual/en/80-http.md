@@ -161,8 +161,9 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 
 `model` picks a virtual model on this server, and nothing else: a request
 naming one gets its data sources attached (the *Virtual models* chapter), and
-`503` when one of them does not answer. On a server without a channel, any
-other name is answered by the loaded model.
+`503` when one of them does not answer. On a standalone server serving virtual
+models, endpoints that attach passages return `404` for unknown names. A
+standalone server serving only the base model answers any name with that model.
 
 ### Endpoints at a glance
 
@@ -1217,7 +1218,7 @@ message's `id`.
 
 | Field | Default | |
 | :-- | :-- | :-- |
-| `model` | the served model | echoed back in the response; any value is served by the one model this process has |
+| `model` | the served model | selects a virtual model when named and is echoed in the response |
 | `messages` | `[]` | `user`/`assistant` turns; `content` a string or a list of blocks |
 | `system` | none | a string, or a list of `text` blocks |
 | `max_tokens` | `8192` | cap on the answer |

@@ -6138,12 +6138,19 @@ pub(crate) fn model_support(
             let mut architecture = None;
             let mut unsupported_quant = None;
             let mut virtual_on = None;
+            let mut virtual_name = None;
             for path in &group.paths {
                 let Ok(gguf) = GgufFile::open_summary(path) else {
                     continue;
                 };
-                virtual_on = virtual_on
-                    .or_else(|| orangu::virtual_model::base_of(&gguf).map(str::to_string));
+                if virtual_on.is_none()
+                    && let Some(base) = orangu::virtual_model::base_of(&gguf)
+                {
+                    virtual_on = Some(base.to_string());
+                    virtual_name = orangu::virtual_model::VirtualModel::from_gguf(&gguf)
+                        .ok()
+                        .map(|model| model.name);
+                }
                 let (arch, bad_quant) = engine::loader::model_load_support(&gguf);
                 architecture = architecture.or(arch);
                 unsupported_quant = unsupported_quant.or(bad_quant);
@@ -6165,6 +6172,7 @@ pub(crate) fn model_support(
                 audio: required == Some(config::Role::Audio),
                 companion_of,
                 virtual_on,
+                virtual_name,
             }
         })
         .collect()

@@ -82,8 +82,9 @@ curl -s localhost:8100/v1/chat/completions -H 'Content-Type: application/json' \
 ```
 
 The startup banner has a `Virtual` row for each virtual model, and
-`orangu-server list` shows the file as `Virtual (<base model>)`. It is not a
-model to start the server with.
+`orangu-server list` shows the file as `Virtual (<base model>, model: <name>)`.
+Use the name after `model:` in API requests. Start the server with the base
+model.
 
 What the manifest's fields mean, and how to choose a base model, is in the
 *Virtual model internals* chapter.
@@ -92,6 +93,8 @@ What the manifest's fields mean, and how to choose a base model, is in the
 
 A request naming the virtual model gets its data sources. One naming the base
 model, or nothing, gets none. Both are served by the same loaded weights.
+On a standalone server serving virtual models, an unknown name on an endpoint
+that can attach passages returns `404`. Use `/v1/models` to find the served names.
 
 | Endpoint | With a virtual model's name |
 |:---|:---|

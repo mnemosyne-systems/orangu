@@ -1064,7 +1064,9 @@ async fn prepare(
         .map_err(|message| Box::new(error_response(StatusCode::BAD_REQUEST, message)))?;
     // Before anything rewrites a message: what is remembered of a turn is
     // found by the message as the client sends it.
-    let attached = match crate::http::attach::named(state, model) {
+    let selected = crate::http::attach::select(state, model)
+        .map_err(|message| Box::new(error_response(StatusCode::NOT_FOUND, message)))?;
+    let attached = match selected {
         Some(served) => {
             // A reply held to a format has nowhere to put a citation.
             let cited = !matches!(output_schema(&fields), Ok(Some(_)));

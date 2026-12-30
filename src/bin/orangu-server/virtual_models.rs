@@ -224,6 +224,21 @@ mod tests {
     }
 
     #[test]
+    fn inventory_shows_the_manifest_name_alongside_the_file() {
+        let models = Models::new(true);
+        models.add("documents.gguf", "handbook", "base.gguf", &["directory"]);
+        let files = orangu::model_spec::scan_models_dir(models.0.path()).unwrap();
+        let groups = orangu::model_spec::group_models(&files);
+        let support = crate::model_support(&groups);
+        let (_, virtual_model) = groups
+            .iter()
+            .zip(support)
+            .find(|(group, _)| group.representative_path == models.path("documents.gguf"))
+            .unwrap();
+        assert_eq!(virtual_model.cell(), "Virtual (base.gguf, model: handbook)");
+    }
+
+    #[test]
     fn sections_of_one_kind_feed_one_model_or_several() {
         let models = Models::new(true);
         models.add("a.gguf", "a", "base.gguf", &["postgresql", "directory"]);

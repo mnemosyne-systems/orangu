@@ -1255,7 +1255,11 @@ pub async fn apply_template(
             .into_response();
     };
     let model = req.model.as_ref().and_then(|model| model.as_str());
-    if let Some(served) = super::attach::named(&state, model)
+    let served = match super::attach::select(&state, model) {
+        Ok(served) => served,
+        Err(message) => return (StatusCode::NOT_FOUND, message).into_response(),
+    };
+    if let Some(served) = served
         && let Err(refused) = served
             .attach_to_chat(&state.engine.tokenizer, &mut req.messages)
             .await
