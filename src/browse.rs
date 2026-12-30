@@ -59,18 +59,30 @@ fn without_fragment(url: &str) -> &str {
     url.split_once('#').map_or(url, |(page, _)| page)
 }
 
-/// Splits `text` into parts of about `limit` characters on line boundaries.
+/// Splits `text` into parts of at most `limit` characters, keeping line
+/// boundaries where possible.
 fn split_parts(text: &str, limit: usize) -> Vec<String> {
+    assert!(limit > 0);
     let mut parts = Vec::new();
     let mut part = String::new();
-    for line in text.lines() {
-        if !part.is_empty() && part.chars().count() + line.chars().count() > limit {
+    let mut part_chars = 0;
+    for mut line in text.split_inclusive('\n') {
+        let mut line_chars = line.chars().count();
+        if part_chars > 0 && part_chars + line_chars > limit {
             parts.push(std::mem::take(&mut part));
+            part_chars = 0;
+        }
+        while line_chars > limit {
+            let end = line.char_indices().nth(limit).unwrap().0;
+            let (chunk, rest) = line.split_at(end);
+            parts.push(chunk.to_owned());
+            line = rest;
+            line_chars -= limit;
         }
         part.push_str(line);
-        part.push('\n');
+        part_chars += line_chars;
     }
-    if !part.trim().is_empty() || parts.is_empty() {
+    if !part.is_empty() || parts.is_empty() {
         parts.push(part);
     }
     parts
@@ -566,9 +578,24 @@ mod tests {
         let text = "line of text\n".repeat(1_000);
         let parts = split_parts(&text, 1_000);
         assert!(parts.len() > 10);
-        assert!(parts.iter().all(|p| p.chars().count() <= 1_000 + 13));
+        assert!(parts.iter().all(|p| p.chars().count() <= 1_000));
         assert_eq!(parts.concat(), text);
         assert_eq!(split_parts("", 10), [""]);
+    }
+
+    #[test]
+    fn single_line_json_is_split_without_losing_unicode_text() {
+        let text = format!(r#"{{"message":"{}"}}"#, "é🧪".repeat(PART_CHARS));
+        let page = render_text(&text, "https://example.com/payload.json");
+
+        assert_eq!(page.parts.len(), 3);
+        assert!(
+            page.parts
+                .iter()
+                .all(|part| part.chars().count() <= PART_CHARS)
+        );
+        assert_eq!(page.parts.concat(), text);
+        assert!(show(&page, 1, false).unwrap().contains("next: part=2"));
     }
 
     /// A tiny site: `/` links to `/b`; `/b` is plain text. Each path may be

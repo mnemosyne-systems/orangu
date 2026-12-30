@@ -702,7 +702,8 @@ excerpt, and names the engine that answered.
 | `link` | link number `link` of the current page |
 | `part` | part `part` of the current page (with `url` or `link`: of that page) |
 
-A page is rendered to text once and split into parts of about 6,000
+A page is rendered to text once and split into parts of up to 6,000
+characters. Parts prefer line boundaries and split longer lines between
 characters. Each part ends with the links it mentions, numbered and made
 absolute (anchors into the same page are left out), so the next step is
 `link: 7` rather than a copied URL. HTML, plain text, JSON and PDF pages can be
