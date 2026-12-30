@@ -24,15 +24,16 @@
     <h1>orangu-server</h1>
     <!-- Password managers want a user name to file the password under. -->
     <input type="text" name="username" value="orangu" autocomplete="username" hidden>
-    <label for="sign-in-password">Password</label>
-    <div id="sign-in-field">
+    <label for="sign-in-password" {{PASSWORD_HIDDEN}}>Password</label>
+    <div id="sign-in-field" {{PASSWORD_HIDDEN}}>
       <input id="sign-in-password" type="password" name="password" autocomplete="current-password" autocapitalize="none" spellcheck="false" required autofocus>
       <button id="sign-in-eye" type="button" aria-label="Show password" title="Show password" aria-pressed="false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><line id="sign-in-eye-slash" x1="3" y1="3" x2="21" y2="21"/></svg>
       </button>
     </div>
-    <p id="sign-in-error" role="alert"></p>
-    <button id="sign-in-btn" type="submit">Sign in</button>
+    <p id="sign-in-error" role="alert">{{ERROR}}</p>
+    <button id="sign-in-btn" type="submit" {{PASSWORD_HIDDEN}}>Sign in</button>
+    <a id="sign-in-keycloak" href="/api/sign-in/keycloak" {{KEYCLOAK_HIDDEN}}>Sign in with Keycloak</a>
   </form>
 </main>
 <script>
@@ -66,7 +67,7 @@
           body: JSON.stringify({ password: password.value }),
         });
         if (res.ok) {
-          location.reload();
+          location.replace("/");
           return;
         }
         error.textContent = await res.text();

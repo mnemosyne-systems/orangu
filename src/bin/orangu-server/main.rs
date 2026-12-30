@@ -855,6 +855,7 @@ struct Prepared {
     /// The console's password (`ServerConfiguration::web_password`), and the
     /// names it answers to (`[web].allowed_hosts`).
     web_password: Option<String>,
+    web_keycloak: Option<config::KeycloakConfiguration>,
     web_allowed_hosts: Vec<String>,
     /// The names the metrics listener answers to — see
     /// [`metrics_allowed_hosts`].
@@ -3792,6 +3793,7 @@ fn prepare(args: Args) -> Result<Prepared> {
         workers_banner: workers_banner(&conf),
         api_key: conf.api_key.clone(),
         web_password: conf.web_password().map(str::to_string),
+        web_keycloak: conf.web_access.keycloak.clone(),
         web_allowed_hosts: conf.web_access.allowed_hosts.clone(),
         metrics_allowed_hosts: metrics_allowed_hosts(&conf),
         api_data: conf.api_data.clone(),
@@ -3960,6 +3962,7 @@ fn prepare_audio(start: AudioStart<'_>) -> Result<Prepared> {
         workers_banner: None,
         api_key: conf.api_key.clone(),
         web_password: conf.web_password().map(str::to_string),
+        web_keycloak: conf.web_access.keycloak.clone(),
         web_allowed_hosts: conf.web_access.allowed_hosts.clone(),
         metrics_allowed_hosts: metrics_allowed_hosts(&conf),
         api_data: conf.api_data.clone(),
@@ -4044,7 +4047,7 @@ fn bind_listeners(
         if !open && config::is_public_host(web_bind) {
             log::warn!(
                 "orangu-server: the web console has no password, so only this machine can reach \
-                 it: set [web].password (or allow_open = yes) to serve it on {web_bind}"
+                 it: set [web].password or [keycloak] (or allow_open = yes) to serve it on {web_bind}"
             );
         }
         listener
@@ -5560,6 +5563,7 @@ async fn serve(prepared: Prepared) -> Result<()> {
     let Prepared {
         api_key,
         web_password,
+        web_keycloak,
         web_allowed_hosts,
         metrics_allowed_hosts,
         api_data,
@@ -5783,7 +5787,10 @@ async fn serve(prepared: Prepared) -> Result<()> {
         // how to answer it is documented, not reprinted here — see `gate`.
         log::info!("API key    {}", gate(has_api_key));
         if web_listener.is_some() {
-            log::info!("UI sign-in {}", gate(web_password.is_some()));
+            log::info!(
+                "UI sign-in {}",
+                gate(web_password.is_some() || web_keycloak.is_some())
+            );
         }
         log::info!("TLS        {}", gate(tls_config.is_some()));
         log::info!("Speech     {}", gate(engine.speech.is_some()));
@@ -5869,16 +5876,27 @@ async fn serve(prepared: Prepared) -> Result<()> {
         // `WebState::project_licence` for why it is not read per render.
         let project_licence = orangu::license::Project::detect(&workspace);
         let web_addr = web_listener.local_addr()?;
-        let session_key = match &web_password {
-            Some(_) => web::auth::load_key().unwrap_or_else(|err| {
+        let asks = web_password.is_some() || web_keycloak.is_some();
+        let session_key = if asks {
+            web::auth::load_key().unwrap_or_else(|err| {
                 log::warn!(
                     "orangu-server: console sign-ins will not outlast this process: {err:#}"
                 );
                 rand::random()
-            }),
-            None => rand::random(),
+            })
+        } else {
+            rand::random()
         };
-        let open_to_network = web_password.is_none() && !web_addr.ip().is_loopback();
+        if web_keycloak
+            .as_ref()
+            .is_some_and(|k| k.admin_role.is_none())
+        {
+            log::warn!(
+                "orangu-server: [keycloak].admin_role is not set, so nobody who signs in through \
+                 Keycloak can load models or change this server's settings"
+            );
+        }
+        let open_to_network = !asks && !web_addr.ip().is_loopback();
         if open_to_network {
             log::warn!(
                 "orangu-server: the web console on {web_addr} has no password: anyone who can \
@@ -5887,6 +5905,7 @@ async fn serve(prepared: Prepared) -> Result<()> {
         }
         let access = Arc::new(web::auth::Access::new(
             web_password,
+            web_keycloak,
             session_key,
             &web_allowed_hosts,
             web_addr.port(),

@@ -48,6 +48,9 @@ pub const DEFAULT_DRAFT_TOKENS: usize = 4;
 /// all, which is what `--init` writes when the web console is declined.
 pub const WEB_SECTION: &str = "web";
 
+/// Signing in to the web console through Keycloak.
+pub const KEYCLOAK_SECTION: &str = "keycloak";
+
 /// The dedicated Prometheus listener's own section, mirroring [`WEB_SECTION`]:
 /// its *presence* is what enables the listener. A config with no
 /// `[prometheus]` section binds no third listener at all.
@@ -627,6 +630,148 @@ pub struct WebAccess {
     /// addresses and the machine's own name, such as the one a reverse proxy
     /// serves it under.
     pub allowed_hosts: Vec<String>,
+    /// `[keycloak]`: people sign in with an account of their own.
+    pub keycloak: Option<KeycloakConfiguration>,
+}
+
+/// The `[keycloak]` section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeycloakConfiguration {
+    /// Keycloak's address, without a final slash.
+    pub url: String,
+    pub realm: String,
+    pub client_id: String,
+    /// `None` for a public client. `ORANGU_KEYCLOAK_SECRET` overrides it.
+    pub client_secret: Option<String>,
+    /// The role it takes to sign in; `None` lets in the whole realm.
+    pub role: Option<String>,
+    /// The role it takes to change the server; `None` lets nobody.
+    pub admin_role: Option<String>,
+    /// The console's address as browsers see it, without a final slash.
+    /// `None` takes it from each request.
+    pub console_url: Option<String>,
+}
+
+impl KeycloakConfiguration {
+    pub fn issuer(&self) -> String {
+        format!("{}/realms/{}", self.url, self.realm)
+    }
+
+    pub(crate) fn parse(section: &HashMap<String, String>) -> Result<Self> {
+        const KEYS: [&str; 7] = [
+            "url",
+            "realm",
+            "client_id",
+            "client_secret",
+            "role",
+            "admin_role",
+            "console_url",
+        ];
+        // A misspelt `role` would let in everyone.
+        if let Some(key) = section.keys().find(|key| !KEYS.contains(&key.as_str())) {
+            bail!(
+                "[{KEYCLOAK_SECTION}].{key} is not a setting of this section, which has {}",
+                KEYS.join(", ")
+            );
+        }
+        let optional = |key: &str| {
+            section
+                .get(key)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let required = |key: &str| {
+            optional(key).ok_or_else(|| anyhow!("[{KEYCLOAK_SECTION}].{key} must be set"))
+        };
+        let realm = required("realm")?;
+        if !realm
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.~".contains(c))
+        {
+            bail!(
+                "invalid value for [{KEYCLOAK_SECTION}].realm: '{realm}' (expected letters, \
+                 digits, - _ . and ~)"
+            );
+        }
+        let url = keycloak_url("url", &required("url")?)?;
+        if sent_in_clear(&url) {
+            bail!(
+                "[{KEYCLOAK_SECTION}].url must be https:// unless Keycloak runs on this machine: \
+                 its answers decide who is let in"
+            );
+        }
+        let console_url = optional("console_url")
+            .map(|value| {
+                let url = keycloak_url("console_url", &value)?;
+                if url.matches('/').count() > 2 {
+                    bail!("[{KEYCLOAK_SECTION}].console_url cannot have a path");
+                }
+                Ok(url)
+            })
+            .transpose()?;
+        Ok(Self {
+            url,
+            realm,
+            client_id: required("client_id")?,
+            client_secret: std::env::var("ORANGU_KEYCLOAK_SECRET")
+                .ok()
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty())
+                .or_else(|| optional("client_secret")),
+            role: optional("role"),
+            admin_role: optional("admin_role"),
+            console_url,
+        })
+    }
+
+    /// The name in `console_url`, which the console has to answer to.
+    pub fn console_host(&self) -> Option<&str> {
+        self.console_url.as_deref().map(url_host)
+    }
+}
+
+/// Whether what is sent to `url` crosses a network without TLS.
+pub fn sent_in_clear(url: &str) -> bool {
+    reqwest::Url::parse(url).map_or(true, |url| {
+        url.scheme() != "https"
+            && url
+                .host_str()
+                .is_none_or(|host| is_public_host(host.trim_matches(['[', ']'])))
+    })
+}
+
+fn keycloak_url(key: &str, value: &str) -> Result<String> {
+    let invalid = || {
+        anyhow!(
+            "invalid value for [{KEYCLOAK_SECTION}].{key}: '{value}' (expected an address such \
+             as https://name.example.com)"
+        )
+    };
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    let plain = matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if !plain {
+        return Err(invalid());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// The host of a URL [`keycloak_url`] has accepted, without brackets.
+fn url_host(url: &str) -> &str {
+    let authority = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    }
 }
 
 /// `[prometheus]`'s answers to who may read the metrics listener, which
@@ -672,18 +817,22 @@ pub(crate) fn parse_allowed_hosts(section: &str, value: &str) -> Result<Vec<Stri
 }
 
 impl ServerConfiguration {
-    /// The password the console asks for: its own, else the API's key.
+    /// The password the console asks for: its own, else the API's key, which
+    /// does not open a console people sign in to through Keycloak.
     pub fn web_password(&self) -> Option<&str> {
-        self.web_access
-            .password
-            .as_deref()
-            .or(self.api_key.as_deref())
+        let api_key = match self.web_access.keycloak {
+            Some(_) => None,
+            None => self.api_key.as_deref(),
+        };
+        self.web_access.password.as_deref().or(api_key)
     }
 
     /// Whether the console may be bound where other machines reach it: with
-    /// a password, or when `[web].allow_open` says it needs none.
+    /// a password or Keycloak, or when `[web].allow_open` says it needs none.
     pub fn web_may_be_public(&self) -> bool {
-        self.web_access.allow_open || self.web_password().is_some()
+        self.web_access.allow_open
+            || self.web_access.keycloak.is_some()
+            || self.web_password().is_some()
     }
 }
 
@@ -1318,6 +1467,10 @@ pub fn load_server_configuration(
             Some(value) => parse_allowed_hosts(WEB_SECTION, value)?,
             None => Vec::new(),
         },
+        keycloak: sections
+            .remove(KEYCLOAK_SECTION)
+            .map(|section| KeycloakConfiguration::parse(&section))
+            .transpose()?,
     };
     let (web, web_host, web_host_explicit, reexec, delete, download) = match web_section {
         Some(web_section) => {
@@ -2392,6 +2545,7 @@ impl McpConfiguration {
         if [
             SERVER_SECTION,
             WEB_SECTION,
+            KEYCLOAK_SECTION,
             PROMETHEUS_SECTION,
             WORKERS_SECTION,
         ]
@@ -2558,6 +2712,7 @@ pub fn load_mcp_servers(path: &Path) -> Result<Vec<McpConfiguration>> {
     let mut sections = parse_ini_sections(&contents)?;
     sections.remove(SERVER_SECTION);
     sections.remove(WEB_SECTION);
+    sections.remove(KEYCLOAK_SECTION);
     sections.remove(PROMETHEUS_SECTION);
     sections.remove(WORKERS_SECTION);
     sections.retain(|name, _| !datasource::is_section(name));
@@ -4101,6 +4256,68 @@ mod tests {
         assert_eq!(conf.web_password(), None);
         assert!(conf.web_may_be_public());
         assert!(load("", "allow_open = perhaps").is_err());
+    }
+
+    #[test]
+    fn keycloak_opens_the_console_and_shuts_out_the_api_key() {
+        let load = |web: &str, keycloak: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                file,
+                "[orangu-server]\nmodels = /srv/models\napi_key = key\n[web]\n{web}\n\
+                 [keycloak]\n{keycloak}"
+            )
+            .unwrap();
+            load_server_configuration(file.path(), None, false)
+        };
+        const BASE: &str = "realm = orangu\nclient_id = console\n";
+
+        let conf = load("", &format!("url = https://sso.example.com/\n{BASE}")).unwrap();
+        assert!(conf.web_may_be_public());
+        assert_eq!(conf.web_password(), None);
+        assert!(conf.mcp_servers.is_empty());
+        let keycloak = conf.web_access.keycloak.unwrap();
+        assert_eq!(keycloak.issuer(), "https://sso.example.com/realms/orangu");
+        assert_eq!((keycloak.role, keycloak.admin_role), (None, None));
+
+        let conf = load(
+            "password = own",
+            &format!(
+                "url = http://127.0.0.1:8080/auth\n{BASE}role = user\nadmin_role = boss\n\
+                 console_url = https://Console.example.com:8443/"
+            ),
+        )
+        .unwrap();
+        assert_eq!(conf.web_password(), Some("own"));
+        let keycloak = conf.web_access.keycloak.unwrap();
+        assert_eq!(keycloak.url, "http://127.0.0.1:8080/auth");
+        assert_eq!(keycloak.admin_role.as_deref(), Some("boss"));
+        assert_eq!(keycloak.console_host(), Some("console.example.com"));
+
+        for (bad, named) in [
+            (BASE.to_string(), "[keycloak].url"),
+            (
+                "url = https://sso.example.com\nrealm = r".into(),
+                "client_id",
+            ),
+            (format!("url = http://sso.example.com\n{BASE}"), "https://"),
+            (format!("url = sso.example.com\n{BASE}"), "[keycloak].url"),
+            (
+                format!("url = https://sso.example.com\n{BASE}roles = x"),
+                "roles",
+            ),
+            (
+                format!("url = https://s.example.com\n{BASE}console_url = https://c.example.com/x"),
+                "path",
+            ),
+            (
+                "url = https://s.example.com\nrealm = a/b\nclient_id = c".into(),
+                "realm",
+            ),
+        ] {
+            let err = load("", &bad).unwrap_err().to_string();
+            assert!(err.contains(named), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -42,6 +42,8 @@ use std::{
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use uuid::Uuid;
 
+use super::auth::Caller;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionMessage {
     pub role: String,
@@ -133,6 +135,9 @@ pub struct Session {
     /// question.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_given: bool,
+    /// Who the chat belongs to, by Keycloak's id; nobody without Keycloak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// What one answer took.
@@ -250,7 +255,7 @@ fn session_activity_path(id: &Uuid) -> Result<PathBuf> {
     Ok(session_dir(id)?.join("session.json"))
 }
 
-pub fn create_session() -> Result<Session> {
+pub fn create_session(owner: Option<&str>) -> Result<Session> {
     let now = unix_now();
     let session = Session {
         id: Uuid::new_v4().to_string(),
@@ -263,6 +268,7 @@ pub fn create_session() -> Result<Session> {
         replacing_last_turn: false,
         settings: ChatSettings::default(),
         title_given: false,
+        owner: owner.map(str::to_string),
     };
     save_session(&session)?;
     Ok(session)
@@ -466,14 +472,26 @@ pub fn load_session(id: &str) -> Result<Session> {
     serde_json::from_str(&contents).with_context(|| format!("session '{id}' is corrupt"))
 }
 
-#[cfg(test)]
-pub fn list_sessions() -> Result<Vec<SessionSummary>> {
-    search_sessions("")
+/// Who the chat `id` belongs to.
+pub fn owner(id: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Owned {
+        #[serde(default)]
+        owner: Option<String>,
+    }
+    let uuid = Uuid::parse_str(id).map_err(|_| anyhow!("'{id}' is not a valid session id"))?;
+    let contents = fs::read_to_string(session_chat_path(&uuid)?)?;
+    Ok(serde_json::from_str::<Owned>(&contents)?.owner)
 }
 
-/// The chats whose title or messages contain `query` (ignoring case), as
-/// [`list_sessions`] lists them; an empty query lists them all.
-pub fn search_sessions(query: &str) -> Result<Vec<SessionSummary>> {
+#[cfg(test)]
+pub fn list_sessions() -> Result<Vec<SessionSummary>> {
+    search_sessions("", &Caller::Everyone)
+}
+
+/// `caller`'s chats whose title or messages contain `query` (ignoring case),
+/// as [`list_sessions`] lists them; an empty query lists them all.
+pub fn search_sessions(query: &str, caller: &Caller) -> Result<Vec<SessionSummary>> {
     let needle = query.trim().to_lowercase();
     let dir = sessions_dir()?;
     let mut summaries = Vec::new();
@@ -491,7 +509,7 @@ pub fn search_sessions(query: &str) -> Result<Vec<SessionSummary>> {
         // A session with no messages was created (e.g. by New Chat, or on
         // first page load) but never actually used — not worth surfacing
         // in History.
-        if session.messages.is_empty() {
+        if session.messages.is_empty() || !caller.may_open(session.owner.as_deref()) {
             continue;
         }
         let mut snippet = None;
@@ -608,7 +626,8 @@ pub const EXPORT_FORMAT: &str = "orangu-chat";
 /// The chat `id` and its files as a [`SessionExport`].
 pub fn export_session(id: &str) -> Result<SessionExport> {
     use base64::Engine as _;
-    let session = load_session(id)?;
+    let mut session = load_session(id)?;
+    session.owner = None;
     let mut files = std::collections::BTreeMap::new();
     let dir = session_dir(&Uuid::parse_str(id)?)?.join("files");
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -632,9 +651,9 @@ pub fn export_session(id: &str) -> Result<SessionExport> {
     })
 }
 
-/// A new chat made from an exported one, with its files; links to them in
+/// A new chat of `owner` made from an exported one, with its files; links to them in
 /// the messages are pointed at the new chat.
-pub fn import_session(export: SessionExport) -> Result<Session> {
+pub fn import_session(export: SessionExport, owner: Option<&str>) -> Result<Session> {
     use base64::Engine as _;
     if export.format != EXPORT_FORMAT {
         anyhow::bail!("not an exported orangu chat");
@@ -656,6 +675,7 @@ pub fn import_session(export: SessionExport) -> Result<Session> {
         version.assistant.content = rewrite(&version.assistant.content);
     }
     session.id = new_id.clone();
+    session.owner = owner.map(str::to_string);
     session.replacing_last_turn = false;
     if session.active_version >= session.turn_versions.len() {
         session.active_version = 0;
@@ -798,7 +818,7 @@ pub fn delete_session_dir(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deletes every session directory under `sessions_dir()` — the web
+/// Deletes every session directory of `caller` under `sessions_dir()` — the web
 /// console's **Clear all**. Best-effort per entry: a directory that can't
 /// be removed (a permission problem, a file another process still holds
 /// open on Windows) is skipped rather than abandoning the rest, since the
@@ -811,7 +831,7 @@ pub fn delete_session_dir(id: &str) -> Result<()> {
 /// leaving exactly the one the user is looking at behind is not what the
 /// button says. The browser starts a fresh session immediately afterwards,
 /// so nothing goes on writing into a directory that just went away.
-pub fn delete_all_sessions() -> Result<usize> {
+pub fn delete_all_sessions(caller: &Caller) -> Result<usize> {
     let dir = sessions_dir()?;
     let mut removed = 0;
     for entry in fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))? {
@@ -827,6 +847,11 @@ pub fn delete_all_sessions() -> Result<usize> {
         // here applies — anything else under `sessions/` was not put there
         // by this code and is not this button's to delete.
         if Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        if *caller != Caller::Everyone
+            && !owner(id).is_ok_and(|owner| caller.may_open(owner.as_deref()))
+        {
             continue;
         }
         if fs::remove_dir_all(&path).is_ok() {
@@ -1013,7 +1038,7 @@ mod tests {
     #[test]
     fn create_then_load_round_trips() {
         with_temp_home(|| {
-            let session = create_session().unwrap();
+            let session = create_session(None).unwrap();
             let loaded = load_session(&session.id).unwrap();
             assert_eq!(loaded.id, session.id);
             assert!(loaded.messages.is_empty());
@@ -1023,7 +1048,7 @@ mod tests {
     #[test]
     fn an_image_seed_is_kept_on_its_message() {
         with_temp_home(|| {
-            let mut session = create_session().unwrap();
+            let mut session = create_session(None).unwrap();
             append_turn_with_seed(
                 &mut session,
                 "a cat",
@@ -1056,7 +1081,7 @@ mod tests {
     #[test]
     fn append_turn_sets_title_from_first_message_only() {
         with_temp_home(|| {
-            let mut session = create_session().unwrap();
+            let mut session = create_session(None).unwrap();
             append_turn(
                 &mut session,
                 "What is Rust?",
@@ -1086,7 +1111,7 @@ mod tests {
     #[test]
     fn chat_settings_are_kept_with_the_chat() {
         with_temp_home(|| {
-            let mut session = create_session().unwrap();
+            let mut session = create_session(None).unwrap();
             let settings = ChatSettings {
                 model: "handbook".into(),
                 system_prompt: "Answer in French.".into(),
@@ -1131,7 +1156,7 @@ mod tests {
     #[test]
     fn history_search_rename_and_export_round_trip() {
         with_temp_home(|| {
-            let mut session = create_session().unwrap();
+            let mut session = create_session(None).unwrap();
             append_turn(
                 &mut session,
                 "Tell me about otters",
@@ -1142,14 +1167,14 @@ mod tests {
                 None,
             )
             .unwrap();
-            let mut other = create_session().unwrap();
+            let mut other = create_session(None).unwrap();
             append_turn(&mut other, "Weather?", Vec::new(), "Rain.", "", None, None).unwrap();
 
             // By title, and by message text with a snippet.
-            let by_title = search_sessions("OTTERS").unwrap();
+            let by_title = search_sessions("OTTERS", &Caller::Everyone).unwrap();
             assert_eq!(by_title.len(), 1);
             assert_eq!(by_title[0].snippet, None);
-            let by_text = search_sessions("kelp").unwrap();
+            let by_text = search_sessions("kelp", &Caller::Everyone).unwrap();
             assert_eq!(by_text.len(), 1);
             assert!(
                 by_text[0]
@@ -1158,8 +1183,12 @@ mod tests {
                     .unwrap()
                     .contains("kelp forests")
             );
-            assert_eq!(search_sessions("").unwrap().len(), 2);
-            assert!(search_sessions("zebra").unwrap().is_empty());
+            assert_eq!(search_sessions("", &Caller::Everyone).unwrap().len(), 2);
+            assert!(
+                search_sessions("zebra", &Caller::Everyone)
+                    .unwrap()
+                    .is_empty()
+            );
 
             rename_session(&session.id, "  Otter   notes ").unwrap();
             assert!(rename_session(&session.id, "   ").is_err());
@@ -1179,7 +1208,7 @@ mod tests {
             save_session(&stored).unwrap();
             let export = export_session(&session.id).unwrap();
             let json = serde_json::to_string(&export).unwrap();
-            let imported = import_session(serde_json::from_str(&json).unwrap()).unwrap();
+            let imported = import_session(serde_json::from_str(&json).unwrap(), None).unwrap();
             assert_ne!(imported.id, session.id);
             assert_eq!(imported.title, "Otter notes");
             assert_eq!(imported.messages.len(), 4);
@@ -1194,7 +1223,67 @@ mod tests {
 
             let mut wrong = export_session(&session.id).unwrap();
             wrong.format = "something".into();
-            assert!(import_session(wrong).is_err());
+            assert!(import_session(wrong, None).is_err());
+        });
+    }
+
+    #[test]
+    fn a_chat_is_its_owners_alone() {
+        use crate::web::keycloak::Person;
+        let person = |id: &str, admin| {
+            Caller::Person(Person {
+                id: id.to_string(),
+                name: id.to_string(),
+                admin,
+            })
+        };
+        let (ada, bob, boss) = (
+            person("ada", false),
+            person("bob", false),
+            person("boss", true),
+        );
+        with_temp_home(|| {
+            let chat = |owner| {
+                let mut session = create_session(owner).unwrap();
+                append_turn(&mut session, "Otters?", Vec::new(), "Yes.", "", None, None).unwrap();
+                session.id
+            };
+            let (adas, old) = (chat(Some("ada")), chat(None));
+            let listed = |caller: &Caller| {
+                let mut ids: Vec<String> = search_sessions("otters", caller)
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            assert_eq!(listed(&ada), [adas.as_str()]);
+            assert!(listed(&bob).is_empty());
+            assert_eq!(listed(&boss), [old.as_str()]);
+            assert_eq!(listed(&Caller::Operator), [old.as_str()]);
+            assert_eq!(listed(&Caller::Everyone).len(), 2);
+
+            // The owner outlives edits, does not leave with an export, and is
+            // not taken from an import.
+            rename_session(&adas, "Renamed").unwrap();
+            assert_eq!(owner(&adas).unwrap().as_deref(), Some("ada"));
+            let mut export = export_session(&adas).unwrap();
+            assert_eq!(export.session.owner, None);
+            export.session.owner = Some("ada".to_string());
+            let imported = import_session(export, Some("bob")).unwrap();
+            assert_eq!(owner(&imported.id).unwrap().as_deref(), Some("bob"));
+
+            assert_eq!(delete_all_sessions(&bob).unwrap(), 1);
+            assert_eq!(delete_all_sessions(&boss).unwrap(), 1);
+            assert_eq!(listed(&Caller::Everyone), [adas.as_str()]);
+
+            // One that cannot be read is nobody's.
+            let path = session_chat_path(&Uuid::parse_str(&adas).unwrap()).unwrap();
+            fs::write(path, "{").unwrap();
+            assert!(owner(&adas).is_err());
+            assert_eq!(delete_all_sessions(&boss).unwrap(), 0);
+            assert_eq!(delete_all_sessions(&Caller::Everyone).unwrap(), 1);
         });
     }
 
@@ -1234,7 +1323,7 @@ mod tests {
     #[test]
     fn edits_and_regenerations_are_versions_of_the_last_turn() {
         with_temp_home(|| {
-            let mut session = create_session().unwrap();
+            let mut session = create_session(None).unwrap();
             append_turn(&mut session, "First?", Vec::new(), "One.", "", None, None).unwrap();
             append_turn(&mut session, "Second?", Vec::new(), "Two.", "", None, None).unwrap();
             assert!(session.turn_versions.is_empty());
@@ -1291,7 +1380,7 @@ mod tests {
     #[test]
     fn only_an_answered_question_can_be_changed() {
         with_temp_home(|| {
-            let mut session = create_session().unwrap();
+            let mut session = create_session(None).unwrap();
             assert!(take_last_turn(&mut session).is_err());
             append_turn(&mut session, "Only?", Vec::new(), "Yes.", "", None, None).unwrap();
             take_last_turn(&mut session).unwrap();
@@ -1316,8 +1405,8 @@ mod tests {
     #[test]
     fn list_sessions_sorts_by_most_recently_updated() {
         with_temp_home(|| {
-            let mut a = create_session().unwrap();
-            let mut b = create_session().unwrap();
+            let mut a = create_session(None).unwrap();
+            let mut b = create_session(None).unwrap();
             a.messages.push(SessionMessage {
                 role: "user".to_string(),
                 content: "hi".to_string(),
@@ -1351,8 +1440,8 @@ mod tests {
     #[test]
     fn list_sessions_excludes_sessions_with_no_messages() {
         with_temp_home(|| {
-            let empty = create_session().unwrap();
-            let mut used = create_session().unwrap();
+            let empty = create_session(None).unwrap();
+            let mut used = create_session(None).unwrap();
             used.messages.push(SessionMessage {
                 role: "user".to_string(),
                 content: "hi".to_string(),
@@ -1390,7 +1479,7 @@ mod tests {
     #[test]
     fn save_session_marks_it_active_for_the_current_process() {
         with_temp_home(|| {
-            let session = create_session().unwrap();
+            let session = create_session(None).unwrap();
             // `create_session` -> `save_session` -> `mark_active`, recording
             // this test process's own (very much alive) pid.
             assert!(is_active(&session.id));
@@ -1415,6 +1504,7 @@ mod tests {
                 replacing_last_turn: false,
                 settings: ChatSettings::default(),
                 title_given: false,
+                owner: None,
             };
             let dir = session_dir(&id).unwrap();
             fs::create_dir_all(&dir).unwrap();
@@ -1430,7 +1520,7 @@ mod tests {
     #[test]
     fn is_active_is_false_for_a_pid_that_is_not_running() {
         with_temp_home(|| {
-            let session = create_session().unwrap();
+            let session = create_session(None).unwrap();
             let id = Uuid::parse_str(&session.id).unwrap();
             // Overwrite the just-written (genuinely active) marker with an
             // implausible pid — simulating a session left over by a server
@@ -1452,7 +1542,7 @@ mod tests {
     #[test]
     fn is_active_is_false_when_the_pid_was_reused_by_a_different_process() {
         with_temp_home(|| {
-            let session = create_session().unwrap();
+            let session = create_session(None).unwrap();
             let id = Uuid::parse_str(&session.id).unwrap();
             // Same (genuinely running) pid as the real marker, but a
             // start_time that can't possibly match this process's actual
@@ -1475,8 +1565,8 @@ mod tests {
     #[test]
     fn sweep_empty_sessions_removes_only_non_active_empty_ones() {
         with_temp_home(|| {
-            let empty_inactive = create_session().unwrap();
-            let mut used_inactive = create_session().unwrap();
+            let empty_inactive = create_session(None).unwrap();
+            let mut used_inactive = create_session(None).unwrap();
             used_inactive.messages.push(SessionMessage {
                 role: "user".to_string(),
                 content: "hi".to_string(),
@@ -1487,7 +1577,7 @@ mod tests {
                 reasoning: String::new(),
             });
             save_session(&used_inactive).unwrap();
-            let empty_active = create_session().unwrap();
+            let empty_active = create_session(None).unwrap();
 
             // Simulate `empty_inactive`/`used_inactive` belonging to a
             // server that has since exited, leaving `empty_active` as the
@@ -1517,8 +1607,8 @@ mod tests {
     #[test]
     fn list_sessions_for_prune_includes_empty_sessions() {
         with_temp_home(|| {
-            let empty = create_session().unwrap();
-            let mut used = create_session().unwrap();
+            let empty = create_session(None).unwrap();
+            let mut used = create_session(None).unwrap();
             used.messages.push(SessionMessage {
                 role: "user".to_string(),
                 content: "hi".to_string(),
@@ -1540,7 +1630,7 @@ mod tests {
     #[test]
     fn delete_session_dir_removes_it_and_rejects_bad_ids() {
         with_temp_home(|| {
-            let session = create_session().unwrap();
+            let session = create_session(None).unwrap();
             delete_session_dir(&session.id).unwrap();
             assert!(load_session(&session.id).is_err());
 
@@ -1555,8 +1645,8 @@ mod tests {
             // Both are active — `create_session` marked them for this very
             // process. Clear all must still take them: the console's own
             // current chat is one of the rows being cleared.
-            let empty = create_session().unwrap();
-            let mut used = create_session().unwrap();
+            let empty = create_session(None).unwrap();
+            let mut used = create_session(None).unwrap();
             used.messages.push(SessionMessage {
                 role: "user".to_string(),
                 content: "hi".to_string(),
@@ -1568,7 +1658,7 @@ mod tests {
             });
             save_session(&used).unwrap();
 
-            assert_eq!(delete_all_sessions().unwrap(), 2);
+            assert_eq!(delete_all_sessions(&Caller::Everyone).unwrap(), 2);
             assert!(load_session(&empty.id).is_err());
             assert!(load_session(&used.id).is_err());
             assert!(list_sessions().unwrap().is_empty());
@@ -1578,13 +1668,13 @@ mod tests {
     #[test]
     fn delete_all_sessions_leaves_non_session_entries_alone() {
         with_temp_home(|| {
-            let session = create_session().unwrap();
+            let session = create_session(None).unwrap();
             // Anything not named like a session id was not put here by this
             // code, and is not Clear all's to remove.
             let stray = sessions_dir().unwrap().join("notes");
             fs::create_dir_all(&stray).unwrap();
 
-            assert_eq!(delete_all_sessions().unwrap(), 1);
+            assert_eq!(delete_all_sessions(&Caller::Everyone).unwrap(), 1);
             assert!(load_session(&session.id).is_err());
             assert!(stray.is_dir());
         });

@@ -26,6 +26,7 @@
 
 pub mod attachments;
 pub mod auth;
+pub mod keycloak;
 pub mod mcp;
 pub mod mermaid;
 pub mod models;
@@ -38,7 +39,7 @@ pub mod tools;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Extension, Path, State},
     http::StatusCode,
     response::{Html, IntoResponse},
     routing::{get, post, put},
@@ -57,6 +58,7 @@ use crate::engine::chat_template::{ChatMessage, ChatTemplate};
 use crate::engine::generate::{Engine, FinishReason, GenerateRequest, StreamEvent};
 use crate::engine::image::ImageEvent;
 use crate::engine::sampling::SamplingParams;
+use auth::Caller;
 use sessions::{Attachment, Session, SessionMessage};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -405,7 +407,14 @@ fn hidden_unless(shown: bool) -> &'static str {
     if shown { "" } else { "hidden" }
 }
 
-async fn index(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+async fn index(
+    State(state): State<Arc<WebState>>,
+    Extension(caller): Extension<Caller>,
+) -> impl IntoResponse {
+    let sign_out = match caller.name() {
+        Some(name) => format!("Sign out {name}"),
+        None => "Sign out".to_string(),
+    };
     let max_attachment_bytes = if state.engine.image.is_some() {
         crate::http::images::MAX_IMAGE_BYTES
     } else {
@@ -421,10 +430,16 @@ async fn index(State(state): State<Arc<WebState>>) -> impl IntoResponse {
         .replace("{{YEAR}}", &orangu::license::current_year().to_string())
         .replace("{{ASSET_VERSION}}", asset_version())
         .replace("{{OPEN_HIDDEN}}", hidden_unless(state.open_to_network))
+        .replace("{{SIGN_OUT_HIDDEN}}", hidden_unless(state.access.asks()))
         .replace(
-            "{{SIGN_OUT_HIDDEN}}",
-            hidden_unless(state.access.has_password()),
-        );
+            "{{LIMITED}}",
+            if caller.is_admin() {
+                ""
+            } else {
+                "data-limited"
+            },
+        )
+        .replace("{{SIGN_OUT}}", &html_escape(&sign_out));
     // The page depends on who is asking, so no copy may be kept of it.
     ([("Cache-Control", "no-store")], Html(html))
 }
@@ -637,6 +652,7 @@ fn html_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 async fn app_css() -> impl IntoResponse {
@@ -749,8 +765,8 @@ async fn katex_font(Path(name): Path<String>) -> impl IntoResponse {
     }
 }
 
-async fn create_session() -> impl IntoResponse {
-    match sessions::create_session() {
+async fn create_session(Extension(caller): Extension<Caller>) -> impl IntoResponse {
+    match sessions::create_session(caller.owner()) {
         Ok(session) => Json(session).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
@@ -765,9 +781,10 @@ struct SessionQuery {
 /// `GET /api/sessions[?q=…]`: every chat, or those whose title or messages
 /// contain `q`.
 async fn list_sessions(
+    Extension(caller): Extension<Caller>,
     axum::extract::Query(query): axum::extract::Query<SessionQuery>,
 ) -> impl IntoResponse {
-    match sessions::search_sessions(&query.q) {
+    match sessions::search_sessions(&query.q, &caller) {
         Ok(list) => Json(list).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
@@ -853,8 +870,11 @@ async fn export_session(
 
 /// `POST /api/sessions/import`: a new chat from an exported one. Answers
 /// with its id and title.
-async fn import_session(Json(export): Json<sessions::SessionExport>) -> axum::response::Response {
-    match sessions::import_session(export) {
+async fn import_session(
+    Extension(caller): Extension<Caller>,
+    Json(export): Json<sessions::SessionExport>,
+) -> axum::response::Response {
+    match sessions::import_session(export, caller.owner()) {
         Ok(session) => Json(json!({"id": session.id, "title": session.title})).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
     }
@@ -871,12 +891,12 @@ async fn delete_session(Path(id): Path<String>) -> impl IntoResponse {
     }
 }
 
-/// Removes every chat session — History's **Clear all** footer. Reports how
+/// Removes every chat session of the caller — History's **Clear all** footer. Reports how
 /// many went, so the browser can say so; see
 /// [`sessions::delete_all_sessions`] for why the caller's own current
 /// session is not spared.
-async fn clear_sessions() -> impl IntoResponse {
-    match sessions::delete_all_sessions() {
+async fn clear_sessions(Extension(caller): Extension<Caller>) -> impl IntoResponse {
+    match sessions::delete_all_sessions(&caller) {
         Ok(removed) => Json(json!({ "removed": removed })).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")).into_response(),
     }

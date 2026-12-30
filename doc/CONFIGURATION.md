@@ -356,12 +356,38 @@ delete = yes
 | Key | Required | Description |
 | :-- | :-- | :-- |
 | `port` | No | Port the console listens on, alongside `[orangu-server].port`. Defaults to `8200`; `0` disables the console |
-| `host` | No | Address the console binds. Defaults to `[orangu-server].host`; set it to keep the console somewhere the API isn't, e.g. `127.0.0.1` with the API on `all`. A console without a password is served on `127.0.0.1` whatever this says, unless `allow_open` is set |
-| `password` | No | Password the console asks for. Defaults to `[orangu-server].api_key`; with neither set, the console asks for none. `ORANGU_WEB_PASSWORD` takes precedence |
+| `host` | No | Address the console binds. Defaults to `[orangu-server].host`; set it to keep the console somewhere the API isn't, e.g. `127.0.0.1` with the API on `all`. A console without a password or `[keycloak]` is served on `127.0.0.1` whatever this says, unless `allow_open` is set |
+| `password` | No | Password the console asks for. Defaults to `[orangu-server].api_key`, unless there is a `[keycloak]` section; with none of these, the console asks for nothing. `ORANGU_WEB_PASSWORD` takes precedence |
 | `allow_open` | No | Whether other machines may use a console that has no password. Defaults to `no` |
 | `allowed_hosts` | No | Names, separated by commas, the console answers to besides its IP addresses, `localhost` and this machine's name — a reverse proxy's public name, for example. Without `http://` or a port. A request for any other name is refused |
 | `reexec` | No | Whether the console's model manager may load a different model, which restarts the server on it. Defaults to `yes`. Treated as `no` on platforms other than Unix |
 | `delete` | No | Whether the console's model manager may delete models from disk. Defaults to `yes`. Chat sessions can always be deleted |
+
+### `[keycloak]`
+
+Optional. Lets people sign in to the web console with their Keycloak accounts,
+each with chats of their own. How to set up Keycloak for it is in the manual's
+*Inference server* chapter, under **Signing in with Keycloak**.
+
+```ini
+[keycloak]
+url = https://sso.example.com
+realm = orangu
+client_id = orangu-console
+client_secret = …
+role = orangu-user
+admin_role = orangu-admin
+```
+
+| Property | Required | Description |
+| :-- | :-- | :-- |
+| `url` | Yes | Keycloak's address. `https://`, unless Keycloak runs on this machine |
+| `realm` | Yes | The realm people sign in to |
+| `client_id` | Yes | The console's client in that realm |
+| `client_secret` | No | The client's secret; none for a public client. `ORANGU_KEYCLOAK_SECRET` takes precedence |
+| `role` | No | The realm or client role it takes to sign in. Defaults to none: everyone in the realm may |
+| `admin_role` | No | The realm or client role it takes to manage models and change the server's settings. Defaults to none: nobody who signs in through Keycloak may |
+| `console_url` | No | The console's address as browsers see it. Needed behind a proxy that serves it over TLS. Its name need not be in `allowed_hosts`. Defaults to the address each request was sent to |
 
 ### `[prometheus]`
 

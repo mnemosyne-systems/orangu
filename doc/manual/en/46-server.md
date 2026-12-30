@@ -136,7 +136,7 @@ default and are fine, and the same two beside `0.0.0.0` mean the machine is
 serving an inference engine to the network unauthenticated and in the clear.
 `api_key` and `tls_cert`/`tls_key` under **Configuration** below are the
 settings that answer them. With a web console there is a third row, `UI
-sign-in`: whether the console asks for a password (see **Signing in** below).
+sign-in`: whether the console asks for a password or a Keycloak account (see **Signing in** below).
 
 `Speech` and `TTS` say whether a speech-to-text model (`speech`) and a
 text-to-speech model (`tts`) were loaded beside the model. See the
@@ -2252,6 +2252,16 @@ shown.
 | `allow_open`    | `no`                           | serve other machines without a password           |
 | `allowed_hosts` | none                           | further names the console answers to              |
 
+| `[keycloak]`    | default                    | what it does                                                |
+| :-------------- | :------------------------- | :---------------------------------------------------------- |
+| `url`           | _required_                 | Keycloak's address                                          |
+| `realm`         | _required_                 | the realm people sign in to                                 |
+| `client_id`     | _required_                 | the console's client in that realm                          |
+| `client_secret` | none                       | its secret; none for a public client                        |
+| `role`          | none, so the whole realm   | role it takes to sign in                                    |
+| `admin_role`    | none, so nobody            | role it takes to manage models and change server settings   |
+| `console_url`   | the address asked for      | the console's address as browsers see it, behind a proxy    |
+
 | `[prometheus]`  | default                        | what it does                                                                                 |
 | :-------------- | :----------------------------- | :------------------------------------------------------------------------------------------- |
 | `port`          | `8300`                         | dedicated, **unauthenticated** Prometheus `/metrics` port; the section's absence disables it |
@@ -2279,7 +2289,7 @@ shown.
 | `tls_ca`              | `tls_cert`                     | certificates trusted when dialing workers, which is then over TLS                                    |
 
 Every section that is none of the above — not `[orangu-server]`, `[web]`,
-`[prometheus]`, or `[workers]` — and no data source
+`[keycloak]`, `[prometheus]`, or `[workers]` — and no data source
 (`[virtual:<kind>:<name>]`) is read as an **MCP server**, named after
 the section. These are an inventory for the web console's **Settings › MCP**
 pane, which lists them and edits them — **Add**, and each row's **Edit** and
@@ -2301,7 +2311,8 @@ a deleted one and an added one.
 | `approval_mode` | `writes`   | approval policy recorded for it: `auto`, `prompt`, `writes`, `deny` |
 
 Environment variables override the file where one exists: `ORANGU_API_KEY` for
-`api_key`, `ORANGU_WEB_PASSWORD` for `[web].password` and `ORANGU_KV_CACHE` for
+`api_key`, `ORANGU_WEB_PASSWORD` for `[web].password`, `ORANGU_KEYCLOAK_SECRET` for
+`[keycloak].client_secret` and `ORANGU_KV_CACHE` for
 `kv_cache`. They exist so a secret or a
 sweep does not have to be written into a file — see the tuning-variable table
 in the _Inference server internals_ chapter for the rest.
@@ -2862,7 +2873,7 @@ The built-in web console (see **Web UI** below) is configured in its own
 section, and **having that section at all is what enables it**. A config
 with no `[web]` binds no second listener; `-i`/`--init` asks
 `Add web console` and then `host`, `port`, `reexec`, `delete`, `download`,
-`password` and `allowed_hosts`, or writes no section at all.
+whether to sign in with Keycloak, `password` and `allowed_hosts`, or writes no section at all.
 
 ```ini
 [web]
@@ -2883,7 +2894,8 @@ password = correct horse battery staple
   to `[orangu-server].host`**. Reaching the console from another machine also
   takes a password — see **Signing in** below.
 - `password` — what the console asks for before it shows anything. Unset, it
-  is `[orangu-server].api_key`; with neither, the console asks for nothing and
+  is `[orangu-server].api_key`, unless there is a `[keycloak]` section (see
+  **Signing in with Keycloak** below); with none of these, the console asks for nothing and
   serves this machine alone. `ORANGU_WEB_PASSWORD` overrides the file.
 - `allow_open` — serve other machines without a password (default `no`, same
   spellings as `reexec`). Anyone who can reach the port can then read every
@@ -2939,7 +2951,7 @@ and the button at the right of the top bar signs that browser out. To end every
 session, change the password, or delete `~/.orangu/server/console.key` and
 restart the server.
 
-**Without a password, the console serves this machine alone.** Where the
+**Without a password or Keycloak, the console serves this machine alone.** Where the
 configuration or `--host` puts it on another address, it listens on
 `127.0.0.1` instead and the log says so; the API is not affected.
 `allow_open = yes` serves it on that address all the same.
@@ -2965,7 +2977,72 @@ reach the console through SSH or a VPN rather than an open port:
 ssh -L 8200:127.0.0.1:8200 you@server     # then open http://localhost:8200
 ```
 
-**Which requests are answered.** A web page open in the same browser could
+#### Signing in with Keycloak
+
+With a `[keycloak]` section the sign-in page has a **Sign in with Keycloak**
+button, and everyone who signs in has chats of their own:
+
+```ini
+[web]
+host = all
+port = 8200
+
+[keycloak]
+url = https://sso.example.com
+realm = orangu
+client_id = orangu-console
+client_secret = …
+role = orangu-user
+admin_role = orangu-admin
+```
+
+In Keycloak's admin console, in the realm:
+
+1. Create a client of type **OpenID Connect** with the client ID above. Leave
+   **Standard flow** on; nothing else is needed. With **Client authentication**
+   on, its **Credentials** tab has the secret; with it off, leave
+   `client_secret` out.
+2. Set **Valid redirect URIs** to
+   `https://console.example.com/api/sign-in/keycloak/callback` and **Valid post
+   logout redirect URIs** to `https://console.example.com/`, with the address
+   people open the console at.
+3. Create the two roles, as roles of the realm or of the client, and give them
+   to people or groups.
+
+`role` is what it takes to sign in; without it, everyone in the realm may.
+`admin_role` is what it takes to load, download and delete models, to change
+the picture, clip and speech defaults and the MCP servers, and to see the
+Monitor and Workers panes; it includes `role`. **Without `admin_role` nobody
+who signs in through Keycloak is an admin.** Everyone else gets their chats and
+the settings of a chat.
+
+Roles are read from the tokens' `realm_access` and `resource_access` claims,
+which Keycloak's `roles` client scope adds by default. A client set to use
+lightweight access tokens leaves them out, and nobody has a role then.
+
+- **Whose chats.** Nobody sees the chats of another user, admins included.
+  Admins do see the chats that belong to nobody: those from before the
+  `[keycloak]` section, and those of the password below. Chats are still plain
+  files in `~/.orangu/server/sessions`, open to whoever can read the files of
+  the server's user.
+- **The password.** `[orangu-server].api_key` no longer opens the console. A
+  `[web].password` does, as an admin: a way in when Keycloak is down.
+- **How long.** Signing in lasts 10 hours. A user disabled in Keycloak, or one
+  who lost a role, keeps what they had until then. Any change to the
+  `[keycloak]` section ends every session made through it.
+- **Signing out** goes on to Keycloak, which asks whether to sign out there
+  too.
+- **Behind a proxy** that serves the console over TLS, set `console_url =
+  https://console.example.com`, so that Keycloak sends people back there.
+  Signing in through Keycloak from any other address moves to that one.
+- **`url`** has to be the address Keycloak calls itself by, and `https://`
+  unless it is on this machine. So does the token endpoint Keycloak names.
+
+The API is not affected: it takes the `api_key` as before.
+
+#### Which requests are answered
+
+A web page open in the same browser could
 otherwise send requests to the console, even one on `127.0.0.1`. So, with or
 without a password, the console answers a request only when
 
