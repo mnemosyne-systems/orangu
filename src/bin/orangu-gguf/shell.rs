@@ -58,6 +58,13 @@ _orangu_gguf() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     COMPREPLY=()
 
+    # These options take two paths, so their first value also precedes a path.
+    if (( COMP_CWORD > 2 )) && [[ "$prev" != -* && "$cur" != -* ]]; then
+        case "${COMP_WORDS[COMP_CWORD-2]}" in
+            --compare|--kl) prev="${COMP_WORDS[COMP_CWORD-2]}" ;;
+        esac
+    fi
+
     case "$prev" in
         --device)
             COMPREPLY=( $(compgen -W "auto cpu cuda rocm" -- "$cur") )
@@ -356,7 +363,7 @@ mod tests {
     use std::{fs, process::Command};
 
     /// Exercise the shipped script in Bash, not a reimplementation of its matching.
-    fn complete(previous: &str, prefix: &str, files: &[&str], dirs: &[&str]) -> Vec<String> {
+    fn complete(previous: &[&str], prefix: &str, files: &[&str], dirs: &[&str]) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         for name in files {
             fs::write(dir.path().join(name), []).unwrap();
@@ -367,24 +374,16 @@ mod tests {
         let script = format!(
             "{BASH}\n{}",
             r#"
-COMP_WORDS=(orangu-gguf)
-if [[ -n "$1" ]]; then COMP_WORDS+=("$1"); fi
-COMP_WORDS+=("$2")
+COMP_WORDS=(orangu-gguf "$@")
 COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
 _orangu_gguf
 for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
 "#
         );
         let output = Command::new("bash")
-            .args([
-                "--noprofile",
-                "--norc",
-                "-c",
-                &script,
-                "completion-test",
-                previous,
-                prefix,
-            ])
+            .args(["--noprofile", "--norc", "-c", &script, "completion-test"])
+            .args(previous)
+            .arg(prefix)
             .env("LC_ALL", "C")
             .env_remove("BASH_ENV")
             .current_dir(dir.path())
@@ -414,9 +413,12 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
     fn bash_keeps_spaces_tabs_and_backslashes_in_model_paths() {
         for flag in ["-m", "--model"] {
             for name in ["my model.gguf", "my\tmodel.gguf", "my\\model.gguf"] {
-                assert_eq!(complete(flag, "my", &[name, "my notes.txt"], &[]), [name]);
+                assert_eq!(
+                    complete(&[flag], "my", &[name, "my notes.txt"], &[]),
+                    [name]
+                );
             }
-            assert_eq!(complete(flag, "my", &[], &["my models"]), ["my models"]);
+            assert_eq!(complete(&[flag], "my", &[], &["my models"]), ["my models"]);
         }
     }
 
@@ -441,8 +443,29 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
             "--text",
         ] {
             assert_eq!(
-                complete(flag, "my", &["my file.txt"], &[]),
+                complete(&[flag], "my", &["my file.txt"], &[]),
                 ["my file.txt"],
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_completes_the_second_compare_and_kl_path() {
+        let files = [
+            "reference model.gguf",
+            "candidate [1].gguf",
+            "candidate a.yaml",
+        ];
+        for flag in ["--compare", "--kl"] {
+            assert_eq!(
+                complete(&[flag, files[0]], "candidate [", &files, &[]),
+                ["candidate [1].gguf"],
+                "{flag}"
+            );
+            assert_eq!(
+                complete(&[flag, files[0], files[1]], "candidate", &files, &[]),
+                ["candidate a.yaml"],
                 "{flag}"
             );
         }
@@ -452,7 +475,7 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
     fn bash_keeps_manifest_paths_and_extension_filters() {
         assert_eq!(
             complete(
-                "",
+                &[],
                 "my",
                 &[
                     "my a.json",
@@ -469,11 +492,15 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
 
     #[test]
     fn bash_does_not_expand_wildcard_characters_in_candidates() {
-        for (flag, suffix) in [("-m", "gguf"), ("--output", "gguf"), ("", "yaml")] {
+        for (previous, suffix) in [
+            (&["-m"][..], "gguf"),
+            (&["--output"][..], "gguf"),
+            (&[][..], "yaml"),
+        ] {
             let literal = format!("weights[1].{suffix}");
             let other = format!("weights1.{suffix}");
             assert_eq!(
-                complete(flag, "weights[", &[&literal, &other], &[]),
+                complete(previous, "weights[", &[&literal, &other], &[]),
                 [literal]
             );
         }
@@ -481,17 +508,20 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
 
     #[test]
     fn bash_returns_no_candidates_when_nothing_matches() {
-        for flag in ["", "-m", "--output"] {
-            assert!(complete(flag, "missing", &["model.gguf"], &[]).is_empty());
+        for previous in [&[][..], &["-m"][..], &["--output"][..]] {
+            assert!(complete(previous, "missing", &["model.gguf"], &[]).is_empty());
         }
     }
 
     #[test]
     fn bash_still_completes_flags_and_fixed_values() {
-        assert_eq!(complete("", "--qua", &[], &[]), ["--quantization"]);
-        assert_eq!(complete("-a", "qwen", &[], &[]), ["qwen35moe", "qwen4exp"]);
-        assert_eq!(complete("--device", "c", &[], &[]), ["cpu", "cuda"]);
-        assert_eq!(complete("", "--inf", &[], &[]), ["--info"]);
-        assert_eq!(complete("", "--virt", &[], &[]), ["--virtual"]);
+        assert_eq!(complete(&[], "--qua", &[], &[]), ["--quantization"]);
+        assert_eq!(
+            complete(&["-a"], "qwen", &[], &[]),
+            ["qwen35moe", "qwen4exp"]
+        );
+        assert_eq!(complete(&["--device"], "c", &[], &[]), ["cpu", "cuda"]);
+        assert_eq!(complete(&[], "--inf", &[], &[]), ["--info"]);
+        assert_eq!(complete(&[], "--virt", &[], &[]), ["--virtual"]);
     }
 }
