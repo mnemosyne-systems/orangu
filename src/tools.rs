@@ -2574,7 +2574,7 @@ impl ToolExecutor {
         }
         let body = String::from_utf8_lossy(&bytes);
         if content_type.contains("html") {
-            let rendered = html2text::from_read(body.as_bytes(), 120)?;
+            let rendered = crate::browse::html_to_text(body.as_bytes(), 120)?;
             Ok(truncate_text(&rendered, max_chars))
         } else {
             Ok(truncate_text(&body, max_chars))

@@ -86,19 +86,37 @@ fn title_of(html: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-/// `html2text`'s plain text, with the link targets handed to `targets`
-/// rather than listed after the text as `[n]: target` lines, which a line of
-/// the page's own text can look exactly like.
+/// `html2text`'s plain text, with the link targets as the page has them:
+/// the ones `html2text` lists are percent-encoded whole, which makes a
+/// `?`, `#` or `%` in them a part of the path.
 #[derive(Clone)]
-struct TargetsAside {
+struct Targets {
     plain: PlainDecorator,
-    targets: Rc<RefCell<Vec<String>>>,
+    /// In the order the `[text][n]` references number them.
+    found: Rc<RefCell<Vec<String>>>,
+    /// Whether they are listed after the text as `[n]: target` lines, which
+    /// a line of the page's own text can look exactly like.
+    listed: bool,
 }
 
-impl TextDecorator for TargetsAside {
+impl Targets {
+    fn new(listed: bool) -> Self {
+        Self {
+            plain: PlainDecorator::new(),
+            found: Rc::default(),
+            listed,
+        }
+    }
+}
+
+impl TextDecorator for Targets {
     type Annotation = ();
 
+    /// Control characters are left out: they have no place in a URL, and a
+    /// terminal would act on them.
     fn decorate_link_start(&mut self, url: &str) -> (String, ()) {
+        let target = url.chars().filter(|c| !c.is_control()).collect();
+        self.found.borrow_mut().push(target);
         self.plain.decorate_link_start(url)
     }
 
@@ -170,29 +188,37 @@ impl TextDecorator for TargetsAside {
         self.clone()
     }
 
-    /// `targets` are in the order the `[text][n]` references number them.
-    fn finalise(&mut self, targets: Vec<String>) -> Vec<TaggedLine<()>> {
-        *self.targets.borrow_mut() = targets;
-        Vec::new()
+    fn finalise(&mut self, _encoded: Vec<String>) -> Vec<TaggedLine<()>> {
+        match self.listed {
+            true => self.plain.finalise(self.found.take()),
+            false => Vec::new(),
+        }
     }
+}
+
+/// An HTML page as text `width` columns wide, with `[text][n]` link
+/// references and their targets listed after it.
+pub fn html_to_text(html: &[u8], width: usize) -> Result<String> {
+    render_text_of(html, width, Targets::new(true))
+}
+
+/// The settings of `html2text::from_read`, which number the references.
+fn render_text_of(html: &[u8], width: usize, targets: Targets) -> Result<String> {
+    Ok(html2text::config::with_decorator(targets)
+        .do_decorate()
+        .link_footnotes(true)
+        .string_from_read(html, width)?)
 }
 
 /// Renders an HTML page found at `url`: its text with `[text][n]` link
 /// references, and its links, numbered as the references number them and
 /// resolved against `url`.
 pub fn render_html(html: &str, url: &str) -> Result<Page> {
-    let targets = Rc::new(RefCell::new(Vec::new()));
-    let decorator = TargetsAside {
-        plain: PlainDecorator::new(),
-        targets: targets.clone(),
-    };
-    // The settings of `html2text::from_read`, which number the references.
-    let text = html2text::config::with_decorator(decorator)
-        .do_decorate()
-        .link_footnotes(true)
-        .string_from_read(html.as_bytes(), 100)?;
+    let targets = Targets::new(false);
+    let found = targets.found.clone();
+    let text = render_text_of(html.as_bytes(), 100, targets)?;
     let base = reqwest::Url::parse(url).ok();
-    let links = targets
+    let links = found
         .take()
         .into_iter()
         .map(|target| {
@@ -452,6 +478,30 @@ mod tests {
         let page = render_html(&html, "https://docs.example/").unwrap();
         assert_eq!(page.links, [long.as_str(), "https://docs.example/b"]);
         assert!(!page.parts[0].contains("aaaa"), "{:?}", page.parts);
+    }
+
+    /// A query, a fragment and what is encoded already are a target's own,
+    /// in a table too, and nothing in one can drive a terminal.
+    #[test]
+    fn link_targets_are_the_pages_own() {
+        let html = "<table><tr><td><a href=\"/find?q=a%20b&amp;n=2#top\">A</a></td>\
+                    <td><a href=\"/b\">B</a></td></tr></table>\
+                    <p><a href=\"/c&#x1b;[2J?d=1\">C</a></p>";
+        let page = render_html(html, "https://a.example/").unwrap();
+        assert_eq!(
+            page.links,
+            [
+                "https://a.example/find?q=a%20b&n=2#top",
+                "https://a.example/b",
+                "https://a.example/c[2J?d=1"
+            ]
+        );
+        let text = html_to_text(html.as_bytes(), 120).unwrap();
+        assert!(text.contains("[A][1]"), "{text:?}");
+        assert!(
+            text.ends_with("\n[1]: /find?q=a%20b&n=2#top\n[2]: /b\n[3]: /c[2J?d=1\n"),
+            "{text:?}"
+        );
     }
 
     /// A line of the page that reads like `[1]: target` is text, wherever it

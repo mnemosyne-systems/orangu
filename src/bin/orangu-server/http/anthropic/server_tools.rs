@@ -759,7 +759,7 @@ impl ServerTools {
             }
         } else if content_type.contains("html") || content_type.is_empty() {
             let title = page_title(&String::from_utf8_lossy(&bytes));
-            match html2text::from_read(&bytes[..], 120) {
+            match orangu::browse::html_to_text(&bytes, 120) {
                 Ok(text) => (text, title),
                 Err(_) => return failed("unsupported_content_type"),
             }
