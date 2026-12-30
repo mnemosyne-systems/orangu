@@ -50,6 +50,7 @@ use std::{
 mod accel;
 mod aligned;
 mod auto;
+mod bf16;
 mod chat;
 mod choose;
 mod corpus;

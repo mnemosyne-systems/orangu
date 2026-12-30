@@ -410,6 +410,7 @@ fn open(bytes: &[u8]) -> Result<pdf_extract::Document> {
     if document.get_pages().is_empty() {
         bail!("PDF has no pages");
     }
+    super::repair::content_streams(&mut document);
     Ok(document)
 }
 

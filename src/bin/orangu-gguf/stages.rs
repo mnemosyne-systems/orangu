@@ -68,8 +68,12 @@ pub enum Stage {
     IndexerBackward,
     DeltaRule,
     DeltaRuleBackward,
+    DeltaRecurrence,
+    DeltaRecurrenceBackward,
     Moe,
     MoeBackward,
+    MoeExperts,
+    MoeExpertsBackward,
     OutputHead,
     OutputHeadBackward,
     MtpJoin,
@@ -100,8 +104,12 @@ impl Stage {
         Stage::IndexerBackward,
         Stage::DeltaRule,
         Stage::DeltaRuleBackward,
+        Stage::DeltaRecurrence,
+        Stage::DeltaRecurrenceBackward,
         Stage::Moe,
         Stage::MoeBackward,
+        Stage::MoeExperts,
+        Stage::MoeExpertsBackward,
         Stage::OutputHead,
         Stage::OutputHeadBackward,
         Stage::MtpJoin,
@@ -132,8 +140,12 @@ impl Stage {
             Stage::IndexerBackward => "indexer backward",
             Stage::DeltaRule => "delta rule",
             Stage::DeltaRuleBackward => "delta rule bwd",
+            Stage::DeltaRecurrence => "delta recurrence",
+            Stage::DeltaRecurrenceBackward => "delta recur bwd",
             Stage::Moe => "moe",
             Stage::MoeBackward => "moe backward",
+            Stage::MoeExperts => "moe experts",
+            Stage::MoeExpertsBackward => "moe experts bwd",
             Stage::OutputHead => "output head",
             Stage::OutputHeadBackward => "output head bwd",
             Stage::MtpJoin => "mtp join",
@@ -143,7 +155,7 @@ impl Stage {
     }
 }
 
-const COUNT: usize = 28;
+const COUNT: usize = 32;
 
 static NANOS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];

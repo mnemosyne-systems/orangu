@@ -917,6 +917,9 @@ pub fn run<N: Network>(
     if let Some(card) = crate::accel::card() {
         println!("large matrix products on {}", card.device.name);
     }
+    if crate::bf16::enabled() {
+        println!("matrix products on the processor in bf16, summed in f32");
+    }
     stages::phase("graphics devices ready");
     if let Some(npu) = crate::npu::npu() {
         println!(

@@ -19,6 +19,7 @@
 mod extract;
 mod layout;
 mod ocr;
+mod repair;
 mod tables;
 
 pub(crate) use tables::truncate_context;
@@ -72,6 +73,7 @@ fn pages_side_by_side(bytes: &[u8]) -> Result<Vec<String>, pdf_extract::OutputEr
     if doc.is_encrypted() {
         doc.decrypt("")?;
     }
+    repair::content_streams(&mut doc);
     let count = doc.get_pages().len() as u32;
     let pages: Vec<Result<String, pdf_extract::OutputError>> = (1..=count)
         .into_par_iter()

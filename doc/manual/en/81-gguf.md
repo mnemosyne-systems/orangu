@@ -308,6 +308,19 @@ runs of one seed on a machine with such a device can end with different
 weights. `ORANGU_GGUF_DEVICE=cpu` keeps every product on the processor
 when the answer has to be the same.
 
+On a processor that multiplies `bf16` matrices itself (`BFMMLA` on Arm, as
+on a Cortex-A720), every product whose sides are all at least 64 rounds
+its two operands to `bf16` and sums in `f32`: the weights, their gradients
+and the optimizer stay `f32`. That is two to three times the processor's
+`f32` rate on the large products. The products inside attention, the
+sparse-attention indexer's target and the delta rule, a chunk of positions
+by a head's width, take the same path on the thread that runs their head,
+when every side is at least 16; the softmax and the delta rule's state stay
+`f32`. The answer still does not
+depend on the thread count, but it is not the `f32` path's answer;
+`ORANGU_GGUF_BF16=0` keeps the products in `f32`, and a line at the start
+of a run says when `bf16` is in use.
+
 ## The mixture rules
 
 `Q4_K_M` is not a file of `Q4_K` tensors. `plan_tensors` in `quant.rs`
@@ -494,6 +507,7 @@ the accelerators the machine has:
 |---|---|
 | `ORANGU_GGUF_DEVICE=cpu` | Keep every product on the processor. |
 | `ORANGU_GGUF_DEVICE=integrated` | Pass over a discrete card, so the integrated GPU is the one probed and used. |
+| `ORANGU_GGUF_BF16=0` | Keep the processor's products in `f32` where it could multiply them in `bf16`. |
 | `ORANGU_GGUF_CARD_SHARE=0.4` | Give the card this fraction of the routed experts of every mixture-of-experts layer, instead of measuring. `0` measures: a training run times these layers divided between the card and the processor and on the processor alone, uses the faster way for the forward and for the backward, and tries the other now and then. |
 | `ORANGU_GGUF_CARD_MIN_MFLOP` | Smallest product sent to the card, in MFLOP. |
 | `ORANGU_GGUF_CARD_RESIDENT_MIB` | Card memory for weights kept between products. |

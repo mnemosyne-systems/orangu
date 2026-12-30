@@ -70,7 +70,7 @@
 use crate::accel;
 use crate::aligned::Aligned;
 use crate::frozen::{Weight, in_file};
-use crate::gemm::{View, library};
+use crate::gemm::{View, task_product};
 use crate::model::{
     self, Rng, attention, attention_backward, grad_slice, matmul, matmul_add_dw, matmul_add_dx,
     silu,
@@ -1367,21 +1367,42 @@ enum OutputGate {
 }
 
 impl OutputGate {
-    fn value(self, z: f32) -> f32 {
+    /// The gate's value, eight lanes at a time.
+    #[inline(always)]
+    fn value(self, z: V8) -> V8 {
         match self {
-            OutputGate::Silu => silu(z),
-            OutputGate::Sigmoid => sigmoid(z),
+            OutputGate::Silu => z * z.sigmoid(),
+            OutputGate::Sigmoid => z.sigmoid(),
         }
     }
 
     /// The gradient `d` of the gate's value, carried to `z`.
-    fn through(self, d: f32, z: f32) -> f32 {
-        let s = sigmoid(z);
+    #[inline(always)]
+    fn through(self, d: V8, z: V8) -> V8 {
+        let (s, one) = (z.sigmoid(), V8::splat(1.0));
         match self {
-            OutputGate::Silu => d * s * (1.0 + z * (1.0 - s)),
-            OutputGate::Sigmoid => d * s * (1.0 - s),
+            OutputGate::Silu => d * s * (one + z * (one - s)),
+            OutputGate::Sigmoid => d * s * (one - s),
         }
     }
+}
+
+/// `silu` of eight lanes.
+#[inline(always)]
+fn silu8(v: V8) -> V8 {
+    v * v.sigmoid()
+}
+
+/// A causal convolution's kernel (`[channels, taps]`) laid out a tap at a
+/// time (`[taps, channels]`), so a token's row is read along.
+fn taps_first(kernel: &[f32], ch: usize, kw: usize) -> Vec<f32> {
+    let mut taps = vec![0.0f32; ch * kw];
+    for (c, row) in kernel.chunks_exact(kw).enumerate() {
+        for (j, &w) in row.iter().enumerate() {
+            taps[j * ch + c] = w;
+        }
+    }
+    taps
 }
 
 /// Columns of a norm's gain gradient summed by one task.
@@ -1914,6 +1935,20 @@ impl Model {
         &self.params[offset..offset + len]
     }
 
+    /// An in-mix's down projection (`[rank, wide]` at `down`) with the
+    /// out-mix's inject (`[hc, wide]`) below it when there is one: the one
+    /// matrix both take their products with `normed` through.
+    fn joined(&self, down: usize, inject: Option<usize>) -> Aligned {
+        let (w, r, hc) = (self.cfg.wide(), self.cfg.hc_rank, self.cfg.hc);
+        let rows = r + inject.map_or(0, |_| hc);
+        let mut out = Aligned::to_overwrite(rows * w);
+        out[..r * w].copy_from_slice(self.tensor(down, r * w));
+        if let Some(inj) = inject {
+            out[r * w..].copy_from_slice(self.tensor(inj, hc * w));
+        }
+        out
+    }
+
     /// The in-mix of `m` over `x` (`[t, wide]`): the one vector the
     /// sub-layer reads, and the intermediates. For a plain residual that
     /// vector is the RMSNorm of `x`.
@@ -1947,38 +1982,52 @@ impl Model {
                 let (g, s) = (&gamma[c * h..(c + 1) * h], V8::splat(s));
                 vector::map(out, [xs, g], |[v, g]| v * s * g);
             });
-        let mut pre = Aligned::to_overwrite(t * r);
-        matmul(&mut pre, &normed, self.tensor(o.down, r * w), t, w, r);
+        // The down projection and the out-mix's raw weights are one product
+        // over `normed`, their rows side by side: `hc` more columns cost
+        // next to nothing beside `rank`, and `normed` is read once.
+        let joined_w = self.joined(o.down, o.inject);
+        let width = joined_w.len() / w;
+        let mut joined = Aligned::to_overwrite(t * width);
+        model::matmul_here(&mut joined, &normed, &joined_w, t, w, width);
         let inv = 1.0 / hc as f32;
         let iv = V8::splat(inv);
+        let mut pre = Aligned::to_overwrite(t * r);
         let mut low = Aligned::to_overwrite(t * r);
         pre.par_chunks_mut(r)
             .zip(low.par_chunks_mut(r))
-            .for_each(|(pre, low)| {
-                vector::update(pre, [], |p, []| p * iv);
+            .zip(joined.par_chunks(width))
+            .for_each(|((pre, low), joined)| {
+                vector::map(pre, [&joined[..r]], |[p]| p * iv);
                 vector::map(low, [pre], |[p]| p * p.sigmoid());
             });
+        let mut inject = Aligned::zeros(0);
+        if o.inject.is_some() {
+            inject = Aligned::to_overwrite(t * hc);
+            inject
+                .par_chunks_mut(hc)
+                .zip(joined.par_chunks(width))
+                .for_each(|(inject, joined)| inject.copy_from_slice(&joined[r..]));
+        }
+        drop(joined);
+        // The gate's sigmoid in the same pass as the mean it weighs.
         let mut gate = Aligned::to_overwrite(t * w);
         matmul(&mut gate, &low, self.tensor(o.up, w * r), t, r, w);
-        gate.par_chunks_mut(w)
-            .for_each(|row| vector::update(row, [], |v, []| v.sigmoid()));
         let mut out = Aligned::zeros(t * h);
-        let (gates, norms): (&[f32], &[f32]) = (&gate, &normed);
-        out.par_chunks_mut(h).enumerate().for_each(|(i, dst)| {
-            for c in 0..hc {
-                let at = i * w + c * h;
-                vector::update(
-                    dst,
-                    [&gates[at..at + h], &norms[at..at + h]],
-                    |d, [g, n]| (g * n).mul_add(iv, d),
-                );
-            }
-        });
-        let mut inject = Aligned::zeros(0);
-        if let Some(inj) = o.inject {
-            inject = Aligned::to_overwrite(t * hc);
-            matmul(&mut inject, &normed, self.tensor(inj, hc * w), t, w, hc);
-        }
+        let norms: &[f32] = &normed;
+        out.par_chunks_mut(h)
+            .zip(gate.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(i, (dst, gates))| {
+                vector::update(gates, [], |v, []| v.sigmoid());
+                for c in 0..hc {
+                    let at = i * w + c * h;
+                    vector::update(
+                        dst,
+                        [&gates[c * h..(c + 1) * h], &norms[at..at + h]],
+                        |d, [g, n]| (g * n).mul_add(iv, d),
+                    );
+                }
+            });
         (
             out,
             MixCache {
@@ -2061,57 +2110,80 @@ impl Model {
                     dl * s * (one + p * (one - s)) * iv
                 });
             });
-        matmul_add_dw(grad_slice(grads, o.down, r * w), &d_pre, &c.normed, t, w, r);
-        matmul_add_dx(&mut d_normed, &d_pre, self.tensor(o.down, r * w), t, w, r);
-        if let (Some(inj), Some(d_inj)) = (o.inject, d_inject) {
-            matmul_add_dw(grad_slice(grads, inj, hc * w), d_inj, &c.normed, t, w, hc);
-            matmul_add_dx(&mut d_normed, d_inj, self.tensor(inj, hc * w), t, w, hc);
-        }
-        // The grouped norm: each stream normed alone, one gamma across all.
-        let gamma = self.tensor(m.norm, w);
-        dx.par_chunks_mut(w)
-            .zip(d_normed.par_chunks(w))
-            .zip(x.par_chunks(w))
-            .zip(c.scales.par_chunks(hc))
-            .for_each(|(((dx_row, dn_row), x_row), scales)| {
-                for (s, &sc) in scales.iter().enumerate() {
-                    let range = s * h..(s + 1) * h;
-                    let (xs, dn, g) = (
-                        &x_row[range.clone()],
-                        &dn_row[range.clone()],
-                        &gamma[range.clone()],
-                    );
-                    let inner = vector::sum([g, dn, xs], |[g, d, x]| g * d * x);
-                    let coeff = V8::splat(sc * sc * sc * inner / h as f32);
-                    let sc = V8::splat(sc);
-                    vector::update(&mut dx_row[range], [g, dn, xs], |o, [g, d, x]| {
-                        o + (sc * g * d - coeff * x)
+        // The down projection and the inject together, as in the forward:
+        // one product for their gradients and one for `normed`'s.
+        let inject = o.inject.zip(d_inject);
+        let joined_w = self.joined(o.down, inject.map(|(inj, _)| inj));
+        let width = joined_w.len() / w;
+        let d_joined = match inject {
+            None => d_pre,
+            Some((_, d_inj)) => {
+                let mut joined = Aligned::to_overwrite(t * width);
+                joined
+                    .par_chunks_mut(width)
+                    .zip(d_pre.par_chunks(r).zip(d_inj.par_chunks(hc)))
+                    .for_each(|(joined, (p, j))| {
+                        joined[..r].copy_from_slice(p);
+                        joined[r..].copy_from_slice(j);
                     });
+                joined
+            }
+        };
+        let mut g_joined = Aligned::zeros(width * w);
+        matmul_add_dw(&mut g_joined, &d_joined, &c.normed, t, w, width);
+        let add = |dst: &mut [f32], src: &[f32]| {
+            dst.par_chunks_mut(w)
+                .zip(src.par_chunks(w))
+                .for_each(|(d, s)| vector::update(d, [s], |o, [v]| o + v));
+        };
+        add(grad_slice(grads, o.down, r * w), &g_joined[..r * w]);
+        if let Some((inj, _)) = inject {
+            add(grad_slice(grads, inj, hc * w), &g_joined[r * w..]);
+        }
+        model::matmul_add_dx_here(&mut d_normed, &d_joined, &joined_w, t, w, width);
+        // The grouped norm: each stream normed alone, one gamma across all.
+        // Blocks of `NORM_ROWS` tokens side by side, each giving its rows'
+        // input gradient and its share of the gamma's gradient, summed over
+        // its tokens in order in the same pass; the shares are then added in
+        // block order, so neither depends on the thread count.
+        const NORM_ROWS: usize = 32;
+        let gamma = self.tensor(m.norm, w);
+        let shares: Vec<Vec<f32>> = dx
+            .par_chunks_mut(w * NORM_ROWS)
+            .enumerate()
+            .map(|(block, dx_rows)| {
+                let mut share = vec![0.0f32; w];
+                for (at, dx_row) in dx_rows.chunks_mut(w).enumerate() {
+                    let i = block * NORM_ROWS + at;
+                    let (dn_row, x_row) = (&d_normed[i * w..(i + 1) * w], &x[i * w..(i + 1) * w]);
+                    for s in 0..hc {
+                        let range = s * h..(s + 1) * h;
+                        let (xs, dn, g) = (
+                            &x_row[range.clone()],
+                            &dn_row[range.clone()],
+                            &gamma[range.clone()],
+                        );
+                        let sc = c.scales[i * hc + s];
+                        let inner = vector::sum([g, dn, xs], |[g, d, x]| g * d * x);
+                        let coeff = V8::splat(sc * sc * sc * inner / h as f32);
+                        let sc = V8::splat(sc);
+                        vector::update(&mut dx_row[range.clone()], [g, dn, xs], |o, [g, d, x]| {
+                            o + (sc * g * d - coeff * x)
+                        });
+                        vector::update(&mut share[range], [dn, xs], |o, [d, x]| o + d * x * sc);
+                    }
                 }
-            });
-        // Each column's sum over the tokens in order, blocks of columns
-        // side by side, each block split where the streams meet.
-        let dgamma = grad_slice(grads, m.norm, w);
-        let (dn_all, scales) = (&d_normed[..], &c.scales[..]);
-        dgamma
+                share
+            })
+            .collect();
+        grad_slice(grads, m.norm, w)
             .par_chunks_mut(GAMMA_BLOCK)
             .enumerate()
             .for_each(|(block, out)| {
                 let col = block * GAMMA_BLOCK;
-                let mut a = 0;
-                while a < out.len() {
-                    let s = (col + a) / h;
-                    let b = ((s + 1) * h - col).min(out.len());
-                    for i in 0..t {
-                        let sc = V8::splat(scales[i * hc + s]);
-                        let at = i * w + col;
-                        vector::update(
-                            &mut out[a..b],
-                            [&dn_all[at + a..at + b], &x[at + a..at + b]],
-                            |o, [d, x]| o + d * x * sc,
-                        );
-                    }
-                    a = b;
+                for share in &shares {
+                    let share = &share[col..col + out.len()];
+                    vector::update(out, [share], |o, [s]| o + s);
                 }
             });
     }
@@ -2217,13 +2289,13 @@ impl Model {
         let (q, q_gate) = if o.gated {
             let mut q = Aligned::to_overwrite(t * qd);
             let mut q_gate = Aligned::to_overwrite(t * qd);
-            for (pair, (qh, gh)) in joint
-                .chunks(2 * hd)
-                .zip(q.chunks_mut(hd).zip(q_gate.chunks_mut(hd)))
-            {
-                qh.copy_from_slice(&pair[..hd]);
-                gh.copy_from_slice(&pair[hd..]);
-            }
+            joint
+                .par_chunks(2 * hd)
+                .zip(q.par_chunks_mut(hd).zip(q_gate.par_chunks_mut(hd)))
+                .for_each(|(pair, (qh, gh))| {
+                    qh.copy_from_slice(&pair[..hd]);
+                    gh.copy_from_slice(&pair[hd..]);
+                });
             (q, q_gate)
         } else {
             (joint, Aligned::zeros(0))
@@ -2257,9 +2329,14 @@ impl Model {
         };
         let (ctx, gated) = if o.gated {
             let mut gated = Aligned::zeros(t * qd);
-            for ((g, &c), &z) in gated.iter_mut().zip(ctx.iter()).zip(q_gate.iter()) {
-                *g = c * sigmoid(z);
-            }
+            gated
+                .par_chunks_mut(qd)
+                .zip(ctx.par_chunks(qd).zip(q_gate.par_chunks(qd)))
+                .for_each(|(gated, (ctx, q_gate))| {
+                    for ((g, &c), &z) in gated.iter_mut().zip(ctx).zip(q_gate) {
+                        *g = c * sigmoid(z);
+                    }
+                });
             (ctx, gated)
         } else {
             (none(), ctx)
@@ -2317,11 +2394,19 @@ impl Model {
         let (d_ctx, d_q_gate) = if o.gated {
             let mut d_ctx = Aligned::zeros(t * qd);
             let mut d_q_gate = Aligned::zeros(t * qd);
-            for i in 0..t * qd {
-                let s = sigmoid(c.q_gate[i]);
-                d_ctx[i] = d_gated[i] * s;
-                d_q_gate[i] = d_gated[i] * c.ctx[i] * s * (1.0 - s);
-            }
+            // A token's row per task: elementwise, so the split changes no bit.
+            d_ctx
+                .par_chunks_mut(qd)
+                .zip(d_q_gate.par_chunks_mut(qd))
+                .zip(d_gated.par_chunks(qd))
+                .zip(c.q_gate.par_chunks(qd).zip(c.ctx.par_chunks(qd)))
+                .for_each(|(((d_ctx, d_q_gate), d_gated), (q_gate, ctx))| {
+                    for i in 0..qd {
+                        let s = sigmoid(q_gate[i]);
+                        d_ctx[i] = d_gated[i] * s;
+                        d_q_gate[i] = d_gated[i] * ctx[i] * s * (1.0 - s);
+                    }
+                });
             (d_ctx, d_q_gate)
         } else {
             (d_gated, Aligned::zeros(0))
@@ -2376,13 +2461,13 @@ impl Model {
         };
         let (d_joint, width) = if o.gated {
             let mut d_joint = Aligned::to_overwrite(t * 2 * qd);
-            for (pair, (dq, dg)) in d_joint
-                .chunks_mut(2 * hd)
-                .zip(d_q_pre.chunks(hd).zip(d_q_gate.chunks(hd)))
-            {
-                pair[..hd].copy_from_slice(dq);
-                pair[hd..].copy_from_slice(dg);
-            }
+            d_joint
+                .par_chunks_mut(2 * hd)
+                .zip(d_q_pre.par_chunks(hd).zip(d_q_gate.par_chunks(hd)))
+                .for_each(|(pair, (dq, dg))| {
+                    pair[..hd].copy_from_slice(dq);
+                    pair[hd..].copy_from_slice(dg);
+                });
             (d_joint, 2 * qd)
         } else {
             (d_q_pre, qd)
@@ -2480,47 +2565,107 @@ impl Model {
                 .collect::<Vec<_>>()
         });
 
-        // The loss, against the full attention's mass per block. Every query
-        // on its own; the loss's terms are then added in query order.
+        // The loss, against the full attention's mass per block. A task is
+        // `CHUNK` queries: each head's scores against every key up to the
+        // chunk's last query are one matrix product, as in the attention,
+        // and so are each indexer head's scores against the blocks; the
+        // heads are added in head order. The loss's terms are then added in
+        // query order.
+        const CHUNK: usize = 64;
         let (heads, kv_heads, hd) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
         let (qd, kvd, group) = (heads * hd, kv_heads * hd, heads / kv_heads);
-        let scale = 1.0 / (hd as f32).sqrt();
-        let per_query: Vec<Option<QueryLoss>> = (0..t)
+        let scale = V8::splat(1.0 / (hd as f32).sqrt());
+        let per_query: Vec<Option<QueryLoss>> = (0..t.div_ceil(CHUNK))
             .into_par_iter()
-            .map(|i| {
-                let scored = (i + 1) / r;
-                if scored == 0 {
-                    return None;
-                }
-                let mut mass = vec![0.0f32; scored];
-                let mut exps = vec![0.0f32; i + 1];
+            .flat_map_iter(|chunk| {
+                let first = chunk * CHUNK;
+                let last = (first + CHUNK).min(t);
+                let (rows, reach, width) = (last - first, last, last / r);
+                let mut mass = vec![0.0f32; rows * width];
+                let mut probs = Aligned::to_overwrite(rows * reach);
                 for hh in 0..heads {
                     let kh = hh / group;
-                    let qv = &q_rope[i * qd + hh * hd..i * qd + (hh + 1) * hd];
-                    for (j, l) in exps.iter_mut().enumerate() {
-                        let kv = &k_rope[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
-                        *l = vector::sum([qv, kv], |[a, b]| a * b) * scale;
-                    }
-                    let share = 1.0 / (vector::exp_shifted(&mut exps) * heads as f32);
-                    for (b, m) in mass.iter_mut().enumerate() {
-                        *m += vector::sum([&exps[b * r..(b + 1) * r]], |[e]| e) * share;
+                    task_product(
+                        &mut probs,
+                        View {
+                            data: &q_rope[first * qd + hh * hd..],
+                            row: qd,
+                            col: 1,
+                        },
+                        View {
+                            data: &k_rope[kh * hd..],
+                            row: 1,
+                            col: kvd,
+                        },
+                        rows,
+                        reach,
+                        hd,
+                        false,
+                    );
+                    for (at, (row, m)) in probs
+                        .chunks_exact_mut(reach)
+                        .zip(mass.chunks_exact_mut(width))
+                        .enumerate()
+                    {
+                        let seen = first + at + 1;
+                        let exps = &mut row[..seen];
+                        vector::update(exps, [], |v, []| v * scale);
+                        let share = 1.0 / (vector::exp_shifted(exps) * heads as f32);
+                        for (b, m) in m[..seen / r].iter_mut().enumerate() {
+                            *m += vector::sum([&exps[b * r..(b + 1) * r]], |[e]| e) * share;
+                        }
                     }
                 }
-                let mass_sum: f32 = mass.iter().sum();
-                let tgt: Vec<f32> = mass
-                    .iter()
-                    .map(|m| m / mass_sum.max(f32::MIN_POSITIVE))
-                    .collect();
-                let mut p: Vec<f32> = (0..scored).map(|b| score(i, b)).collect();
-                let sum = V8::splat(vector::exp_shifted(&mut p));
-                vector::update(&mut p, [], |v, []| v / sum);
-                let terms: Vec<f64> = tgt
-                    .iter()
-                    .zip(&p)
-                    .filter(|&(&a, _)| a > 0.0)
-                    .map(|(&a, &b)| (a * (a.ln() - b.max(f32::MIN_POSITIVE).ln())) as f64)
-                    .collect();
-                Some((p, tgt, terms))
+                let mut scores = vec![0.0f32; rows * width];
+                if width > 0 {
+                    let mut head = Aligned::to_overwrite(rows * width);
+                    for hh in 0..nh {
+                        task_product(
+                            &mut head,
+                            View {
+                                data: &queries[first * nh * d + hh * d..],
+                                row: nh * d,
+                                col: 1,
+                            },
+                            View {
+                                data: &blocks,
+                                row: 1,
+                                col: d,
+                            },
+                            rows,
+                            width,
+                            d,
+                            false,
+                        );
+                        for (s, v) in scores.iter_mut().zip(head.iter()) {
+                            *s += v.max(0.0);
+                        }
+                    }
+                }
+                (0..rows)
+                    .map(|at| {
+                        let scored = (first + at + 1) / r;
+                        if scored == 0 {
+                            return None;
+                        }
+                        let mass = &mass[at * width..at * width + scored];
+                        let mass_sum: f32 = mass.iter().sum();
+                        let tgt: Vec<f32> = mass
+                            .iter()
+                            .map(|m| m / mass_sum.max(f32::MIN_POSITIVE))
+                            .collect();
+                        let mut p = scores[at * width..at * width + scored].to_vec();
+                        let sum = V8::splat(vector::exp_shifted(&mut p));
+                        vector::update(&mut p, [], |v, []| v / sum);
+                        let terms: Vec<f64> = tgt
+                            .iter()
+                            .zip(&p)
+                            .filter(|&(&a, _)| a > 0.0)
+                            .map(|(&a, &b)| (a * (a.ln() - b.max(f32::MIN_POSITIVE).ln())) as f64)
+                            .collect();
+                        Some((p, tgt, terms))
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect();
         let mut pred = vec![Vec::new(); t];
@@ -2695,12 +2840,13 @@ impl Model {
         let table = self.layout.ple_table.expect("a PLE block has a table");
         let rows = p.hash(tokens);
         let mut embd = Aligned::zeros(t * h);
-        for (i, token_rows) in rows.chunks(p.heads()).enumerate() {
-            for (head, &r) in token_rows.iter().enumerate() {
-                embd[i * h + head * hd..i * h + (head + 1) * hd]
-                    .copy_from_slice(&self.table_row(table, hd, r));
-            }
-        }
+        embd.par_chunks_mut(h)
+            .zip(rows.par_chunks(p.heads()))
+            .for_each(|(row, token_rows)| {
+                for (head, &r) in token_rows.iter().enumerate() {
+                    row[head * hd..(head + 1) * hd].copy_from_slice(&self.table_row(table, hd, r));
+                }
+            });
         let mut key = Aligned::to_overwrite(t * w);
         let mut value = Aligned::to_overwrite(t * h);
         matmul(&mut key, &embd, self.tensor(o.key, w * h), t, h, w);
@@ -2708,43 +2854,52 @@ impl Model {
         let (key_n, key_s) = grouped_norm(&key, self.tensor(o.norm_key, w), hc, h, cfg.eps);
         let (query, query_s) = grouped_norm(x, self.tensor(o.norm_query, w), hc, h, cfg.eps);
         let scale = 1.0 / (h as f32).sqrt();
+        // A token at a time, the tokens side by side.
         let mut score = vec![0.0f32; t * hc];
         let mut gated = Aligned::zeros(t * w);
-        for i in 0..t {
-            for c in 0..hc {
-                let at = i * w + c * h;
-                let s: f32 = key_n[at..at + h]
-                    .iter()
-                    .zip(&query[at..at + h])
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>()
-                    * scale;
-                score[i * hc + c] = s;
-                let gate = ple_gate(s);
-                for j in 0..h {
-                    gated[at + j] = value[i * h + j] * gate;
-                }
-            }
-        }
-        let (normed, normed_s) = grouped_norm(&gated, self.tensor(o.norm_conv, w), hc, h, cfg.eps);
-        let kernel = self.tensor(o.conv, w * p.kernel);
-        let (kw, dil) = (p.kernel, p.ngram);
-        let mut conv = Aligned::zeros(t * w);
-        for i in 0..t {
-            for ch in 0..w {
-                let mut sum = 0.0f32;
-                for k in 0..kw {
-                    if let Some(src) = i.checked_sub((kw - 1 - k) * dil) {
-                        sum += kernel[ch * kw + k] * normed[src * w + ch];
+        score
+            .par_chunks_mut(hc)
+            .zip(gated.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(i, (score, gated))| {
+                for c in 0..hc {
+                    let at = i * w + c * h;
+                    let s: f32 = key_n[at..at + h]
+                        .iter()
+                        .zip(&query[at..at + h])
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        * scale;
+                    score[c] = s;
+                    let gate = ple_gate(s);
+                    for (g, &v) in gated[c * h..(c + 1) * h].iter_mut().zip(&value[i * h..]) {
+                        *g = v * gate;
                     }
                 }
-                conv[i * w + ch] = sum;
+            });
+        let (normed, normed_s) = grouped_norm(&gated, self.tensor(o.norm_conv, w), hc, h, cfg.eps);
+        let (kw, dil) = (p.kernel, p.ngram);
+        let taps = taps_first(self.tensor(o.conv, w * kw), w, kw);
+        // Each channel's taps in order, the tokens side by side.
+        let mut conv = Aligned::zeros(t * w);
+        conv.par_chunks_mut(w).enumerate().for_each(|(i, row)| {
+            for (k, tap) in taps.chunks_exact(w).enumerate() {
+                if let Some(src) = i.checked_sub((kw - 1 - k) * dil) {
+                    let m = &normed[src * w..(src + 1) * w];
+                    for ((o, &wt), &m) in row.iter_mut().zip(tap).zip(m) {
+                        *o += wt * m;
+                    }
+                }
             }
-        }
+        });
         let mut out = Aligned::from_slice(x);
-        for i in 0..t * w {
-            out[i] += gated[i] + silu(conv[i]);
-        }
+        out.par_chunks_mut(w)
+            .zip(gated.par_chunks(w).zip(conv.par_chunks(w)))
+            .for_each(|(out, (gated, conv))| {
+                for ((o, &g), &cv) in out.iter_mut().zip(gated).zip(conv) {
+                    *o += g + silu(cv);
+                }
+            });
         PleCache {
             rows,
             embd,
@@ -2783,27 +2938,53 @@ impl Model {
         // x_out = x + gated + silu(conv(normed)): `d` passes straight through.
         let mut d_gated = Aligned::from_slice(d);
         let mut d_conv = Aligned::zeros(t * w);
-        for i in 0..t * w {
-            let v = c.conv[i];
-            let s = sigmoid(v);
-            d_conv[i] = d[i] * s * (1.0 + v * (1.0 - s));
-        }
-        let kernel = self.tensor(o.conv, w * kw).to_vec();
+        d_conv
+            .par_chunks_mut(w)
+            .zip(d.par_chunks(w).zip(c.conv.par_chunks(w)))
+            .for_each(|(d_conv, (d, conv))| {
+                for ((dc, &dv), &v) in d_conv.iter_mut().zip(d).zip(conv) {
+                    let s = sigmoid(v);
+                    *dc = dv * s * (1.0 + v * (1.0 - s));
+                }
+            });
+        // Token `i` reads row `i − (kw − 1 − k)·dil` through tap `k`. The
+        // input's gradient gathered a row at a time from the later tokens,
+        // the latest first; the kernel's in blocks of channels side by
+        // side, over the tokens in order. The sums' order is the one a
+        // single pass over the tokens gives.
+        let taps = taps_first(self.tensor(o.conv, w * kw), w, kw);
         let mut d_normed = Aligned::zeros(t * w);
-        {
-            let d_kernel = grad_slice(grads, o.conv, w * kw);
-            for i in 0..t {
-                for ch in 0..w {
-                    let g = d_conv[i * w + ch];
-                    for k in 0..kw {
-                        if let Some(src) = i.checked_sub((kw - 1 - k) * dil) {
-                            d_normed[src * w + ch] += kernel[ch * kw + k] * g;
-                            d_kernel[ch * kw + k] += c.normed[src * w + ch] * g;
+        d_normed
+            .par_chunks_mut(w)
+            .enumerate()
+            .for_each(|(src, d_normed)| {
+                for k in (0..kw).rev() {
+                    let i = src + (kw - 1 - k) * dil;
+                    if i < t {
+                        let g = &d_conv[i * w..(i + 1) * w];
+                        for ((o, &wt), &g) in d_normed.iter_mut().zip(&taps[k * w..]).zip(g) {
+                            *o += wt * g;
                         }
                     }
                 }
-            }
-        }
+            });
+        grad_slice(grads, o.conv, w * kw)
+            .par_chunks_mut(CONV_BLOCK * kw)
+            .enumerate()
+            .for_each(|(block, d_kernel)| {
+                let (c0, width) = (block * CONV_BLOCK, d_kernel.len() / kw);
+                for i in 0..t {
+                    let g = &d_conv[i * w + c0..i * w + c0 + width];
+                    for k in 0..kw {
+                        if let Some(src) = i.checked_sub((kw - 1 - k) * dil) {
+                            let m = &c.normed[src * w + c0..src * w + c0 + width];
+                            for (cc, (&m, &g)) in m.iter().zip(g).enumerate() {
+                                d_kernel[cc * kw + k] += m * g;
+                            }
+                        }
+                    }
+                }
+            });
         let gamma = self.tensor(o.norm_conv, w).to_vec();
         grouped_norm_backward(
             &mut d_gated,
@@ -2819,23 +3000,27 @@ impl Model {
         let mut d_value = Aligned::zeros(t * h);
         let mut d_key_n = Aligned::zeros(t * w);
         let mut d_query = Aligned::zeros(t * w);
-        for i in 0..t {
-            for cc in 0..hc {
-                let at = i * w + cc * h;
-                let s = c.score[i * hc + cc];
-                let gate = ple_gate(s);
-                let mut dot = 0.0f32;
-                for j in 0..h {
-                    d_value[i * h + j] += d_gated[at + j] * gate;
-                    dot += d_gated[at + j] * c.value[i * h + j];
+        d_value
+            .par_chunks_mut(h)
+            .zip(d_key_n.par_chunks_mut(w).zip(d_query.par_chunks_mut(w)))
+            .enumerate()
+            .for_each(|(i, (d_value, (d_key_n, d_query)))| {
+                for cc in 0..hc {
+                    let at = i * w + cc * h;
+                    let s = c.score[i * hc + cc];
+                    let gate = ple_gate(s);
+                    let mut dot = 0.0f32;
+                    for j in 0..h {
+                        d_value[j] += d_gated[at + j] * gate;
+                        dot += d_gated[at + j] * c.value[i * h + j];
+                    }
+                    let ds = dot * ple_gate_grad(s) * scale;
+                    for j in 0..h {
+                        d_key_n[cc * h + j] = ds * c.query[at + j];
+                        d_query[cc * h + j] = ds * c.key_n[at + j];
+                    }
                 }
-                let ds = dot * ple_gate_grad(s) * scale;
-                for j in 0..h {
-                    d_key_n[at + j] = ds * c.query[at + j];
-                    d_query[at + j] = ds * c.key_n[at + j];
-                }
-            }
-        }
+            });
         let gamma_q = self.tensor(o.norm_query, w).to_vec();
         grouped_norm_backward(
             d,
@@ -2907,22 +3092,21 @@ impl Model {
         let mut alpha = Aligned::to_overwrite(t * nv);
         self.weight(o.qkv, ch * h).forward(&mut mixed, x, t, h, ch);
         self.weight(o.gate, vd * h).forward(&mut z, x, t, h, vd);
-        matmul(&mut braw, x, self.tensor(o.beta, nv * h), t, h, nv);
-        matmul(&mut alpha, x, self.tensor(o.alpha, nv * h), t, h, nv);
+        narrow_product(&mut braw, x, self.tensor(o.beta, nv * h), t, h, nv);
+        narrow_product(&mut alpha, x, self.tensor(o.alpha, nv * h), t, h, nv);
 
         // The causal convolution: the kernel's last tap weighs the current
-        // token, and positions before the sequence read as zero.
-        let kernel = self.tensor(o.conv, ch * kw);
+        // token, and positions before the sequence read as zero. Each
+        // channel's taps in order.
+        let taps = taps_first(self.tensor(o.conv, ch * kw), ch, kw);
         let mut conv = Aligned::to_overwrite(t * ch);
         conv.par_chunks_mut(ch).enumerate().for_each(|(i, row)| {
-            for (c, out) in row.iter_mut().enumerate() {
-                let mut sum = 0.0f32;
-                for j in 0..kw {
-                    if let Some(src) = (i + j + 1).checked_sub(kw) {
-                        sum += kernel[c * kw + j] * mixed[src * ch + c];
-                    }
+            row.fill(0.0);
+            for (j, tap) in taps.chunks_exact(ch).enumerate() {
+                if let Some(src) = (i + j + 1).checked_sub(kw) {
+                    let m = &mixed[src * ch..(src + 1) * ch];
+                    vector::update(row, [tap, m], |o, [w, m]| w.mul_add(m, o));
                 }
-                *out = sum;
             }
         });
         let scale = 1.0 / (dim as f32).sqrt();
@@ -2937,15 +3121,9 @@ impl Model {
             .zip(q_len.par_chunks_mut(nk).zip(k_len.par_chunks_mut(nk)))
             .zip(conv.par_chunks(ch))
             .for_each(|((((q, k), v), (q_len, k_len)), row)| {
-                for (dst, &c) in q.iter_mut().zip(&row[..kd]) {
-                    *dst = silu(c);
-                }
-                for (dst, &c) in k.iter_mut().zip(&row[kd..2 * kd]) {
-                    *dst = silu(c);
-                }
-                for (dst, &c) in v.iter_mut().zip(&row[2 * kd..]) {
-                    *dst = silu(c);
-                }
+                vector::map(q, [&row[..kd]], |[c]| silu8(c));
+                vector::map(k, [&row[kd..2 * kd]], |[c]| silu8(c));
+                vector::map(v, [&row[2 * kd..]], |[c]| silu8(c));
                 for head in 0..nk {
                     let r = head * dim..(head + 1) * dim;
                     q_len[head] = l2_normalize(&mut q[r.clone()], cfg.eps);
@@ -2972,28 +3150,30 @@ impl Model {
         // The recurrence, a value head at a time in its chunked form; the
         // state before every chunk is kept for the backward.
         let chunk = cfg.chunk.max(1);
-        let heads: Vec<(Vec<f32>, Aligned)> = (0..nv)
-            .into_par_iter()
-            .map(|hv| {
-                let hk = hv % nk;
-                let (beta, log_decay) = head_gates(&beta, &g, a_log[hv], hv, nv);
-                let x = HeadIn {
-                    q: &q[hk * dim..],
-                    k: &k[hk * dim..],
-                    qk_row: kd,
-                    v: &v[hv * dim..],
-                    v_row: vd,
-                    beta: &beta,
-                    log_decay: &log_decay,
-                    dim,
-                    chunk,
-                };
-                let mut out = vec![0.0f32; t * dim];
-                let mut states = Aligned::to_overwrite(x.chunks() * dim * dim);
-                delta_head_forward(&x, &mut out, &mut states);
-                (out, states)
-            })
-            .collect();
+        let heads: Vec<(Vec<f32>, Aligned)> = time(Stage::DeltaRecurrence, || {
+            (0..nv)
+                .into_par_iter()
+                .map(|hv| {
+                    let hk = hv % nk;
+                    let (beta, log_decay) = head_gates(&beta, &g, a_log[hv], hv, nv);
+                    let x = HeadIn {
+                        q: &q[hk * dim..],
+                        k: &k[hk * dim..],
+                        qk_row: kd,
+                        v: &v[hv * dim..],
+                        v_row: vd,
+                        beta: &beta,
+                        log_decay: &log_decay,
+                        dim,
+                        chunk,
+                    };
+                    let mut out = vec![0.0f32; t * dim];
+                    let mut states = Aligned::to_overwrite(x.chunks() * dim * dim);
+                    delta_head_forward(&x, &mut out, &mut states);
+                    (out, states)
+                })
+                .collect()
+        });
         let mut o_all = Aligned::to_overwrite(t * vd);
         o_all.par_chunks_mut(vd).enumerate().for_each(|(i, row)| {
             for (hv, (out, _)) in heads.iter().enumerate() {
@@ -3010,9 +3190,7 @@ impl Model {
         y.par_chunks_mut(vd)
             .zip(o_normed.par_chunks(vd).zip(z.par_chunks(vd)))
             .for_each(|(y, (o_normed, z))| {
-                for ((yv, &n), &zv) in y.iter_mut().zip(o_normed).zip(z) {
-                    *yv = n * gate.value(zv);
-                }
+                vector::map(y, [o_normed, z], |[n, z]| n * gate.value(z));
             });
         let mut out = Aligned::to_overwrite(t * h);
         self.weight(o.out, h * vd).forward(&mut out, &y, t, vd, h);
@@ -3075,12 +3253,10 @@ impl Model {
             .zip(d_z.par_chunks_mut(vd))
             .enumerate()
             .for_each(|(i, (d_normed, d_z))| {
-                for e in 0..vd {
-                    let at = i * vd + e;
-                    let s = gate.value(c.z[at]);
-                    d_normed[e] = d_y[at] * s;
-                    d_z[e] = gate.through(d_y[at] * c.o_normed[at], c.z[at]);
-                }
+                let r = i * vd..(i + 1) * vd;
+                let (dy, z, n) = (&d_y[r.clone()], &c.z[r.clone()], &c.o_normed[r]);
+                vector::map(d_normed, [dy, z], |[d, z]| d * gate.value(z));
+                vector::map(d_z, [dy, z, n], |[d, z, n]| gate.through(d * n, z));
             });
         let mut d_o = Aligned::zeros(t * vd);
         model::rmsnorm_backward(
@@ -3098,25 +3274,27 @@ impl Model {
         // the state kept before it.
         let chunk = cfg.chunk.max(1);
         let a_log = self.tensor(o.a_log, nv);
-        let per_head: Vec<HeadGrads> = (0..nv)
-            .into_par_iter()
-            .map(|hv| {
-                let hk = hv % nk;
-                let (beta, log_decay) = head_gates(&c.beta, &c.g, a_log[hv], hv, nv);
-                let x = HeadIn {
-                    q: &c.q[hk * dim..],
-                    k: &c.k[hk * dim..],
-                    qk_row: kd,
-                    v: &c.v[hv * dim..],
-                    v_row: vd,
-                    beta: &beta,
-                    log_decay: &log_decay,
-                    dim,
-                    chunk,
-                };
-                delta_head_backward(&x, &c.checkpoints[hv], &d_o[hv * dim..])
-            })
-            .collect();
+        let per_head: Vec<HeadGrads> = time(Stage::DeltaRecurrenceBackward, || {
+            (0..nv)
+                .into_par_iter()
+                .map(|hv| {
+                    let hk = hv % nk;
+                    let (beta, log_decay) = head_gates(&c.beta, &c.g, a_log[hv], hv, nv);
+                    let x = HeadIn {
+                        q: &c.q[hk * dim..],
+                        k: &c.k[hk * dim..],
+                        qk_row: kd,
+                        v: &c.v[hv * dim..],
+                        v_row: vd,
+                        beta: &beta,
+                        log_decay: &log_decay,
+                        dim,
+                        chunk,
+                    };
+                    delta_head_backward(&x, &c.checkpoints[hv], &d_o[hv * dim..])
+                })
+                .collect()
+        });
 
         // Each key head's gradient is the sum over the value heads reading
         // it, taken in head order.
@@ -3207,44 +3385,49 @@ impl Model {
             .par_chunks_mut(ch)
             .zip(d_act.par_chunks(ch).zip(c.conv.par_chunks(ch)))
             .for_each(|(d_conv, (d_act, conv))| {
-                for ((dc, &da), &cv) in d_conv.iter_mut().zip(d_act).zip(conv) {
-                    let s = sigmoid(cv);
-                    *dc = da * s * (1.0 + cv * (1.0 - s));
-                }
+                let one = V8::splat(1.0);
+                vector::map(d_conv, [d_act, conv], |[da, cv]| {
+                    let s = cv.sigmoid();
+                    da * s * (one + cv * (one - s))
+                });
             });
         // Token `i` reads rows `i + 1 − kw ..= i` through taps `0..kw`. The
         // input's gradient gathered a row at a time, from the later tokens
         // in order; the kernel's a channel at a time, over the tokens in
         // order.
-        let kernel = self.tensor(o.conv, ch * kw);
+        let taps = taps_first(self.tensor(o.conv, ch * kw), ch, kw);
         let mut d_mixed = Aligned::zeros(t * ch);
         d_mixed
             .par_chunks_mut(ch)
             .enumerate()
             .for_each(|(src, d_mixed)| {
                 for i in src..(src + kw).min(t) {
-                    let j = src + kw - 1 - i;
-                    for (cc, d) in d_mixed.iter_mut().enumerate() {
-                        *d += kernel[cc * kw + j] * d_conv[i * ch + cc];
-                    }
+                    let tap = &taps[(src + kw - 1 - i) * ch..][..ch];
+                    let g = &d_conv[i * ch..(i + 1) * ch];
+                    vector::update(d_mixed, [tap, g], |o, [w, g]| w.mul_add(g, o));
                 }
             });
         // Blocks of channels side by side, so each token's row is read
-        // along rather than one channel down every row.
+        // along rather than one channel down every row; each tap's sums a
+        // row of the block, added into the kernel's gradient at the end.
         grad_slice(grads, o.conv, ch * kw)
             .par_chunks_mut(CONV_BLOCK * kw)
             .enumerate()
             .for_each(|(block, d_kernel)| {
                 let (c0, width) = (block * CONV_BLOCK, d_kernel.len() / kw);
+                let mut sums = vec![0.0f32; kw * width];
                 for i in 0..t {
                     let g = &d_conv[i * ch + c0..i * ch + c0 + width];
-                    for j in 0..kw {
+                    for (j, sum) in sums.chunks_exact_mut(width).enumerate() {
                         if let Some(src) = (i + j + 1).checked_sub(kw) {
                             let m = &c.mixed[src * ch + c0..src * ch + c0 + width];
-                            for (cc, (&m, &g)) in m.iter().zip(g).enumerate() {
-                                d_kernel[cc * kw + j] += m * g;
-                            }
+                            vector::update(sum, [m, g], |o, [m, g]| m.mul_add(g, o));
                         }
+                    }
+                }
+                for (j, sum) in sums.chunks_exact(width).enumerate() {
+                    for (cc, &s) in sum.iter().enumerate() {
+                        d_kernel[cc * kw + j] += s;
                     }
                 }
             });
@@ -3292,57 +3475,59 @@ impl Model {
                 members[e].push((i, slot));
             }
         }
-        let experts: Vec<ExpertCache> = match self.card_for_experts(t) {
-            // Divided between the card and the processor, side by side, in
-            // proportion to what each has been measured to manage — or all
-            // on the processor, where that has been measured faster.
-            Some(card) => {
-                let on_card =
-                    split_experts(&members, accel::card_share(accel::Split::ExpertsForward));
-                let mine: Vec<Vec<(usize, usize)>> = (0..ne)
-                    .map(|e| {
-                        if on_card[e] {
-                            members[e].clone()
-                        } else {
-                            Vec::new()
-                        }
-                    })
-                    .collect();
-                let ((from_card, card_secs), (from_cpu, cpu_secs)) = rayon::join(
-                    || timed(|| self.experts_on_card(card, m, x, &mine)),
-                    || {
-                        timed(|| {
-                            (0..ne)
-                                .into_par_iter()
-                                .map(|e| {
-                                    (!on_card[e]).then(|| self.expert_forward(m, x, &members, e))
-                                })
-                                .collect::<Vec<_>>()
+        let experts: Vec<ExpertCache> =
+            time(Stage::MoeExperts, || match self.card_for_experts(t) {
+                // Divided between the card and the processor, side by side, in
+                // proportion to what each has been measured to manage — or all
+                // on the processor, where that has been measured faster.
+                Some(card) => {
+                    let on_card =
+                        split_experts(&members, accel::card_share(accel::Split::ExpertsForward));
+                    let mine: Vec<Vec<(usize, usize)>> = (0..ne)
+                        .map(|e| {
+                            if on_card[e] {
+                                members[e].clone()
+                            } else {
+                                Vec::new()
+                            }
                         })
-                    },
-                );
-                let rows = |card: bool| {
-                    (0..ne)
-                        .filter(|&e| on_card[e] == card)
-                        .map(|e| members[e].len())
-                        .sum()
-                };
-                accel::measured(
-                    accel::Split::ExpertsForward,
-                    (rows(true), card_secs),
-                    (rows(false), cpu_secs),
-                );
-                from_card
-                    .into_iter()
-                    .zip(from_cpu)
-                    .map(|(card, cpu)| cpu.unwrap_or(card))
-                    .collect()
-            }
-            None => (0..ne)
-                .into_par_iter()
-                .map(|e| self.expert_forward(m, x, &members, e))
-                .collect(),
-        };
+                        .collect();
+                    let ((from_card, card_secs), (from_cpu, cpu_secs)) = rayon::join(
+                        || timed(|| self.experts_on_card(card, m, x, &mine)),
+                        || {
+                            timed(|| {
+                                (0..ne)
+                                    .into_par_iter()
+                                    .map(|e| {
+                                        (!on_card[e])
+                                            .then(|| self.expert_forward(m, x, &members, e))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        },
+                    );
+                    let rows = |card: bool| {
+                        (0..ne)
+                            .filter(|&e| on_card[e] == card)
+                            .map(|e| members[e].len())
+                            .sum()
+                    };
+                    accel::measured(
+                        accel::Split::ExpertsForward,
+                        (rows(true), card_secs),
+                        (rows(false), cpu_secs),
+                    );
+                    from_card
+                        .into_iter()
+                        .zip(from_cpu)
+                        .map(|(card, cpu)| cpu.unwrap_or(card))
+                        .collect()
+                }
+                None => (0..ne)
+                    .into_par_iter()
+                    .map(|e| self.expert_forward(m, x, &members, e))
+                    .collect(),
+            });
 
         // The shared expert and its gate.
         let (shared, s_out, s_score) = match m.shared {
@@ -3577,46 +3762,51 @@ impl Model {
             .map(|((a, b), d)| (a, b, d))
             .enumerate()
             .collect();
-        let given: Vec<Option<(Aligned, Vec<f32>)>> = match self.card_for_experts(t) {
-            // Divided as the forward is, by its own measured rates.
-            Some(card) => {
-                let on_card =
-                    split_experts(&c.members, accel::card_share(accel::Split::ExpertsBackward));
-                let (card_chunks, cpu_chunks): (Vec<_>, Vec<_>) =
-                    chunks.into_iter().partition(|(e, _)| on_card[*e]);
-                let ((from_card, card_secs), (from_cpu, cpu_secs)) = rayon::join(
-                    || timed(|| self.experts_backward_on_card(card, m, c, d_out, card_chunks)),
-                    || {
-                        timed(|| {
-                            cpu_chunks
-                                .into_par_iter()
-                                .map(|(e, grads)| (e, self.expert_backward(m, c, d_out, e, grads)))
-                                .collect::<Vec<_>>()
-                        })
-                    },
-                );
-                let rows = |card: bool| {
-                    (0..ne)
-                        .filter(|&e| on_card[e] == card)
-                        .map(|e| c.members[e].len())
-                        .sum()
-                };
-                accel::measured(
-                    accel::Split::ExpertsBackward,
-                    (rows(true), card_secs),
-                    (rows(false), cpu_secs),
-                );
-                let mut given: Vec<Option<(Aligned, Vec<f32>)>> = (0..ne).map(|_| None).collect();
-                for (e, g) in from_card.into_iter().chain(from_cpu) {
-                    given[e] = g;
+        let given: Vec<Option<(Aligned, Vec<f32>)>> = time(Stage::MoeExpertsBackward, || {
+            match self.card_for_experts(t) {
+                // Divided as the forward is, by its own measured rates.
+                Some(card) => {
+                    let on_card =
+                        split_experts(&c.members, accel::card_share(accel::Split::ExpertsBackward));
+                    let (card_chunks, cpu_chunks): (Vec<_>, Vec<_>) =
+                        chunks.into_iter().partition(|(e, _)| on_card[*e]);
+                    let ((from_card, card_secs), (from_cpu, cpu_secs)) = rayon::join(
+                        || timed(|| self.experts_backward_on_card(card, m, c, d_out, card_chunks)),
+                        || {
+                            timed(|| {
+                                cpu_chunks
+                                    .into_par_iter()
+                                    .map(|(e, grads)| {
+                                        (e, self.expert_backward(m, c, d_out, e, grads))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        },
+                    );
+                    let rows = |card: bool| {
+                        (0..ne)
+                            .filter(|&e| on_card[e] == card)
+                            .map(|e| c.members[e].len())
+                            .sum()
+                    };
+                    accel::measured(
+                        accel::Split::ExpertsBackward,
+                        (rows(true), card_secs),
+                        (rows(false), cpu_secs),
+                    );
+                    let mut given: Vec<Option<(Aligned, Vec<f32>)>> =
+                        (0..ne).map(|_| None).collect();
+                    for (e, g) in from_card.into_iter().chain(from_cpu) {
+                        given[e] = g;
+                    }
+                    given
                 }
-                given
+                None => chunks
+                    .into_par_iter()
+                    .map(|(e, grads)| self.expert_backward(m, c, d_out, e, grads))
+                    .collect(),
             }
-            None => chunks
-                .into_par_iter()
-                .map(|(e, grads)| self.expert_backward(m, c, d_out, e, grads))
-                .collect(),
-        };
+        });
         // Each token's row in each of its experts' lists, then each token's
         // share added in expert order, the tokens side by side.
         let mut row_in = vec![vec![0usize; k]; t];
@@ -5296,6 +5486,21 @@ struct IndexerCache {
     counted: usize,
 }
 
+/// `out[t, n] = x[t, k] · w[n, k]ᵀ` for an `n` of a few columns (the
+/// delta rule's beta and alpha, one a value head): each row's `n` dot
+/// products, the rows side by side. A general product packs for wide sides
+/// and spends its time there.
+fn narrow_product(out: &mut [f32], x: &[f32], w: &[f32], t: usize, k: usize, n: usize) {
+    debug_assert_eq!((out.len(), x.len(), w.len()), (t * n, t * k, n * k));
+    out.par_chunks_mut(n)
+        .zip(x.par_chunks(k))
+        .for_each(|(row, xs)| {
+            for (o, ws) in row.iter_mut().zip(w.chunks_exact(k)) {
+                *o = vector::sum([xs, ws], |[a, b]| a * b);
+            }
+        });
+}
+
 /// Each `h`-wide stream of `x` (`[rows, hc·h]`) RMS-normed alone, times a
 /// gamma spanning every stream: the output and each stream's `1/rms`.
 fn grouped_norm(x: &[f32], gamma: &[f32], hc: usize, h: usize, eps: f32) -> (Aligned, Aligned) {
@@ -5326,22 +5531,43 @@ fn grouped_norm_backward(
     scales: &[f32],
     (hc, h): (usize, usize),
 ) {
-    for (row, ((dxr, dyr), xr)) in dx
-        .chunks_mut(h)
-        .zip(dy.chunks(h))
-        .zip(x.chunks(h))
+    // The rows side by side.
+    dx.par_chunks_mut(h)
+        .zip(dy.par_chunks(h).zip(x.par_chunks(h)))
         .enumerate()
-    {
-        let c = row % hc;
-        let g = &gamma[c * h..(c + 1) * h];
-        let s = scales[row];
-        let inner: f32 = (0..h).map(|j| g[j] * dyr[j] * xr[j]).sum();
-        let coeff = s * s * s * inner / h as f32;
-        for j in 0..h {
-            dxr[j] += s * g[j] * dyr[j] - coeff * xr[j];
-            d_gamma[c * h + j] += dyr[j] * xr[j] * s;
-        }
-    }
+        .for_each(|(row, (dxr, (dyr, xr)))| {
+            let c = row % hc;
+            let g = &gamma[c * h..(c + 1) * h];
+            let s = scales[row];
+            let inner: f32 = (0..h).map(|j| g[j] * dyr[j] * xr[j]).sum();
+            let coeff = s * s * s * inner / h as f32;
+            for j in 0..h {
+                dxr[j] += s * g[j] * dyr[j] - coeff * xr[j];
+            }
+        });
+    // Blocks of a stream's columns side by side, each column's sum over its
+    // stream's rows in order.
+    let rows = dy.len() / h;
+    d_gamma
+        .par_chunks_mut(GAMMA_BLOCK)
+        .enumerate()
+        .for_each(|(block, out)| {
+            let col = block * GAMMA_BLOCK;
+            let mut a = 0;
+            while a < out.len() {
+                let c = (col + a) / h;
+                let b = ((c + 1) * h - col).min(out.len());
+                let j0 = col + a - c * h;
+                for row in (c..rows).step_by(hc) {
+                    let s = scales[row];
+                    let (dyr, xr) = (&dy[row * h + j0..], &x[row * h + j0..]);
+                    for (k, o) in out[a..b].iter_mut().enumerate() {
+                        *o += dyr[k] * xr[k] * s;
+                    }
+                }
+                a = b;
+            }
+        });
 }
 
 /// The PLE gate: `sigmoid(sign(s) · sqrt(max(|s|, 1e-6)))`.
@@ -5566,8 +5792,8 @@ impl Chunk {
             self.ll[r] = sum;
             self.beta[r] = x.beta[start + r];
         }
-        library(&mut self.kk, k, transposed(k), n, n, dim, false);
-        library(&mut self.qk, q, transposed(k), n, n, dim, false);
+        task_product(&mut self.kk, k, transposed(k), n, n, dim, false);
+        task_product(&mut self.qk, q, transposed(k), n, n, dim, false);
         for r in 0..n {
             for j in 0..n {
                 let at = r * n + j;
@@ -5596,8 +5822,8 @@ impl Chunk {
             }
         }
         let state = rows(s0, dim);
-        library(&mut self.ks, k, state, n, dim, dim, false);
-        library(&mut self.qs, q, state, n, dim, dim, false);
+        task_product(&mut self.ks, k, state, n, dim, dim, false);
+        task_product(&mut self.qs, q, state, n, dim, dim, false);
         for r in 0..n {
             let (b, gamma) = (self.beta[r], self.ll[r].exp());
             let v = &x.v[(start + r) * x.v_row..][..dim];
@@ -5606,7 +5832,7 @@ impl Chunk {
                 u[a] = b * (v[a] - gamma * ks[a]);
             }
         }
-        library(
+        task_product(
             &mut self.d,
             rows(&self.t, n),
             rows(&self.u, dim),
@@ -5640,7 +5866,7 @@ impl Chunk {
                 *o = gamma * s;
             }
         }
-        library(out, rows(&self.m, n), rows(&self.d, dim), n, dim, n, true);
+        task_product(out, rows(&self.m, n), rows(&self.d, dim), n, dim, n, true);
         if let Some(next) = next {
             let last = self.ll[n - 1];
             for r in 0..n {
@@ -5654,7 +5880,7 @@ impl Chunk {
                 *dst = gamma * s;
             }
             let k = rows_at(x.k, start, x.qk_row);
-            library(
+            task_product(
                 next,
                 transposed(k),
                 rows(&self.scratch, dim),
@@ -5695,7 +5921,7 @@ impl Chunk {
         self.d_ll[..n].fill(0.0);
 
         // The state after the chunk: γₙ₋₁ S₀ + Kᵀ diag(w) D.
-        library(
+        task_product(
             &mut self.dd,
             transposed(rows(&self.m, n)),
             d_o,
@@ -5704,7 +5930,7 @@ impl Chunk {
             n,
             false,
         );
-        library(&mut self.kg, k, rows(g, dim), n, dim, dim, false);
+        task_product(&mut self.kg, k, rows(g, dim), n, dim, dim, false);
         let last = self.ll[n - 1];
         for j in 0..n {
             let w = (last - self.ll[j]).exp();
@@ -5718,7 +5944,7 @@ impl Chunk {
             self.d_ll[j] -= dw * w;
             self.d_ll[n - 1] += dw * w;
         }
-        library(
+        task_product(
             gk,
             rows(&self.scratch, dim),
             transposed(rows(g, dim)),
@@ -5746,7 +5972,7 @@ impl Chunk {
             }
             self.d_ll[r] += gamma * along;
         }
-        library(
+        task_product(
             g_before,
             transposed(q),
             rows(&self.scratch, dim),
@@ -5755,7 +5981,7 @@ impl Chunk {
             n,
             true,
         );
-        library(
+        task_product(
             gq,
             rows(&self.scratch, dim),
             transposed(rows(s0, dim)),
@@ -5766,7 +5992,7 @@ impl Chunk {
         );
 
         // The outputs' M D, and D = T U with T = (I + A)⁻¹.
-        library(
+        task_product(
             &mut self.dm,
             d_o,
             transposed(rows(&self.d, dim)),
@@ -5775,7 +6001,7 @@ impl Chunk {
             dim,
             false,
         );
-        library(
+        task_product(
             &mut self.du,
             transposed(rows(&self.t, n)),
             rows(&self.dd, dim),
@@ -5784,7 +6010,7 @@ impl Chunk {
             n,
             false,
         );
-        library(
+        task_product(
             &mut self.p,
             rows(&self.dd, dim),
             transposed(rows(&self.u, dim)),
@@ -5793,7 +6019,7 @@ impl Chunk {
             dim,
             false,
         );
-        library(
+        task_product(
             &mut self.x,
             transposed(rows(&self.t, n)),
             rows(&self.p, n),
@@ -5803,7 +6029,7 @@ impl Chunk {
             false,
         );
         // −(Tᵀ dT) Tᵀ is A's gradient.
-        library(
+        task_product(
             &mut self.da,
             rows(&self.x, n),
             transposed(rows(&self.t, n)),
@@ -5829,7 +6055,7 @@ impl Chunk {
             gr.beta[start + r] = d_beta;
             self.d_ll[r] -= b * gamma * along;
         }
-        library(
+        task_product(
             gk,
             rows(&self.scratch, dim),
             transposed(rows(s0, dim)),
@@ -5838,7 +6064,7 @@ impl Chunk {
             dim,
             true,
         );
-        library(
+        task_product(
             g_before,
             transposed(k),
             rows(&self.scratch, dim),
@@ -5881,9 +6107,9 @@ impl Chunk {
                 self.p[j * n + r] = self.p[r * n + j];
             }
         }
-        library(gk, rows(&self.p, n), k, n, dim, n, true);
-        library(gq, rows(&self.x, n), k, n, dim, n, true);
-        library(gk, transposed(rows(&self.x, n)), q, n, dim, n, true);
+        task_product(gk, rows(&self.p, n), k, n, dim, n, true);
+        task_product(gq, rows(&self.x, n), k, n, dim, n, true);
+        task_product(gk, transposed(rows(&self.x, n)), q, n, dim, n, true);
 
         // Lᵣ sums the log decays up to r.
         let mut sum = 0.0f32;
@@ -6728,6 +6954,24 @@ pub(crate) mod tests {
                     "input {which}[{at}]: {} vs {numeric}",
                     grad[at]
                 );
+            }
+        }
+    }
+
+    /// The narrow product is the product it stands for.
+    #[test]
+    fn the_narrow_product_is_its_definition() {
+        let (t, k, n) = (37, 2 * GAMMA_BLOCK + 13, 3);
+        let mut rng = Rng::new(11);
+        let mut fill = |len: usize| (0..len).map(|_| rng.normal()).collect::<Vec<f32>>();
+        let (x, w) = (fill(t * k), fill(n * k));
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * (1.0 + b.abs());
+        let mut out = vec![0.0; t * n];
+        narrow_product(&mut out, &x, &w, t, k, n);
+        for i in 0..t {
+            for s in 0..n {
+                let want: f32 = (0..k).map(|j| x[i * k + j] * w[s * k + j]).sum();
+                assert!(close(out[i * n + s], want), "product ({i}, {s})");
             }
         }
     }

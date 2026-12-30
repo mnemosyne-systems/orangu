@@ -64,6 +64,31 @@ pub fn library(c: &mut [f32], a: View<'_>, b: View<'_>, m: usize, n: usize, p: u
     });
 }
 
+/// [`library`]'s `c[m, n] (+)= a · b` for a product a task of its own
+/// runs, such as one head's chunk of attention or of the delta rule: in
+/// `bf16` with `f32` sums on the calling thread where the processor
+/// multiplies `bf16` matrices, through [`library`] otherwise. The task is
+/// already one of many, so the product does not split further.
+#[allow(clippy::too_many_arguments)]
+pub fn task_product(
+    c: &mut [f32],
+    a: View<'_>,
+    b: View<'_>,
+    m: usize,
+    n: usize,
+    p: usize,
+    add: bool,
+) {
+    let b_rows = View {
+        data: b.data,
+        row: b.col,
+        col: b.row,
+    };
+    if !crate::bf16::small_product(c, a, b_rows, m, n, p, add) {
+        library(c, a, b, m, n, p, add);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

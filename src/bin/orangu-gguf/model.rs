@@ -420,6 +420,25 @@ fn matmul_of(y: &mut [f32], x: &[f32], w: &[f32], t: usize, k: usize, n: usize, 
         }
         Some(npu::Choice::Cpu(timer)) => timer,
     };
+    if crate::bf16::product(
+        y,
+        gemm::View {
+            data: x,
+            row: k,
+            col: 1,
+        },
+        gemm::View {
+            data: w,
+            row: k,
+            col: 1,
+        },
+        t,
+        n,
+        k,
+        false,
+    ) {
+        return;
+    }
     if library() {
         let x = gemm::View {
             data: x,
@@ -1016,6 +1035,25 @@ fn matmul_add_dx_of(
         }
         Some(npu::Choice::Cpu(timer)) => timer,
     };
+    if crate::bf16::product(
+        dx,
+        gemm::View {
+            data: dy,
+            row: n,
+            col: 1,
+        },
+        gemm::View {
+            data: w,
+            row: 1,
+            col: k,
+        },
+        t,
+        k,
+        n,
+        true,
+    ) {
+        return;
+    }
     if library() {
         let dy = gemm::View {
             data: dy,
@@ -1233,6 +1271,25 @@ pub(crate) fn matmul_add_dw(dw: &mut [f32], dy: &[f32], x: &[f32], t: usize, k: 
         }
         npu::Choice::Cpu(timer) => timer,
     };
+    if crate::bf16::product(
+        dw,
+        gemm::View {
+            data: dy,
+            row: 1,
+            col: n,
+        },
+        gemm::View {
+            data: x,
+            row: 1,
+            col: k,
+        },
+        n,
+        k,
+        t,
+        true,
+    ) {
+        return;
+    }
     if library() {
         let dy = gemm::View {
             data: dy,
@@ -1675,7 +1732,7 @@ pub(crate) fn attention(q: &[f32], k: &[f32], v: &[f32], cfg: &Heads, t: usize) 
             let (rows, reach) = (last - first, last);
             let kv = head / group;
             let mut probs = Aligned::to_overwrite(rows * reach);
-            gemm::library(
+            gemm::task_product(
                 &mut probs,
                 rows_of(q, first, qd, head * hd),
                 columns_of(k, 0, kvd, kv * hd),
@@ -1690,7 +1747,7 @@ pub(crate) fn attention(q: &[f32], k: &[f32], v: &[f32], cfg: &Heads, t: usize) 
                 row[seen..].fill(0.0);
             }
             let mut out = Aligned::to_overwrite(rows * hd);
-            gemm::library(
+            gemm::task_product(
                 &mut out,
                 gemm::View {
                     data: &probs,
@@ -1857,7 +1914,7 @@ pub(crate) fn attention_backward(
                 return (head, first, dq, stats);
             }
             let mut probs = Aligned::to_overwrite(count * reach);
-            gemm::library(
+            gemm::task_product(
                 &mut probs,
                 rows_of(q, first, qd, head * hd),
                 columns_of(k, 0, kvd, kv * hd),
@@ -1874,7 +1931,7 @@ pub(crate) fn attention_backward(
                 stats[r * 3 + 1] = inv;
             }
             let mut ds = Aligned::to_overwrite(count * reach);
-            gemm::library(
+            gemm::task_product(
                 &mut ds,
                 rows_of(d_ctx, first, qd, head * hd),
                 columns_of(v, 0, kvd, kv * hd),
@@ -1892,7 +1949,7 @@ pub(crate) fn attention_backward(
                 stats[r * 3 + 2] = weighted;
                 softmax_backward(d, p, weighted, scale);
             }
-            gemm::library(
+            gemm::task_product(
                 &mut dq,
                 gemm::View {
                     data: &ds,
@@ -1944,7 +2001,7 @@ pub(crate) fn attention_backward(
             let mut probs = Aligned::to_overwrite(queries * count);
             let mut ds = Aligned::to_overwrite(queries * count);
             for head in kv * group..(kv + 1) * group {
-                gemm::library(
+                gemm::task_product(
                     &mut probs,
                     rows_of(q, first, qd, head * hd),
                     columns_of(k, first, kvd, kv * hd),
@@ -1960,7 +2017,7 @@ pub(crate) fn attention_backward(
                     softmax_rebuilt(&mut row[..seen], scale, stats[at], stats[at + 1]);
                     row[seen..].fill(0.0);
                 }
-                gemm::library(
+                gemm::task_product(
                     &mut dv,
                     columns_of_rows(&probs, count),
                     rows_of(d_ctx, first, qd, head * hd),
@@ -1969,7 +2026,7 @@ pub(crate) fn attention_backward(
                     queries,
                     true,
                 );
-                gemm::library(
+                gemm::task_product(
                     &mut ds,
                     rows_of(d_ctx, first, qd, head * hd),
                     columns_of(v, first, kvd, kv * hd),
@@ -1986,7 +2043,7 @@ pub(crate) fn attention_backward(
                     let weighted = stats[(head * t + first + i) * 3 + 2];
                     softmax_backward(d, p, weighted, scale);
                 }
-                gemm::library(
+                gemm::task_product(
                     &mut dk,
                     columns_of_rows(&ds, count),
                     rows_of(q, first, qd, head * hd),
