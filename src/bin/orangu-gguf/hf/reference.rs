@@ -184,6 +184,19 @@ fn distance(found: &[f32], wanted: &[f32]) -> f64 {
     (off / sum(&mut wanted.iter().copied())).sqrt()
 }
 
+/// Whether the prompt of `case`, read at once as an embedding is, has its
+/// attention computed in `int8` and `bf16`: the processor's choice for a wide
+/// pass, which moves the result by their rounding.
+fn mixed_attention(case: &Value) -> bool {
+    use orangu::engine::attention_tiled::{min_tokens, mixed_available};
+    let config = match &case["config"]["text_config"] {
+        Value::Null => &case["config"],
+        text => text,
+    };
+    let head_dim = config["head_dim"].as_u64().unwrap() as usize;
+    case["prompt"].as_array().unwrap().len() >= min_tokens() && mixed_available(head_dim)
+}
+
 /// Converts the checkpoint of `case` and holds the files to its logits: one
 /// in `exact`, which rounds none of its weights, and a quantized one, which
 /// keeps experts the checkpoint packs as `packed`.
@@ -192,7 +205,9 @@ fn check(case: &str, exact: Ftype, packed: Option<u32>) {
     // These read their cached rows as 16-bit floats, which moves the
     // reference itself this far.
     let kind = case["config"]["model_type"].as_str().unwrap_or("");
-    let bar = if ["flint", "inkling2", "inkling2_loop"].contains(&kind) {
+    let bar = if case["embedding"].as_bool() == Some(true) && mixed_attention(&case) {
+        1e-2
+    } else if ["flint", "inkling2", "inkling2_loop"].contains(&kind) {
         1e-3
     } else {
         1e-4

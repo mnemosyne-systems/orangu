@@ -862,8 +862,8 @@ mod tests {
         let z: f32 = scores.iter().map(|s| s.exp()).sum();
         let mut want = [0f32; 2];
         for (s, j) in scores.iter().zip(1..=4) {
-            for d in 0..2 {
-                want[d] += s.exp() / (z + sink.exp()) * rows[j].1[d];
+            for (want, value) in want.iter_mut().zip(rows[j].1.iter()) {
+                *want += s.exp() / (z + sink.exp()) * value;
             }
         }
         // The cache's rows are read as `f16`.

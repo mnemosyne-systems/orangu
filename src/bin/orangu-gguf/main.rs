@@ -406,7 +406,8 @@ fn main() -> Result<()> {
 
     node::configure(args.config.clone());
     if args.background {
-        // There is nobody to ask once detached.
+        background::start()?;
+        // There is nobody to ask.
         if let (Some(_), Some(output), false) = (&args.virtual_model, &args.output, args.force)
             && output.exists()
         {
@@ -415,7 +416,6 @@ fn main() -> Result<()> {
                 output.display()
             );
         }
-        background::start()?;
     }
 
     tune_allocator();

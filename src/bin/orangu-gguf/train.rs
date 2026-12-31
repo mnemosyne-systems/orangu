@@ -1915,14 +1915,14 @@ mod tests {
             assert!(model.params[matrix_offset] < 1.0);
             // Every tensor, and not its neighbours that share a block with it.
             for spec in &model.layout.specs {
-                for i in spec.offset..spec.offset + spec.len() {
+                for (i, &was) in before.iter().enumerate().skip(spec.offset).take(spec.len()) {
                     if i == norm_offset || i == matrix_offset {
                         continue;
                     }
                     let wanted = if spec.is_matrix() {
-                        before[i] - 0.1 * (0.5 * before[i])
+                        was - 0.1 * (0.5 * was)
                     } else {
-                        before[i]
+                        was
                     };
                     assert_eq!(model.params[i], wanted, "{} {}", kept.name(), spec.name);
                 }

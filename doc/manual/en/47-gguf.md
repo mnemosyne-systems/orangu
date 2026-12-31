@@ -736,12 +736,14 @@ log_path = ~/logs/orangu-gguf.log
 
 A run's first line in the log has the time, the process id to stop it with,
 and its arguments. Progress that a terminal shows on one changing line is
-written as a line at most every ten seconds.
+written a line at a time.
 
-Only what keeps the run from starting is reported on the terminal, with a
-non-zero exit: options that do not parse, or a log file that cannot be
-written. Later errors, such as a manifest that does not exist, are in the
-log. There is nobody to ask, so `--virtual` needs `--force` to replace a file.
+Errors are in the log too, also those that stop the run at once, such as a
+manifest that does not exist, so look there when a run is not running. When
+the file `--config` names cannot be read, that is said in `orangu-gguf.log`.
+Only options that do not parse and a log file that cannot be written are
+reported on the terminal, with a non-zero exit. There is nobody to ask, so
+`--virtual` needs `--force` to replace a file.
 
 `--background` is not available on Windows.
 

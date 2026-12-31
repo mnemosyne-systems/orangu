@@ -5966,9 +5966,9 @@ impl Chunk {
             let gamma = self.ll[r].exp();
             let o = &d_out[(start + r) * x.v_row..][..dim];
             let mut along = 0.0f32;
-            for a in 0..dim {
-                self.scratch[r * dim + a] = gamma * o[a];
-                along += self.qs[r * dim + a] * o[a];
+            for (a, &d) in o.iter().enumerate() {
+                self.scratch[r * dim + a] = gamma * d;
+                along += self.qs[r * dim + a] * d;
             }
             self.d_ll[r] += gamma * along;
         }

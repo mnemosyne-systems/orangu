@@ -186,9 +186,13 @@ pub fn strip_command_prefix(command: &str) -> &str {
 }
 
 /// Returns `true` if `command` invokes `cargo <subcommand>` or
-/// `cargo +<toolchain> <subcommand>` for any name in `subcommands`.
+/// `cargo +<toolchain> <subcommand>` for any name in `subcommands`, with
+/// `cargo` named by a path (`./cargo test`) or inside quotes, parentheses or
+/// a chain of commands too.
 fn has_cargo_subcommand(command: &str, subcommands: &[&str]) -> bool {
-    let mut tokens = command.split_whitespace();
+    let mut tokens = command
+        .split(|c: char| c.is_whitespace() || "/;&|()'\"`".contains(c))
+        .filter(|token| !token.is_empty());
     while let Some(token) = tokens.next() {
         if token == "cargo" {
             let Some(mut next) = tokens.next() else {
@@ -1249,6 +1253,22 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n
         let output = "running 1 test\ntest t ... ok\ntest result: ok.\n";
         let (_, stats) = compress_shell_output_with_stats("time, cargo test --release", output, 20);
         assert_eq!(stats.pattern_matched.as_deref(), Some("cargo_test"));
+    }
+
+    #[test]
+    fn dispatch_cargo_by_path_or_inside_a_command() {
+        for cmd in [
+            "./cargo test",
+            "~/.cargo/bin/cargo +nightly test",
+            "bash -c 'cargo test'",
+            "(cargo test)",
+            "cd sub&&cargo test|tail",
+        ] {
+            assert!(has_cargo_subcommand(cmd, &["test"]), "{cmd}");
+        }
+        for cmd in ["cargo run test", "cargo-nextest test", "cargo"] {
+            assert!(!has_cargo_subcommand(cmd, &["test"]), "{cmd}");
+        }
     }
 
     #[test]

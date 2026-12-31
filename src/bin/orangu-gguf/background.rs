@@ -17,14 +17,12 @@
 //!
 //! The process's own stdout and stderr become the file, rather than each
 //! line going through a logger, so what a child process or a panic prints
-//! is in it too. What stops a run from starting is still reported on the
-//! terminal; from there on nothing is.
+//! is in it too, and so is what stops a run from starting. Only a log that
+//! cannot be written is reported on the terminal.
 
 use std::fmt::Arguments;
 use std::io::Write;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use anyhow::Result;
 #[cfg(unix)]
@@ -33,22 +31,21 @@ use {anyhow::Context, orangu::logging::LogTarget, std::path::PathBuf};
 /// Whether this run is in the background.
 static DETACHED: AtomicBool = AtomicBool::new(false);
 
-/// The least time between two progress lines in the log.
-const PROGRESS_EVERY: Duration = Duration::from_secs(10);
-
-/// The log file: `[orangu-gguf].log_path` in this run's `orangu-gguf.conf`,
-/// else `orangu-gguf.log` in the current directory.
+/// `[orangu-gguf].log_path` in this run's `orangu-gguf.conf`.
 #[cfg(unix)]
-fn log_path() -> Result<PathBuf> {
-    let configured = match crate::node::config_path() {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            crate::node::own_key(&text, "log_path")
-        }
-        None => None,
+fn configured_path() -> Result<Option<String>> {
+    let Some(path) = crate::node::config_path() else {
+        return Ok(None);
     };
-    let target = LogTarget::from_keys("orangu-gguf", Some("file"), configured.as_deref())?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(crate::node::own_key(&text, "log_path"))
+}
+
+/// The log file: `configured`, else `orangu-gguf.log` in the current directory.
+#[cfg(unix)]
+fn log_path(configured: Option<&str>) -> Result<PathBuf> {
+    let target = LogTarget::from_keys("orangu-gguf", Some("file"), configured)?;
     Ok(target
         .path()
         .context("the log is not a file")?
@@ -59,7 +56,13 @@ fn log_path() -> Result<PathBuf> {
 /// started exits. Call it before any thread exists, as it forks.
 #[cfg(unix)]
 pub fn start() -> Result<()> {
-    let path = log_path()?;
+    // A configuration that cannot be read names no log: that is said in the
+    // default one, once detached.
+    let (configured, unreadable) = match configured_path() {
+        Ok(configured) => (configured, None),
+        Err(why) => (None, Some(why)),
+    };
+    let path = log_path(configured.as_deref())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the log directory {}", parent.display()))?;
@@ -100,7 +103,7 @@ pub fn start() -> Result<()> {
         std::process::id(),
         command.join(" ")
     );
-    Ok(())
+    unreadable.map_or(Ok(()), Err)
 }
 
 #[cfg(not(unix))]
@@ -109,7 +112,7 @@ pub fn start() -> Result<()> {
 }
 
 /// Shows how far something is: over the last such line on a terminal, and
-/// as a line of its own now and then in the log.
+/// as a line of its own in the log.
 pub fn progress(line: Arguments<'_>) {
     if !logged(line) {
         print!("\r{line}");
@@ -124,36 +127,17 @@ pub fn progress_stderr(line: Arguments<'_>) {
     }
 }
 
-/// Whether this run has a log, where `line` is written when one is due.
+/// Whether this run has a log, which `line` is then written to.
 fn logged(line: Arguments<'_>) -> bool {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    if !DETACHED.load(Ordering::Relaxed) {
-        return false;
-    }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if due(*last, Instant::now()) {
-        *last = Some(Instant::now());
+    let detached = DETACHED.load(Ordering::Relaxed);
+    if detached {
         println!("{}", line.to_string().trim_end());
     }
-    true
-}
-
-fn due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= PROGRESS_EVERY)
+    detached
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn a_progress_line_is_due_first_and_then_now_and_then() {
-        let now = Instant::now();
-        assert!(due(None, now));
-        assert!(!due(Some(now), now + PROGRESS_EVERY / 2));
-        assert!(due(Some(now), now + PROGRESS_EVERY));
-    }
-
     #[test]
     fn the_log_path_is_a_key_of_the_tools_own_section() {
         let key = |text: &str| crate::node::own_key(text, "log_path");
