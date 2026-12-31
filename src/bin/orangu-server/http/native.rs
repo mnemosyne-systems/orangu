@@ -1254,10 +1254,14 @@ pub async fn apply_template(
         )
             .into_response();
     };
-    let model = req.model.as_ref().and_then(|model| model.as_str());
-    let served = match super::attach::select(&state, model) {
+    let served = match super::attach::select_value(&state, req.model.as_ref()) {
         Ok(served) => served,
-        Err(message) => return (StatusCode::NOT_FOUND, message).into_response(),
+        Err(super::attach::SelectError::Invalid(message)) => {
+            return (StatusCode::BAD_REQUEST, message).into_response();
+        }
+        Err(super::attach::SelectError::NotFound(message)) => {
+            return (StatusCode::NOT_FOUND, message).into_response();
+        }
     };
     if let Some(served) = served
         && let Err(refused) = served

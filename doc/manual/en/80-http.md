@@ -162,8 +162,10 @@ answers `POST /v1/chat/completions`, `/v1/completions` and `/completion` with
 `model` picks a virtual model on this server, and nothing else: a request
 naming one gets its data sources attached (the *Virtual models* chapter), and
 `503` when one of them does not answer. On a standalone server serving virtual
-models, endpoints that attach passages return `404` for unknown names. A
-standalone server serving only the base model answers any name with that model.
+models, endpoints that attach passages return `404` for unknown names. Empty,
+whitespace-only, control-character and non-string `model` values return `400`;
+otherwise a standalone server serving only the base model answers any name with
+that model.
 
 ### Endpoints at a glance
 

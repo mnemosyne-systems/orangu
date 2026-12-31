@@ -508,3 +508,114 @@ async fn retrieve_model_matches_ids_with_slashes() {
         "{text}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_or_empty_model_names_are_rejected() {
+    let source = Arc::new(Memory::new(Vec::new()));
+    let with_virtual = Server::start(vec![("handbook", source)]).await;
+    let plain = Server::start(Vec::new()).await;
+
+    for server in [&with_virtual, &plain] {
+        for bad in [json!(""), json!("   "), json!("bad\nmodel"), json!(123)] {
+            for path in [
+                "/v1/chat/completions",
+                "/v1/messages",
+                "/v1/messages/count_tokens",
+                "/apply-template",
+            ] {
+                let mut body = question(BASE);
+                body["model"] = bad.clone();
+                let (status, text) = server.post(path, body).await;
+                assert_eq!(status, 400, "{path} {bad}: {text}");
+            }
+            let (status, text) = server
+                .post(
+                    "/v1/responses",
+                    json!({"model": bad, "input": "What is the code word?"}),
+                )
+                .await;
+            assert_eq!(status, 400, "/v1/responses {bad}: {text}");
+
+            let (status, text) = server
+                .post(
+                    "/v1/completions",
+                    json!({"model": bad, "prompt": "x", "max_tokens": 1}),
+                )
+                .await;
+            assert_eq!(status, 400, "/v1/completions {bad}: {text}");
+
+            let (status, text) = server
+                .post("/completion", json!({"model": bad, "prompt": "x"}))
+                .await;
+            assert_eq!(status, 400, "/completion {bad}: {text}");
+
+            let (status, text) = server
+                .post(
+                    "/infill",
+                    json!({"model": bad, "input_prefix": "a", "input_suffix": "b"}),
+                )
+                .await;
+            assert_eq!(status, 400, "/infill {bad}: {text}");
+
+            for agent_model in [bad.clone(), json!({"id": bad})] {
+                let (status, text) = server
+                    .post("/v1/agents", json!({"name": "a", "model": agent_model}))
+                    .await;
+                assert_eq!(status, 400, "/v1/agents {agent_model}: {text}");
+            }
+
+            let mut msg = question(BASE);
+            msg["tools"] = json!([{"type": "advisor_20260301", "name": "advisor", "model": bad}]);
+            let (status, text) = server.post("/v1/messages", msg).await;
+            assert_eq!(status, 400, "/v1/messages advisor {bad}: {text}");
+
+            for multiagent in [
+                json!({"type": "multiagent_20261001", "advisor": {"type": "enabled", "model": bad}}),
+                json!({"type": "coordinator", "agents": [{"type": "advisor", "model": bad}]}),
+            ] {
+                let (status, text) = server
+                    .post(
+                        "/v1/agents",
+                        json!({"name": "a", "model": BASE, "multiagent": multiagent}),
+                    )
+                    .await;
+                assert_eq!(status, 400, "/v1/agents advisor {bad}: {text}");
+            }
+        }
+
+        let agent = server
+            .json(
+                "/v1/agents",
+                json!({
+                    "name": "a",
+                    "model": BASE,
+                    "multiagent": {
+                        "type": "multiagent_20261001",
+                        "advisor": {"type": "enabled", "model": BASE}
+                    }
+                }),
+            )
+            .await;
+        let agent_path = format!("/v1/agents/{}", agent["id"].as_str().unwrap());
+        for bad in [json!(""), json!("   "), json!("bad\nmodel"), json!(123)] {
+            for agent_model in [bad.clone(), json!({"id": bad})] {
+                let (status, text) = server
+                    .post(&agent_path, json!({"model": agent_model}))
+                    .await;
+                assert_eq!(status, 400, "{agent_path} {agent_model}: {text}");
+            }
+        }
+
+        let mut null_model = question(BASE);
+        null_model["model"] = Value::Null;
+        assert_eq!(server.post("/v1/chat/completions", null_model).await.0, 200);
+    }
+
+    assert_eq!(
+        plain
+            .post("/v1/chat/completions", question("alias"))
+            .await
+            .0,
+        200
+    );
+}

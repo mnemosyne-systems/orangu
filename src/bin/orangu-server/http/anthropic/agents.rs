@@ -271,7 +271,10 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// `model` as an agent stores it: `{id, speed, effort?, inference_geo?}`.
 pub(super) fn model(given: &Value) -> Result<Value, String> {
     let object = match given {
-        Value::String(id) => return Ok(json!({"id": id, "speed": "standard"})),
+        Value::String(id) => {
+            crate::http::attach::check_str(Some(id))?;
+            return Ok(json!({"id": id, "speed": "standard"}));
+        }
         Value::Object(o) => o,
         _ => return Err("`model` is a model id, or an object with an `id`".into()),
     };
@@ -279,6 +282,7 @@ pub(super) fn model(given: &Value) -> Result<Value, String> {
         .get("id")
         .and_then(Value::as_str)
         .ok_or("`model.id` is missing")?;
+    crate::http::attach::check_str(Some(id))?;
     let speed = object
         .get("speed")
         .and_then(Value::as_str)
@@ -576,6 +580,7 @@ fn roster(
                     .get("model")
                     .and_then(Value::as_str)
                     .ok_or("an advisor entry names its `model`")?;
+                crate::http::attach::check_str(Some(model))?;
                 out.push(json!({"type": "advisor", "model": model}));
                 continue;
             }
@@ -704,6 +709,7 @@ fn multiagent(
                     let model = advisor["model"]
                         .as_str()
                         .ok_or("an enabled advisor names its `model`")?;
+                    crate::http::attach::check_str(Some(model))?;
                     json!({"type": "enabled", "model": model})
                 }
                 _ => json!({"type": "disabled"}),
@@ -1231,6 +1237,10 @@ mod tests {
             json!({"type": "high"})
         );
         assert!(model(&json!({"id": "m", "effort": "huge"})).is_err());
+        for bad in [json!(""), json!("   "), json!("bad\nmodel")] {
+            assert!(model(&bad).is_err(), "{bad}");
+            assert!(model(&json!({"id": bad})).is_err());
+        }
     }
 
     #[test]

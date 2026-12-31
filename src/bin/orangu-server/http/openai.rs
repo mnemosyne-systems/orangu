@@ -747,8 +747,9 @@ impl OpenAiRequest for CompletionsRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatCompletionRequest {
-    /// Read for a virtual model's name; any other is served by the model
-    /// this server has.
+    /// Read for a virtual model's name; on a standalone server serving virtual
+    /// models an unknown name is rejected, and otherwise the server's loaded
+    /// model answers.
     #[serde(default)]
     model: Option<serde_json::Value>,
     #[serde(default)]
@@ -1485,6 +1486,9 @@ pub async fn chat_completions(
                 "`{field}` applies to generated text, and this model does not generate text"
             ));
         }
+        if let Err(message) = super::attach::check_name(req.model.as_ref()) {
+            return invalid_request(message);
+        }
     }
     // An image model answers a chat turn with a picture — see `image_chat`.
     if state.engine.image.is_some() {
@@ -1615,9 +1619,10 @@ pub async fn chat_completions(
         Ok(on) => on,
         Err(message) => return invalid_request(message),
     };
-    let served = match super::attach::select(&state, req.model.as_ref().and_then(|m| m.as_str())) {
+    let served = match super::attach::select_value(&state, req.model.as_ref()) {
         Ok(served) => served,
-        Err(message) => {
+        Err(super::attach::SelectError::Invalid(message)) => return invalid_request(message),
+        Err(super::attach::SelectError::NotFound(message)) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({"error": {
