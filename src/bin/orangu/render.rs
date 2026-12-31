@@ -130,6 +130,17 @@ pub fn syntax_highlight_assets() -> &'static SyntaxHighlightAssets {
 }
 
 pub fn show_file_output(workspace: &Path, raw_args: &str, virtual_width: usize) -> Result<String> {
+    show_file_output_using(workspace, raw_args, virtual_width, &BAT_COMMANDS)
+}
+
+/// [`show_file_output`] with the `bat` programs to try given by the caller, so
+/// a test can stand one in without changing `PATH` for the whole process.
+fn show_file_output_using(
+    workspace: &Path,
+    raw_args: &str,
+    virtual_width: usize,
+    bat_commands: &[&str],
+) -> Result<String> {
     let (path, options, rev, pdf_options) = parse_show_file_request(raw_args)?;
     let resolved_path = resolve_workspace_path(workspace, &path)?;
 
@@ -194,7 +205,8 @@ pub fn show_file_output(workspace: &Path, raw_args: &str, virtual_width: usize) 
 
     if !options.show_hash
         && !options.show_author
-        && let Some(output) = show_file_output_with_bat(&resolved_path, virtual_width)?
+        && let Some(output) =
+            show_file_output_with_bat(&resolved_path, virtual_width, bat_commands)?
     {
         return Ok(output);
     }
@@ -214,9 +226,13 @@ pub fn show_file_output(workspace: &Path, raw_args: &str, virtual_width: usize) 
 /// taken by another package.
 pub const BAT_COMMANDS: [&str; 2] = ["bat", "batcat"];
 
-pub fn show_file_output_with_bat(path: &Path, virtual_width: usize) -> Result<Option<String>> {
+fn show_file_output_with_bat(
+    path: &Path,
+    virtual_width: usize,
+    bat_commands: &[&str],
+) -> Result<Option<String>> {
     let mut output = None;
-    for command in BAT_COMMANDS {
+    for command in bat_commands {
         match std::process::Command::new(command)
             .arg("--paging=never")
             .arg("--color=always")
@@ -923,7 +939,6 @@ pub fn format_tools(tools: &ToolExecutor) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process_env_lock;
     use tempfile::tempdir;
 
     #[test]
@@ -961,30 +976,6 @@ mod tests {
             "image/png, 12 B"
         );
         assert_eq!(describe_image_url("https://x/y.png"), "https://x/y.png");
-    }
-
-    struct EnvVarGuard {
-        key: &'static str,
-        original: Option<std::ffi::OsString>,
-    }
-    impl EnvVarGuard {
-        fn set_value(key: &'static str, value: &str) -> Self {
-            let original = std::env::var_os(key);
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self { key, original }
-        }
-    }
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.original {
-                    Some(value) => std::env::set_var(self.key, value),
-                    None => std::env::remove_var(self.key),
-                }
-            }
-        }
     }
 
     #[test]
@@ -1132,7 +1123,6 @@ mod tests {
 
     #[test]
     fn show_file_outputs_line_numbers_and_syntax_highlighting() {
-        let _env_lock = process_env_lock().lock().unwrap_or_else(|p| p.into_inner());
         let workspace = tempdir().expect("workspace");
         std::fs::write(
             workspace.path().join("main.rs"),
@@ -1140,46 +1130,45 @@ mod tests {
         )
         .expect("source file");
 
-        let _path_guard = EnvVarGuard::set_value("PATH", "");
-        let output = show_file_output(workspace.path(), "main.rs", 512).expect("show file");
+        let output =
+            show_file_output_using(workspace.path(), "main.rs", 512, &[]).expect("show file");
         assert!(output.contains("1 "));
         assert!(output.contains("2 "));
         assert!(output.contains("\u{1b}["));
         assert!(output.contains("println!"));
     }
 
+    /// Writes an executable script from a child process. Were this process to
+    /// write it, a child another test starts meanwhile could inherit the open
+    /// file, and running the script would fail with "text file busy".
+    #[cfg(unix)]
+    fn write_script(path: &Path, text: &str) {
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .arg(text)
+            .status()
+            .expect("run sh");
+        assert!(status.success());
+    }
+
     // Unix-only: it stands in a fake `bat` as a `#!/bin/sh` script made
-    // executable with `chmod`, and puts it on `PATH` with `:` as the
-    // separator. Windows has no equivalent of the first and uses `;` for the
-    // second. What is under test — the flags `show_file_output` passes to
-    // `bat` — is platform-independent; only this way of intercepting them is
-    // not.
+    // executable with `chmod`, which Windows has no equivalent of. What is under
+    // test — the flags `show_file_output` passes to `bat` — is
+    // platform-independent; only this way of intercepting them is not.
     #[cfg(unix)]
     #[test]
     fn show_file_uses_bat_when_available_without_metadata_columns() {
-        let _env_lock = process_env_lock().lock().unwrap_or_else(|p| p.into_inner());
         let workspace = tempdir().expect("workspace");
         std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n").expect("source file");
 
         let tools_dir = tempdir().expect("tools dir");
         let bat = tools_dir.path().join("bat");
-        std::fs::write(&bat, "#!/bin/sh\nprintf 'BAT:%s\\n' \"$*\"\n").expect("bat script");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(&bat).expect("bat metadata").permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&bat, permissions).expect("bat permissions");
-        }
-        let path_value = format!(
-            "{}:{}",
-            tools_dir.path().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let _path_guard = EnvVarGuard::set_value("PATH", &path_value);
-        let _columns_guard = EnvVarGuard::set_value("COLUMNS", "123");
+        write_script(&bat, "#!/bin/sh\nprintf 'BAT:%s\\n' \"$*\"\n");
+        let bat = bat.to_string_lossy();
 
-        let output = show_file_output(workspace.path(), "main.rs", 512).expect("show file");
+        let output =
+            show_file_output_using(workspace.path(), "main.rs", 512, &[&bat]).expect("show file");
         assert!(output.contains("BAT:"));
         assert!(output.contains("--paging=never"));
         assert!(output.contains("--color=always"));
@@ -1194,26 +1183,24 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn show_file_falls_back_to_batcat_when_bat_is_missing() {
-        let _env_lock = process_env_lock().lock().unwrap_or_else(|p| p.into_inner());
         let workspace = tempdir().expect("workspace");
         std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n").expect("source file");
 
         let tools_dir = tempdir().expect("tools dir");
         let batcat = tools_dir.path().join("batcat");
-        std::fs::write(&batcat, "#!/bin/sh\nprintf 'BATCAT:%s\\n' \"$*\"\n")
-            .expect("batcat script");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(&batcat)
-                .expect("batcat metadata")
-                .permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&batcat, permissions).expect("batcat permissions");
-        }
-        // Only the fake `batcat` is on PATH, so a real `bat` cannot be found.
-        let _path_guard = EnvVarGuard::set_value("PATH", &tools_dir.path().display().to_string());
+        write_script(&batcat, "#!/bin/sh\nprintf 'BATCAT:%s\\n' \"$*\"\n");
+        // The first name is not there, as `bat` is not on Debian and Ubuntu.
+        let bat = tools_dir.path().join("bat");
+        let commands = [bat.to_string_lossy(), batcat.to_string_lossy()];
 
-        let output = show_file_output(workspace.path(), "main.rs", 512).expect("show file");
+        assert_eq!(BAT_COMMANDS, ["bat", "batcat"]);
+        let output = show_file_output_using(
+            workspace.path(),
+            "main.rs",
+            512,
+            &[&commands[0], &commands[1]],
+        )
+        .expect("show file");
         assert!(output.contains("BATCAT:"));
         assert!(output.contains("--style=numbers"));
         assert!(output.contains(workspace.path().join("main.rs").to_string_lossy().as_ref()));
@@ -1221,7 +1208,6 @@ mod tests {
 
     #[test]
     fn show_file_bypasses_bat_when_metadata_columns_are_requested() {
-        let _env_lock = process_env_lock().lock().unwrap_or_else(|p| p.into_inner());
         let workspace = tempdir().expect("workspace");
         super::super::git::init_git_for_test(workspace.path());
         std::fs::write(workspace.path().join("README.md"), "alpha\nbeta\n").expect("write file");
@@ -1252,15 +1238,10 @@ mod tests {
             permissions.set_mode(0o755);
             std::fs::set_permissions(&bat, permissions).expect("bat permissions");
         }
-        let path_value = format!(
-            "{}:{}",
-            tools_dir.path().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let _path_guard = EnvVarGuard::set_value("PATH", &path_value);
+        let bat = bat.to_string_lossy();
 
-        let output =
-            show_file_output(workspace.path(), "--hash README.md", 512).expect("show file");
+        let output = show_file_output_using(workspace.path(), "--hash README.md", 512, &[&bat])
+            .expect("show file");
         assert!(!output.contains("BAT:"));
         assert!(output.contains("alpha"));
         assert!(output.contains("beta"));
@@ -1268,7 +1249,6 @@ mod tests {
 
     #[test]
     fn show_file_can_include_git_hash_and_author() {
-        let _env_lock = process_env_lock().lock().unwrap_or_else(|p| p.into_inner());
         let workspace = tempdir().expect("workspace");
         super::super::git::init_git_for_test(workspace.path());
         std::fs::write(workspace.path().join("README.md"), "alpha\nbeta\n").expect("write file");
