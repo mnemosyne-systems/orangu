@@ -61,6 +61,14 @@ _orangu_server_sessions() {
     printf 'all\n%s\n' "$uuids"
 }
 
+# Keep each path as one candidate, without word splitting or glob expansion.
+_orangu_server_paths() {
+    local candidate
+    while IFS= read -r candidate; do
+        COMPREPLY+=("$candidate")
+    done
+}
+
 _orangu_server() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -89,13 +97,11 @@ _orangu_server() {
 
     case "$prev" in
         -c|--config|-o|--output|--binary)
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_server_paths < <(compgen -f -- "$cur")
             return 0
             ;;
         -w|--workspace)
-            COMPREPLY=( $(compgen -d -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_server_paths < <(compgen -d -- "$cur")
             return 0
             ;;
         --host)
@@ -132,7 +138,7 @@ _orangu_server() {
     fi
 }
 
-complete -F _orangu_server orangu-server
+complete -o filenames -F _orangu_server orangu-server
 "#;
 
 pub const ZSH: &str = r#"#compdef orangu-server
@@ -440,3 +446,82 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-server' -ScriptBlock {
     }
 }
 "#;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::BASH;
+    use std::{fs, process::Command};
+
+    fn complete(args: &[&str], files: &[&str], dirs: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for name in files {
+            fs::write(dir.path().join(name), []).unwrap();
+        }
+        for name in dirs {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let script = format!(
+            "{BASH}\n{}",
+            r#"
+COMP_WORDS=(orangu-server "$@")
+COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+_orangu_server
+for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
+"#
+        );
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script, "completion-test"])
+            .args(args)
+            .env("LC_ALL", "C")
+            .env_remove("BASH_ENV")
+            .current_dir(dir.path())
+            .output()
+            .expect("Bash is required to test its completion script");
+        assert!(
+            output.status.success(),
+            "bash failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut results: Vec<String> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|item| !item.is_empty())
+            .map(|item| String::from_utf8_lossy(item).into_owned())
+            .collect();
+        results.sort();
+        results
+    }
+
+    #[test]
+    fn bash_preserves_spaces_and_wildcards_in_paths() {
+        assert_eq!(
+            complete(&["-c", "my "], &["my [config].conf", "my other.conf"], &[]),
+            ["my [config].conf", "my other.conf"]
+        );
+        assert_eq!(
+            complete(&["--binary", "my ["], &["my [bin]"], &[]),
+            ["my [bin]"]
+        );
+        assert_eq!(
+            complete(&["-w", "my "], &["my file.txt"], &["my [workspace]"]),
+            ["my [workspace]"]
+        );
+
+        let reg = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("{BASH}\ncomplete -p orangu-server"),
+            ])
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(reg.status.success());
+        assert!(
+            String::from_utf8_lossy(&reg.stdout).contains("-o filenames"),
+            "{}",
+            String::from_utf8_lossy(&reg.stdout)
+        );
+    }
+}
