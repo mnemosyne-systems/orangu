@@ -33,6 +33,14 @@ pub const BASH: &str = r#"# bash completion for orangu-coordinator
 # Or write once to the bash-completion drop-in directory:
 #   SHELL=bash orangu-coordinator -s > ~/.local/share/bash-completion/completions/orangu-coordinator
 
+# Keep each path as one candidate, without word splitting or glob expansion.
+_orangu_coordinator_paths() {
+    local candidate
+    while IFS= read -r candidate; do
+        COMPREPLY+=("$candidate")
+    done
+}
+
 _orangu_coordinator() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -41,8 +49,7 @@ _orangu_coordinator() {
 
     case "$prev" in
         -c|--config)
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_coordinator_paths < <(compgen -f -- "$cur")
             return 0
             ;;
     esac
@@ -54,7 +61,7 @@ _orangu_coordinator() {
     fi
 }
 
-complete -F _orangu_coordinator orangu-coordinator
+complete -o filenames -F _orangu_coordinator orangu-coordinator
 "#;
 
 pub const ZSH: &str = r#"#compdef orangu-coordinator
@@ -144,3 +151,58 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-coordinator' -ScriptBloc
     }
 }
 "#;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::BASH;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn bash_preserves_spaces_and_wildcards_in_config_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("my [coord].conf"), []).unwrap();
+        fs::write(dir.path().join("my other.conf"), []).unwrap();
+        let script = format!(
+            "{BASH}\n{}",
+            r#"
+COMP_WORDS=(orangu-coordinator -c "my ")
+COMP_CWORD=2
+_orangu_coordinator
+for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
+"#
+        );
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("LC_ALL", "C")
+            .env_remove("BASH_ENV")
+            .current_dir(dir.path())
+            .output()
+            .expect("Bash is required to test its completion script");
+        assert!(output.status.success());
+        let mut results: Vec<String> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|item| !item.is_empty())
+            .map(|item| String::from_utf8_lossy(item).into_owned())
+            .collect();
+        results.sort();
+        assert_eq!(results, ["my [coord].conf", "my other.conf"]);
+
+        let reg = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("{BASH}\ncomplete -p orangu-coordinator"),
+            ])
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(reg.status.success());
+        assert!(
+            String::from_utf8_lossy(&reg.stdout).contains("-o filenames"),
+            "{}",
+            String::from_utf8_lossy(&reg.stdout)
+        );
+    }
+}

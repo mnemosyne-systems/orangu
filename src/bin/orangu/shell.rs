@@ -21,6 +21,55 @@ pub const BASH: &str = r#"# bash completion for orangu
 # Or write once to the bash-completion drop-in directory:
 #   SHELL=bash orangu -s > ~/.local/share/bash-completion/completions/orangu
 
+# Keep each path as one candidate, without word splitting or glob expansion.
+_orangu_paths() {
+    local candidate
+    while IFS= read -r candidate; do
+        COMPREPLY+=("$candidate")
+    done
+}
+
+# Remove shell quotes and backslash escapes from a completion prefix.
+_orangu_dequote() {
+    local word="$1" out="" quote="" ch next
+    local i=0 len=${#word}
+    while (( i < len )); do
+        ch="${word:i:1}"
+        if [[ "$quote" == "'" ]]; then
+            if [[ "$ch" == "'" ]]; then
+                quote=""
+            else
+                out+="$ch"
+            fi
+        elif [[ "$quote" == '"' ]]; then
+            if [[ "$ch" == '"' ]]; then
+                quote=""
+            elif [[ "$ch" == '\' && $((i + 1)) -lt $len ]]; then
+                next="${word:i+1:1}"
+                case "$next" in
+                    '"'|'\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+                    *) out+="$ch" ;;
+                esac
+            else
+                out+="$ch"
+            fi
+        else
+            case "$ch" in
+                "'"|'"') quote="$ch" ;;
+                '\')
+                    if (( i + 1 < len )); then
+                        i=$((i + 1))
+                        out+="${word:i:1}"
+                    fi
+                    ;;
+                *) out+="$ch" ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    printf '%s' "$out"
+}
+
 _orangu() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -30,8 +79,7 @@ _orangu() {
     case "$prev" in
         -c|--config)
             # Configuration file (orangu.conf).
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_paths < <(compgen -f -- "$cur")
             return 0
             ;;
         --agent|--agents)
@@ -40,8 +88,7 @@ _orangu() {
             ;;
         --workflow)
             # YAML workflow file.
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_paths < <(compgen -f -- "$cur")
             return 0
             ;;
         -w|--workspace)
@@ -49,12 +96,13 @@ _orangu() {
             # ~/.orangu/sessions, extracted from each session's metadata.
             local sessions_dir="${HOME}/.orangu/sessions"
             if [[ -d "$sessions_dir" ]]; then
-                local workspaces
-                workspaces=$(sed -n 's/.*"workspace":"\([^"]*\)".*/\1/p' \
+                local prefix candidate
+                prefix=$(_orangu_dequote "$cur")
+                while IFS= read -r candidate; do
+                    [[ "$candidate" == "$prefix"* ]] && COMPREPLY+=("$candidate")
+                done < <(sed -n 's/.*"workspace":"\([^"]*\)".*/\1/p' \
                     "$sessions_dir"/*/metadata 2>/dev/null | sort -u)
-                COMPREPLY=( $(compgen -W "$workspaces" -- "$cur") )
             fi
-            compopt -o filenames 2>/dev/null
             return 0
             ;;
         -r|--resume)
@@ -68,8 +116,8 @@ _orangu() {
             return 0
             ;;
         -t|--theme)
-            COMPREPLY=( $(compgen -W "classic modern_dark modern_light oranguday tokyonight rosepine-moon high_contrast monochrome random" -- "$cur") $(compgen -f -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            COMPREPLY=( $(compgen -W "classic modern_dark modern_light oranguday tokyonight rosepine-moon high_contrast monochrome random" -- "$cur") )
+            _orangu_paths < <(compgen -f -- "$cur")
             return 0
             ;;
     esac
@@ -82,7 +130,7 @@ _orangu() {
     COMPREPLY=( $(compgen -W "status pause resume clear" -- "$cur") )
 }
 
-complete -F _orangu orangu
+complete -o filenames -F _orangu orangu
 "#;
 
 pub const ZSH: &str = r#"#compdef orangu
@@ -402,5 +450,101 @@ mod tests {
                 assert!(script.contains(value), "{shell} completion omits {value}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn complete(home: &std::path::Path, cwd: &std::path::Path, args: &[&str]) -> Vec<String> {
+        let script = format!(
+            "{BASH}\n{}",
+            r#"
+COMP_WORDS=(orangu "$@")
+COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+_orangu
+for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
+"#
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script, "completion-test"])
+            .args(args)
+            .env("HOME", home)
+            .env("LC_ALL", "C")
+            .env_remove("BASH_ENV")
+            .current_dir(cwd)
+            .output()
+            .expect("Bash is required to test its completion script");
+        assert!(
+            output.status.success(),
+            "bash failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut results: Vec<String> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|item| !item.is_empty())
+            .map(|item| String::from_utf8_lossy(item).into_owned())
+            .collect();
+        results.sort();
+        results
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_preserves_spaces_and_wildcards_in_paths_and_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let session = home.join(".orangu/sessions/sess-1");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("metadata"),
+            r#"{"workspace":"/tmp/my [workspace] path"}"#,
+        )
+        .unwrap();
+
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("my [file].conf"), []).unwrap();
+        std::fs::write(cwd.join("my other.conf"), []).unwrap();
+
+        assert_eq!(
+            complete(&home, &cwd, &["-c", "my "]),
+            ["my [file].conf", "my other.conf"]
+        );
+        assert_eq!(
+            complete(&home, &cwd, &["--workflow", "my ["]),
+            ["my [file].conf"]
+        );
+        assert_eq!(
+            complete(&home, &cwd, &["-t", "my "]),
+            ["my [file].conf", "my other.conf"]
+        );
+        assert_eq!(complete(&home, &cwd, &["-t", "tok"]), ["tokyonight"]);
+        assert_eq!(
+            complete(&home, &cwd, &["-w", "/tmp/my ["]),
+            ["/tmp/my [workspace] path"]
+        );
+        for quoted in [r#""/tmp/my ["#, "'/tmp/my ", r"/tmp/my\ ["] {
+            assert_eq!(
+                complete(&home, &cwd, &["-w", quoted]),
+                ["/tmp/my [workspace] path"],
+                "failed for workspace prefix {quoted}"
+            );
+        }
+
+        let reg = std::process::Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("{BASH}\ncomplete -p orangu"),
+            ])
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(reg.status.success());
+        assert!(
+            String::from_utf8_lossy(&reg.stdout).contains("-o filenames"),
+            "{}",
+            String::from_utf8_lossy(&reg.stdout)
+        );
     }
 }

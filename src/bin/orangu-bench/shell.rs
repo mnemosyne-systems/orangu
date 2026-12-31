@@ -36,6 +36,14 @@ pub const BASH: &str = r#"# bash completion for orangu-bench
 # Or write once to the bash-completion drop-in directory:
 #   SHELL=bash orangu-bench -s > ~/.local/share/bash-completion/completions/orangu-bench
 
+# Keep each path as one candidate, without word splitting or glob expansion.
+_orangu_bench_paths() {
+    local candidate
+    while IFS= read -r candidate; do
+        COMPREPLY+=("$candidate")
+    done
+}
+
 _orangu_bench() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -44,8 +52,7 @@ _orangu_bench() {
 
     case "$prev" in
         --history|--chart|--table|--storage-file|--download-dir|--flamegraph|--image-init|--compare-profiles|--bundle|--read-bundle|--render-profile|--report)
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            compopt -o filenames 2>/dev/null
+            _orangu_bench_paths < <(compgen -f -- "$cur")
             return 0
             ;;
         --flamegraph-call-graph)
@@ -76,7 +83,7 @@ _orangu_bench() {
     fi
 }
 
-complete -F _orangu_bench orangu-bench
+complete -o filenames -F _orangu_bench orangu-bench
 "#;
 
 pub const ZSH: &str = r#"#compdef orangu-bench
@@ -495,3 +502,58 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-bench' -ScriptBlock {
     }
 }
 "#;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::BASH;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn bash_preserves_spaces_and_wildcards_in_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("my [report].pdf"), []).unwrap();
+        fs::write(dir.path().join("my other.pdf"), []).unwrap();
+        let script = format!(
+            "{BASH}\n{}",
+            r#"
+COMP_WORDS=(orangu-bench --report "my ")
+COMP_CWORD=2
+_orangu_bench
+for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
+"#
+        );
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("LC_ALL", "C")
+            .env_remove("BASH_ENV")
+            .current_dir(dir.path())
+            .output()
+            .expect("Bash is required to test its completion script");
+        assert!(output.status.success());
+        let mut results: Vec<String> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|item| !item.is_empty())
+            .map(|item| String::from_utf8_lossy(item).into_owned())
+            .collect();
+        results.sort();
+        assert_eq!(results, ["my [report].pdf", "my other.pdf"]);
+
+        let reg = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("{BASH}\ncomplete -p orangu-bench"),
+            ])
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(reg.status.success());
+        assert!(
+            String::from_utf8_lossy(&reg.stdout).contains("-o filenames"),
+            "{}",
+            String::from_utf8_lossy(&reg.stdout)
+        );
+    }
+}
