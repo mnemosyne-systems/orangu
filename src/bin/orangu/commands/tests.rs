@@ -134,6 +134,10 @@ fn show_forms_resolve_to_their_commands_not_files() {
         parse_local_command("show statistics"),
         Some(LocalCommand::Statistics(false))
     ));
+    assert!(matches!(
+        parse_local_command("show sessions"),
+        Some(LocalCommand::Session(None))
+    ));
     // A real file target still goes to show-file.
     assert!(matches!(
         parse_local_command("show README.md"),

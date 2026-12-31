@@ -669,9 +669,10 @@ pub fn parse_natural_language_command(input: &str) -> Option<LocalCommand<'_>> {
     if matches_ci(input, &["show pending"]) {
         return Some(LocalCommand::PendingList);
     }
-    // Likewise `show usage`, `show statistics`, and `show schedule` are those
-    // commands' forms, not files named "usage"/"statistics"/"schedule"; their
-    // other phrasings do not collide and are handled below.
+    // Likewise `show usage`, `show statistics`, `show schedule`, and
+    // `show sessions` are those commands' forms, not files named
+    // "usage"/"statistics"/"schedule"/"sessions"; their other phrasings do not
+    // collide and are handled below.
     if matches_ci(input, &["show usage"]) {
         return Some(LocalCommand::Usage);
     }
@@ -680,6 +681,9 @@ pub fn parse_natural_language_command(input: &str) -> Option<LocalCommand<'_>> {
     }
     if matches_ci(input, &["show schedule"]) {
         return Some(LocalCommand::Schedule);
+    }
+    if matches_ci(input, &["show sessions"]) {
+        return Some(LocalCommand::Session(None));
     }
     if let Some(args) = parse_show_file_natural_language_args(input) {
         return Some(LocalCommand::ShowFile(args));
