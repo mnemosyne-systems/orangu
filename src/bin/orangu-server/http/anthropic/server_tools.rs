@@ -247,6 +247,7 @@ impl ServerTools {
                     .get("model")
                     .and_then(Value::as_str)
                     .ok_or("the advisor tool names its `model`")?;
+                crate::http::attach::check_str(Some(model))?;
                 advisor = Some(Advisor {
                     limits: Limits::from_declaration(tool, "advisor"),
                     model: model.to_string(),
@@ -1101,5 +1102,26 @@ mod tests {
             .await
             .expect("huge max_content_tokens must not overflow");
         assert_eq!(declared.fetch.map(|(_, chars)| chars), Some(usize::MAX));
+    }
+
+    #[tokio::test]
+    async fn advisor_tool_rejects_empty_and_malformed_model_names() {
+        for bad in [json!(""), json!("   "), json!("bad\nmodel"), json!(123)] {
+            let tools = [json!({"type": "advisor_20260301", "name": "advisor", "model": bad})];
+            let err = ServerTools::from_request(&tools, &[], "", "off", "off")
+                .await
+                .err()
+                .expect("invalid advisor model should be rejected");
+            assert!(
+                err.contains("model"),
+                "unexpected error for advisor model {bad}: {err}"
+            );
+        }
+        let valid = [json!({"type": "advisor_20260301", "name": "advisor", "model": "base"})];
+        assert!(
+            ServerTools::from_request(&valid, &[], "", "off", "off")
+                .await
+                .is_ok()
+        );
     }
 }

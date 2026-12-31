@@ -394,12 +394,43 @@ pub(super) fn named<'a>(state: &'a AppState, model: Option<&str>) -> Option<&'a 
     state.virtual_models.iter().find(|v| v.model.name == model)
 }
 
+/// Why selecting or checking a request's `model` failed.
+pub(super) enum SelectError {
+    /// Non-string JSON value, empty/whitespace string, or control characters.
+    Invalid(String),
+    /// Non-empty model name not served on a standalone virtual-model server.
+    NotFound(String),
+}
+
+/// Validates an optional string `model` field (`None` means omitted).
+pub(super) fn check_str(model: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    if model.trim().is_empty() {
+        return Err("model must not be empty".to_string());
+    }
+    if model.chars().any(char::is_control) {
+        return Err("model cannot contain control characters".to_string());
+    }
+    Ok(Some(model))
+}
+
+/// Validates an optional JSON `model` field (`None` or `null` means omitted).
+pub(super) fn check_name(model: Option<&Value>) -> Result<Option<&str>, String> {
+    match model {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => check_str(Some(name.as_str())),
+        Some(_) => Err("model must be a string".to_string()),
+    }
+}
+
 /// Resolves a model for an endpoint that can attach data sources.
 pub(super) fn select<'a>(
     state: &'a AppState,
     model: Option<&str>,
-) -> Result<Option<&'a Arc<Virtual>>, String> {
-    let Some(model) = model.filter(|model| !model.is_empty()) else {
+) -> Result<Option<&'a Arc<Virtual>>, SelectError> {
+    let Some(model) = check_str(model).map_err(SelectError::Invalid)? else {
         return Ok(None);
     };
     let served = named(state, Some(model));
@@ -410,16 +441,32 @@ pub(super) fn select<'a>(
     {
         let name = &model[..model.floor_char_boundary(256)];
         log::warn!("refusing unserved model {name:?}");
-        return Err(format!("model {name:?} is not served here; see /v1/models"));
+        return Err(SelectError::NotFound(format!(
+            "model {name:?} is not served here; see /v1/models"
+        )));
     }
     Ok(served)
 }
 
+/// Validates a JSON `model` value and resolves it for a source-attaching endpoint.
+pub(super) fn select_value<'a>(
+    state: &'a AppState,
+    model: Option<&Value>,
+) -> Result<Option<&'a Arc<Virtual>>, SelectError> {
+    let name = check_name(model).map_err(SelectError::Invalid)?;
+    select(state, name)
+}
+
 /// Why `endpoint` refuses a request naming a virtual model, if it names one:
 /// a bare prompt has no message to attach to, and answering from the base
-/// model alone would look like an answer from the data.
+/// model alone would look like an answer from the data. Also refuses
+/// malformed or empty `model` values.
 pub(super) fn refusal(state: &AppState, model: Option<&Value>, endpoint: &str) -> Option<String> {
-    named(state, model.and_then(Value::as_str)).map(|v| {
+    let name = match check_name(model) {
+        Ok(name) => name,
+        Err(why) => return Some(why),
+    };
+    named(state, name).map(|v| {
         format!(
             "'{}' is a virtual model, which attaches its data to a chat message, and {endpoint} \
              has none: use /v1/chat/completions, /v1/messages or /v1/responses",
