@@ -1630,13 +1630,16 @@ pub async fn chat_completions(
                 .into_response();
         }
     };
-    if let Some(served) = served
-        && let Err(refused) = served
+    let question = match served {
+        Some(served) => match served
             .attach_to_chat(&state.engine.tokenizer, &mut req.messages)
             .await
-    {
-        return source_unavailable(&refused);
-    }
+        {
+            Ok(question) => question,
+            Err(refused) => return source_unavailable(&refused),
+        },
+        None => None,
+    };
     let options = || RenderOptions {
         reasoning,
         suffix: prefix.as_deref(),
@@ -1769,6 +1772,9 @@ pub async fn chat_completions(
             } else {
                 &split.content
             };
+            if let Some(question) = &question {
+                question.answered(visible);
+            }
             let mut message = json!({"role": "assistant", "content": visible});
             // `reasoning_content` is where DeepSeek put a reasoning model's
             // thinking and where llama-server puts it under
@@ -1785,6 +1791,9 @@ pub async fn chat_completions(
             if split.has_calls() {
                 message["tool_calls"] =
                     super::chat_choice::whole_calls(&split.calls, created, index, 0);
+                if let Some(question) = &question {
+                    question.called(&message["tool_calls"]);
+                }
                 // OpenAI's contract: a turn that called tools finishes for that
                 // reason, whatever the sampler stopped on. A client keying off
                 // `"stop"` would treat the calls as a finished answer.
@@ -1834,6 +1843,7 @@ pub async fn chat_completions(
         let mut choices: Vec<ChoiceStream> = (0..n)
             .map(|index| ChoiceStream::new(rules.clone(), created, index))
             .collect();
+        let mut said = vec![String::new(); n];
         for (index, choice) in choices.iter_mut().enumerate() {
             for delta in choice.start() {
                 yield sse(&chunk(index, delta, None));
@@ -1875,6 +1885,10 @@ pub async fn chat_completions(
                 }
                 StreamEvent::Token(text) => {
                     for delta in choices[index].push(&text) {
+                        said[index].push_str(delta["content"].as_str().unwrap_or_default());
+                        if let Some(question) = &question {
+                            question.called(&delta["tool_calls"]);
+                        }
                         yield sse(&chunk(index, delta, None));
                     }
                 }
@@ -1892,7 +1906,14 @@ pub async fn chat_completions(
                     // the model's output and belongs in the answer.
                     let (deltas, reason) = choices[index].finish(finish_reason);
                     for delta in deltas {
+                        said[index].push_str(delta["content"].as_str().unwrap_or_default());
+                        if let Some(question) = &question {
+                            question.called(&delta["tool_calls"]);
+                        }
                         yield sse(&chunk(index, delta, None));
+                    }
+                    if let Some(question) = &question {
+                        question.answered(&said[index]);
                     }
                     let mut last = chunk(index, json!({}), Some(reason));
                     // The final chunk carries what the request cost, in both
