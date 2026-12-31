@@ -289,8 +289,10 @@ fn gemm(
 fn kernel(a: &[u16], b: &[u16], groups: usize, tile: &mut [f32; MR * NR]) {
     assert!(a.len() >= groups * 4 * MR && b.len() >= groups * 4 * NR);
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: both panels hold `groups` groups, as asserted.
+    // SAFETY: both panels hold `groups` groups, as asserted, and the caller
+    // verified `bf16` support via `available()`.
     unsafe {
+        debug_assert!(available(), "bf16 kernel requires FEAT_BF16");
         arm::kernel(a.as_ptr(), b.as_ptr(), groups, tile)
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -567,6 +569,9 @@ mod tests {
 
     #[test]
     fn the_kernel_is_its_reference() {
+        if !available() {
+            return;
+        }
         let groups = 37;
         let a: Vec<u16> = wave(groups * 4 * MR, 0.37)
             .into_iter()
