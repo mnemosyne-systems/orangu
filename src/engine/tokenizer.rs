@@ -589,7 +589,7 @@ pub struct Tokenizer {
     /// byte through its ordinary byte-to-unicode alphabet instead.
     byte_fallback: FxHashMap<u32, u8>,
     /// `tokenizer.ggml.scores` — `VocabKind::SpmUnigram`'s per-token merge
-    /// priority (see [`Tokenizer::spm_merge_symbols`]). Empty for every
+    /// priority (see [`Tokenizer::spm_merge`]). Empty for every
     /// other vocab kind.
     scores: Vec<f32>,
     /// `tokenizer.ggml.add_space_prefix` — `VocabKind::SpmUnigram` only:
@@ -714,6 +714,45 @@ impl BpeScratch {
             self.heap
                 .push(Reverse((rank, l as u32, r as u32, merged, size)));
         }
+    }
+
+    /// Pops the best bigram whose two symbols are both still as they were when
+    /// it was pushed: `(left, right, merged_id)`. Stale entries (a symbol has
+    /// since merged, so the stored `size` no longer matches) are skipped.
+    fn pop_bigram(&mut self) -> Option<(usize, usize, u32)> {
+        while let Some(Reverse((_rank, l, r, merged, size))) = self.heap.pop() {
+            let (l, r) = (l as usize, r as usize);
+            if self.units[l] != 0
+                && self.units[r] != 0
+                && self.next[l] == r as i32
+                && self.units[l] + self.units[r] == size
+            {
+                return Some((l, r, merged));
+            }
+        }
+        None
+    }
+
+    /// Merges node `r` into its left neighbour `l` and unlinks it.
+    fn join(&mut self, l: usize, r: usize) {
+        self.units[l] += self.units[r];
+        self.units[r] = 0;
+        self.next[l] = self.next[r];
+        if self.next[r] >= 0 {
+            self.prev[self.next[r] as usize] = l as i32;
+        }
+    }
+}
+
+/// A merge score as a heap rank: the higher the score, the lower the rank, and
+/// equal scores give equal ranks. An IEEE-754 float's bits already order like
+/// integers once the sign is dealt with; `+ 0.0` makes `-0.0` and `0.0` equal.
+fn spm_rank(score: f32) -> u32 {
+    let bits = (score + 0.0).to_bits();
+    if bits >> 31 == 1 {
+        bits
+    } else {
+        !(bits | 1 << 31)
     }
 }
 
@@ -1132,7 +1171,7 @@ impl Tokenizer {
     /// The `"llama"`-vocab (`VocabKind::SpmUnigram`) encode path: unlike
     /// `Self::encode_plain_raw`, there is no pre-tokenizer word-splitting
     /// at all — the *whole* segment is escaped and fed through `Self::
-    /// spm_merge_symbols` as one run (real upstream `llama.cpp` does the
+    /// spm_merge` as one run (real upstream `llama.cpp` does the
     /// same: `llm_tokenizer_spm_session::tokenize` never splits its input).
     /// `is_prev_special` gates the leading-space prefix exactly as
     /// upstream's `is_prev_special`/`add_space_prefix` do.
@@ -1144,24 +1183,7 @@ impl Tokenizer {
         escaped.push_str(text);
         let escaped = escaped.replace(' ', &SPM_SPACE.to_string());
 
-        let symbols: Vec<String> = escaped.chars().map(|c| c.to_string()).collect();
-        let symbols = self.spm_merge_symbols(symbols);
-        for symbol in symbols {
-            match self.token_to_id.get(&symbol) {
-                Some(&id) => ids.push(id),
-                // A leftover symbol that never merged into a vocab token
-                // (e.g. a character outside this vocab entirely) falls
-                // back to its raw bytes' `<0xXX>`-format tokens — the same
-                // fallback `Self::encode_plain_raw` uses.
-                None => {
-                    for byte in symbol.bytes() {
-                        if let Some(&id) = self.token_to_id.get(&byte_fallback_token_name(byte)) {
-                            ids.push(id);
-                        }
-                    }
-                }
-            }
-        }
+        self.spm_merge(&escaped, ids);
     }
 
     /// [`Self::encode`] of a chat prompt (no BOS), reusing the tokens of the
@@ -1646,22 +1668,9 @@ impl Tokenizer {
             // 3. Pop the lowest (rank, left) valid bigram, merge, push the two
             //    new neighbouring bigrams. Stale entries (a symbol has since
             //    merged, so the stored `size` no longer matches) are skipped.
-            while let Some(Reverse((_rank, l, r, merged, size))) = s.heap.pop() {
-                let (l, r) = (l as usize, r as usize);
-                if s.units[l] == 0
-                    || s.units[r] == 0
-                    || s.next[l] != r as i32
-                    || s.units[l] + s.units[r] != size
-                {
-                    continue;
-                }
+            while let Some((l, r, merged)) = s.pop_bigram() {
                 s.id[l] = merged;
-                s.units[l] += s.units[r];
-                s.units[r] = 0;
-                s.next[l] = s.next[r];
-                if s.next[r] >= 0 {
-                    s.prev[s.next[r] as usize] = l as i32;
-                }
+                s.join(l, r);
                 if s.prev[l] >= 0 {
                     let p = s.prev[l] as usize;
                     s.try_push_bigram(&self.merge_map, p, l);
@@ -1704,40 +1713,81 @@ impl Tokenizer {
         });
     }
 
-    /// `VocabKind::SpmUnigram`'s merge algorithm — real upstream
-    /// `llama.cpp`'s `llm_tokenizer_spm_session` (`src/llama-vocab.cpp`,
-    /// fetched and read directly): the same greedy adjacent-pair-merge
-    /// loop as [`Tokenizer::merge_symbols`], but a pair is mergeable
-    /// whenever its *concatenated string is itself a valid vocab token*
-    /// (this vocab has no `tokenizer.ggml.merges` table at all) rather
-    /// than an explicit merge-rank lookup, and priority is that token's
-    /// own *score* — highest first, ties broken by earliest position
-    /// (matching upstream's `llm_bigram_spm::comparator` exactly: `(l.score
-    /// < r.score) || (l.score == r.score && l.left > r.left)`, a max-heap
-    /// on score with leftmost-wins on ties — the same outcome this method's
-    /// "only replace `best` on strictly greater score" rescan produces,
-    /// since earlier-found ties are never displaced).
-    fn spm_merge_symbols(&self, mut symbols: Vec<String>) -> Vec<String> {
-        if symbols.len() < 2 {
-            return symbols;
-        }
+    /// `VocabKind::SpmUnigram`'s merge algorithm, appending `text`'s token ids
+    /// to `out` — llama.cpp's `llm_tokenizer_spm_session`. A pair is mergeable
+    /// whenever its *concatenated string is itself a valid vocab token* (this
+    /// vocab has no `tokenizer.ggml.merges` table at all), and priority is that
+    /// token's own *score*: highest first, leftmost on ties.
+    ///
+    /// The whole segment is one run, with no pre-tokenizer to keep it short, so
+    /// this shares [`Self::bpe_merge_word`]'s linked list and heap:
+    /// **O(n log n)** in the prompt. Symbols are contiguous, so a pair's string
+    /// is a slice of `text` and a lookup allocates nothing.
+    fn spm_merge(&self, text: &str, out: &mut Vec<u32>) {
+        BPE_SCRATCH.with(|scratch| {
+            let s = &mut *scratch.borrow_mut();
+            s.reset();
+            for (start, ch) in text.char_indices() {
+                s.push_node(NO_TOKEN, start as u32, ch.len_utf8() as u32);
+            }
+            let n = s.id.len();
+            if n == 0 {
+                return;
+            }
+            s.next[n - 1] = -1;
 
-        loop {
-            let mut best: Option<(f32, usize)> = None; // (score, pair index)
-            for i in 0..symbols.len() - 1 {
-                let merged = format!("{}{}", symbols[i], symbols[i + 1]);
-                if let Some(&id) = self.token_to_id.get(&merged) {
-                    let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
-                    if best.is_none_or(|(best_score, _)| score > best_score) {
-                        best = Some((score, i));
-                    }
+            for l in 0..n - 1 {
+                self.push_spm_bigram(s, text, l, l + 1);
+            }
+            while let Some((l, r, _)) = s.pop_bigram() {
+                s.join(l, r);
+                s.span_len[l] += s.span_len[r];
+                if s.prev[l] >= 0 {
+                    let p = s.prev[l] as usize;
+                    self.push_spm_bigram(s, text, p, l);
+                }
+                if s.next[l] >= 0 {
+                    let nx = s.next[l] as usize;
+                    self.push_spm_bigram(s, text, l, nx);
                 }
             }
-            let Some((_, i)) = best else { break };
-            let merged = format!("{}{}", symbols[i], symbols[i + 1]);
-            symbols.splice(i..=i + 1, [merged]);
+
+            let mut cur = 0i32;
+            while cur >= 0 {
+                let c = cur as usize;
+                let start = s.span_start[c] as usize;
+                let symbol = &text[start..start + s.span_len[c] as usize];
+                match self.token_to_id.get(symbol) {
+                    Some(&id) => out.push(id),
+                    // A leftover symbol that never merged into a vocab token
+                    // (e.g. a character outside this vocab entirely) falls
+                    // back to its raw bytes' `<0xXX>`-format tokens — the same
+                    // fallback `Self::encode_plain_raw` uses.
+                    None => {
+                        for byte in symbol.bytes() {
+                            if let Some(&id) = self.token_to_id.get(&byte_fallback_token_name(byte))
+                            {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                cur = s.next[c];
+            }
+        });
+    }
+
+    /// Pushes the bigram of the adjacent nodes `l` and `r` of `text` if the two
+    /// together spell a vocab token.
+    fn push_spm_bigram(&self, s: &mut BpeScratch, text: &str, l: usize, r: usize) {
+        let start = s.span_start[l] as usize;
+        let end = (s.span_start[r] + s.span_len[r]) as usize;
+        if let Some(&id) = self.token_to_id.get(&text[start..end]) {
+            let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
+            let size = s.units[l] + s.units[r];
+            s.heap
+                .push(Reverse((spm_rank(score), l as u32, r as u32, id, size)));
         }
-        symbols
     }
 }
 
@@ -2925,14 +2975,13 @@ mod tests {
         assert_eq!(tok.vocab_kind, VocabKind::SpmUnigram);
     }
 
-    /// The core of `Self::spm_merge_symbols`: a pair only merges when its
+    /// The core of `Self::spm_merge`: a pair only merges when its
     /// concatenated string is itself a valid vocab token — no merge-rank
     /// table involved at all, unlike `Self::merge_symbols`. `"a\u{2581}"`
     /// (a + space) is *not* a vocab token here, so `('a','\u{2581}')`
     /// never merges even though it's the leftmost pair; only `('\u{2581}',
     /// 'b') -> "\u{2581}b"` does, and the leftover `'a'` symbol (with no
-    /// direct vocab entry) falls through to `Self::spm_merge_symbols`'s
-    /// caller, which byte-falls-back it via `<0x61>`.
+    /// direct vocab entry) is byte-fallen-back via `<0x61>`.
     #[test]
     fn spm_merge_only_merges_pairs_that_are_valid_vocab_tokens() {
         let mut gguf = build_spm_gguf(
@@ -2978,6 +3027,92 @@ mod tests {
         // token, so no further merge.
         let ids = tok.encode("abc", false);
         assert_eq!(ids, vec![tok.token_to_id["ab"], tok.token_to_id["c"]]);
+    }
+
+    /// The merge as it reads in the definition: rescan every adjacent pair for
+    /// the best score, merge it, start again. Quadratic, and what
+    /// [`Tokenizer::spm_merge`] has to agree with.
+    fn spm_merge_by_rescanning(tok: &Tokenizer, text: &str) -> Vec<u32> {
+        let mut symbols: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        loop {
+            let mut best: Option<(f32, usize)> = None;
+            for i in 0..symbols.len().saturating_sub(1) {
+                let merged = format!("{}{}", symbols[i], symbols[i + 1]);
+                if let Some(&id) = tok.token_to_id.get(&merged) {
+                    let score = tok.scores[id as usize];
+                    if best.is_none_or(|(best_score, _)| score > best_score) {
+                        best = Some((score, i));
+                    }
+                }
+            }
+            let Some((_, i)) = best else { break };
+            let merged = format!("{}{}", symbols[i], symbols[i + 1]);
+            symbols.splice(i..=i + 1, [merged]);
+        }
+        symbols.iter().map(|s| tok.token_to_id[s]).collect()
+    }
+
+    /// The heap picks the same merges in the same order as the rescan, over
+    /// texts dense in overlapping pairs, equal scores, both zeros, negative
+    /// scores and a multi-byte character.
+    #[test]
+    fn spm_merge_agrees_with_the_rescan() {
+        let tokens = [
+            "a",
+            "b",
+            "\u{2581}",
+            "é",
+            "ab",
+            "ba",
+            "aa",
+            "bb",
+            "\u{2581}a",
+            "é\u{2581}",
+            "aab",
+            "aba",
+            "abab",
+            "bbaa",
+            "\u{2581}ab",
+            "aaaa",
+            "éa",
+        ];
+        let scores = [
+            0.0, 0.0, 0.0, 0.0, -3.0, -3.0, -1.5, -7.0, 0.0, -0.0, 2.0, -3.0, 4.5, -2.0, 1.0, -9.0,
+            0.0,
+        ];
+        let tok = Tokenizer::from_gguf(&build_spm_gguf(&tokens, &scores, Some(false))).unwrap();
+        let alphabet = ['a', 'b', '\u{2581}', 'é'];
+        let mut state = 0x9e37_79b9_u32;
+        for round in 0..2000 {
+            let text: String = (0..round % 40)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    alphabet[state as usize % alphabet.len()]
+                })
+                .collect();
+            let mut ids = Vec::new();
+            tok.spm_merge(&text, &mut ids);
+            assert_eq!(ids, spm_merge_by_rescanning(&tok, &text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn spm_rank_orders_by_score_highest_first() {
+        let scores = [
+            f32::INFINITY,
+            3.0,
+            1e-40,
+            0.0,
+            -1e-40,
+            -3.0,
+            f32::NEG_INFINITY,
+        ];
+        for pair in scores.windows(2) {
+            assert!(spm_rank(pair[0]) < spm_rank(pair[1]), "{pair:?}");
+        }
+        assert_eq!(spm_rank(0.0), spm_rank(-0.0));
     }
 
     /// `add_space_prefix = true` (upstream's own default for `VocabKind::
