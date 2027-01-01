@@ -1,4 +1,4 @@
-// Copyright (C) 2026 The orangu community
+// Copyright (C) 2027 The orangu community
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Adapt pdf-extract's positioned output to pdfni; parsing remains in the library.

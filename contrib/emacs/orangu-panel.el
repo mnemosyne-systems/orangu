@@ -1,6 +1,6 @@
 ;;; orangu-panel.el --- The orangu panel  -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026 The orangu community
+;; Copyright (C) 2027 The orangu community
 ;;
 ;; This program is free software: you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by

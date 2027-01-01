@@ -1,4 +1,4 @@
-// Copyright (C) 2026 The orangu community
+// Copyright (C) 2027 The orangu community
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Table geometry comes from pdfni. This adapter validates its cells, preserves
