@@ -684,7 +684,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/embedding", post(native::embedding))
         .route("/apply-template", post(native::apply_template))
         .route("/v1/models", get(openai::list_models))
-        .route("/v1/models/{id}", get(openai::retrieve_model))
+        .route("/v1/models/{*id}", get(openai::retrieve_model))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/completions", post(openai::completions))
         .route(
