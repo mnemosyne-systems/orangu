@@ -198,6 +198,10 @@ const BASE: &str = "base";
 impl Server {
     /// The base model, with one virtual model for each of `sources`.
     async fn start(sources: Vec<(&str, Arc<dyn DataSource>)>) -> Self {
+        Self::start_named(BASE, sources).await
+    }
+
+    async fn start_named(label: &str, sources: Vec<(&str, Arc<dyn DataSource>)>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base.gguf");
         write_base(&path);
@@ -235,7 +239,7 @@ impl Server {
         let virtual_models = sources
             .into_iter()
             .map(|(name, source)| {
-                let manifest = json!({"name": name, "base_model": BASE,
+                let manifest = json!({"name": name, "base_model": label,
                                       "sources": [{"source": "directory"}]});
                 let model = VirtualModel::from_manifest(&manifest.to_string()).unwrap();
                 let feed = Feed {
@@ -249,7 +253,7 @@ impl Server {
         let state = Arc::new(AppState {
             engine: Arc::new(engine),
             api_key: None,
-            model_label: BASE.to_string(),
+            model_label: label.to_string(),
             architecture: "llama".to_string(),
             backend_label: "CPU".to_string(),
             gpu_tuning: None,
@@ -284,16 +288,18 @@ impl Server {
         (answer.status().as_u16(), answer.text().await.unwrap())
     }
 
-    async fn get(&self, path: &str) -> String {
-        let url = format!("{}{path}", self.url);
-        self.client
-            .get(url)
+    async fn get_status(&self, path: &str) -> (u16, String) {
+        let answer = self
+            .client
+            .get(format!("{}{path}", self.url))
             .send()
             .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap()
+            .unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    }
+
+    async fn get(&self, path: &str) -> String {
+        self.get_status(path).await.1
     }
 
     async fn json(&self, path: &str, body: Value) -> Value {
@@ -467,4 +473,38 @@ async fn virtual_models_are_listed_and_a_bare_prompt_is_refused() {
     let (status, text) = server.post("/v1/completions", prompt("handbook")).await;
     assert!(status == 400 && text.contains("virtual model"), "{text}");
     assert_eq!(server.post("/v1/completions", prompt(BASE)).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retrieve_model_matches_ids_with_slashes() {
+    let source = || Arc::new(Memory::new(Vec::new())) as Arc<dyn DataSource>;
+    let base_id = "ggml-org/gemma-4:Q4_K_M";
+    let server = Server::start_named(base_id, vec![("team/tickets", source())]).await;
+
+    for path in [
+        format!("/v1/models/{base_id}"),
+        "/v1/models/team/tickets".to_string(),
+        "/v1/models/team%2Ftickets".to_string(),
+    ] {
+        let (status, text) = server.get_status(&path).await;
+        assert_eq!(status, 200, "{path}: {text}");
+        let model: Value = serde_json::from_str(&text).unwrap();
+        let expected = if path.contains("tickets") {
+            "team/tickets"
+        } else {
+            base_id
+        };
+        assert_eq!(model["id"], expected);
+    }
+
+    let (status, text) = server.get_status("/v1/models/missing/model").await;
+    assert_eq!(status, 404);
+    let err: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing/model"),
+        "{text}"
+    );
 }
