@@ -498,9 +498,13 @@ pub fn parse_natural_language_command(input: &str) -> Option<LocalCommand<'_>> {
         return Some(LocalCommand::Review);
     }
     if let Some(args) = strip_ascii_prefix(input, "auto review ") {
-        let (target, immediate, deep) = parse_auto_review_args(args.trim());
-        if !matches!(target, AutoReviewTarget::Branch) || immediate || deep {
-            return Some(LocalCommand::AutoReview(target, immediate, deep));
+        let (target, immediate, deep, options) = parse_auto_review_args(args.trim());
+        if !matches!(target, AutoReviewTarget::Branch)
+            || immediate
+            || deep
+            || options != AutoReviewOptions::default()
+        {
+            return Some(LocalCommand::AutoReview(target, immediate, deep, options));
         }
     }
     if matches_ci(input, &["auto review"]) {
@@ -508,6 +512,7 @@ pub fn parse_natural_language_command(input: &str) -> Option<LocalCommand<'_>> {
             AutoReviewTarget::Branch,
             false,
             false,
+            AutoReviewOptions::default(),
         ));
     }
     if matches_ci(input, &["create patch", "fix review findings"]) {
