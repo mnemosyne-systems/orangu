@@ -21,6 +21,92 @@ loads.
 
 ## Quick start
 
+Generate a training manifest by answering a few questions:
+
+```sh
+orangu-gguf wizard my-training.yaml
+```
+
+Without a filename, the wizard creates `training.yaml`. The main questions
+come first, with these defaults:
+
+```text
+Training size [1b]: 1b
+Active size [0]: 0
+Mixture of Experts [0]: 0
+Multi-Token Prediction [No]: No
+```
+
+Enter accepts the grey default. Total size accepts parameter counts such
+as `1B`, `3B` or `27T`, up to `27T`. Active size accepts `0` for the normal
+size selection, or a count up to `854B` that is smaller than the total.
+An expert count of `0` retains the engine's automatic mixture; an explicit
+count is from 2 to 512 (at least the preset's active experts when a named
+size such as `1b` is chosen). For example, total `3B`, active `1B`, 16 experts and
+MTP `Yes` produce `training_size: 3B-A1B`, `moe: {experts: 16}` and
+`mtp: true`, with the other mixture settings filled by the size resolver.
+The training engine validates whether the requested shape can be built.
+
+Model name, an optional base GGUF, architecture, context, weight format
+and sources follow. Context choices range from `32k` through `1M`, with
+`256k` selected by default. Training runs on the CPU and larger sizes can
+take days.
+
+For a small pipeline trial, keep the tiny/smoke shapes out of the main
+size questions and select one explicitly:
+
+```sh
+orangu-gguf wizard --tiny --directory ./my-project tiny-training.yaml
+orangu-gguf wizard --smoke smoke-training.yaml
+```
+
+These modes skip the four size questions and suggest the chosen directory
+as the source; without `--directory`, they use the current directory.
+Declare its licence and confirm the manifest as usual. The directory is
+saved as an absolute path. When training is explicitly started later,
+the normal corpus loader reads it recursively with its usual file and
+directory exclusions. The wizard itself does not traverse or train on it.
+
+The wizard validates and previews the YAML, then asks before saving. It
+never replaces an existing file, downloads training sources or starts training.
+End the input or decline to save to leave no manifest behind. Source
+licences must be OSI-approved identifiers; the wizard does not inspect
+the sources' licence files or enable `allow_any_license`.
+
+At **Source**, Up/Down suggests large open source projects and Tab completes
+their URLs. Known suggestions include their declared licence. For another
+GitHub Git URL, the wizard tries the repository's public licence metadata
+with an anonymous HTTPS request, a three-second timeout and a 64 KiB limit.
+It sends no credentials and follows no redirects. Offline, unsupported,
+ambiguous or missing metadata falls back to the licence menu. Confirm or
+change the suggested licence; **Type**, at the end, accepts another
+OSI-approved SPDX identifier. These are declarations, not a legal audit
+of every file in a source.
+
+Giving a **Base GGUF** creates a LoRA adaptation manifest. Add conversation
+JSONL files to enable the **Tools** checklist: every available tool starts
+`[x]`; use Up/Down and Space to toggle `[x]` / `[ ]`, then Enter to accept.
+The selected names populate `tools` for conversations without their own
+tool list. Tools are omitted from a new-model corpus run because they
+require conversations and a base model. Generating YAML never executes a
+tool. With redirected input, menus accept names or numbers; the tools
+answer accepts `all`, `none` or comma-separated names without ANSI codes.
+
+The generated YAML groups settings under comments and fills the normal
+training defaults, including batching, corpus preparation, progress and
+checkpoint intervals. Model size supplies the MoE settings and learning
+rate. A base model supplies its architecture, context and vocabulary;
+LoRA settings use the training parser's defaults. `epochs` determines the
+step count once the corpus is packed. Work and output paths retain the
+normal training defaults. Formats needing calibration and other advanced
+settings can be added to the YAML afterward.
+
+Review the generated file, then train with it:
+
+```sh
+orangu-gguf my-training.yaml
+```
+
 Rewrite a model you already have at 4-bit:
 
 ```sh

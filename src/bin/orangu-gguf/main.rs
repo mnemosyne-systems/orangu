@@ -95,6 +95,7 @@ mod vocab;
 mod wikipedia;
 mod windows;
 mod wire;
+mod wizard;
 mod write;
 
 use manifest::Manifest;
@@ -110,6 +111,9 @@ const HELP: &str = "\
 
 Arguments:
 {positionals}
+
+Commands:
+  wizard [FILE]               Ask questions and write a training YAML manifest
 
 Options:
   -m,  --model <PATH>          Convert this GGUF file, checkpoint directory or HF repo instead of training
@@ -175,6 +179,7 @@ Options:
     // read and no model to convert — so show what the arguments are rather
     // than a one-line complaint about their absence.
     arg_required_else_help = true,
+    args_conflicts_with_subcommands = true,
     // The options block is written out rather than generated, for one
     // reason: `-ts` and `-cs` are two letters behind a single dash, and an
     // argument parser's flags column has room for one. They are what this
@@ -183,6 +188,9 @@ Options:
     help_template = HELP
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// JSON or YAML manifest describing the model and what to train on.
     #[arg(value_name = "MANIFEST")]
     manifest: Option<PathBuf>,
@@ -397,8 +405,51 @@ fn tune_allocator() {
     }
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Ask questions and write a training YAML manifest without starting training.
+    Wizard {
+        /// New YAML file to create; existing files are never overwritten.
+        #[arg(default_value = "training.yaml")]
+        file: PathBuf,
+        /// Use the tiny pipeline shape and a recursive local directory source.
+        #[arg(long, group = "trial", conflicts_with = "smoke")]
+        tiny: bool,
+        /// Use the smoke pipeline shape and a recursive local directory source.
+        #[arg(long, group = "trial")]
+        smoke: bool,
+        /// Directory to train on in tiny/smoke mode; defaults to the current directory.
+        #[arg(long, value_name = "DIR", requires = "trial")]
+        directory: Option<PathBuf>,
+    },
+}
+
 fn main() -> Result<()> {
     let args = Args::parse_from(normalize(std::env::args_os()));
+
+    if let Some(Command::Wizard {
+        file,
+        tiny,
+        smoke,
+        directory,
+    }) = &args.command
+    {
+        let preset = if *tiny {
+            Some("tiny")
+        } else if *smoke {
+            Some("smoke")
+        } else {
+            None
+        };
+        return wizard::run(
+            file,
+            wizard::Options {
+                preset,
+                directory: directory.clone(),
+            },
+            prepare_wizard,
+        );
+    }
 
     if args.shell_completions {
         return shell_completions::print("orangu-gguf", &COMPLETION_SCRIPTS);
@@ -662,6 +713,65 @@ fn main() -> Result<()> {
              existing file — orangu-gguf --help lists both"
         ),
     }
+}
+
+/// Fill known training settings without loading weights or starting a run.
+fn prepare_wizard(value: &mut serde_json::Value) -> Result<()> {
+    let manifest = Manifest::parse(&serde_json::to_string(value)?)?;
+    let mut settings = manifest::wizard_defaults();
+    settings.as_object_mut().unwrap().extend(
+        value
+            .as_object()
+            .context("wizard manifest is not an object")?
+            .clone(),
+    );
+    *value = settings;
+    let (experts, used, width, shared_width, balance, learning_rate) =
+        if let Some(path) = &manifest.init {
+            let init = init::Init::open(path)?;
+            value["architecture"] = init.cfg.arch.name().into();
+            value["training_size"] = init.label().into();
+            value["context_size"] = init.cfg.context.to_string().into();
+            value["vocab_size"] = init.cfg.vocab.into();
+            value["mtp"] = init.cfg.mtp.into();
+            value["sequence_length"] = manifest.sequence_length.min(init.cfg.context).into();
+            value["lora"] = serde_json::to_value(&manifest.lora)?;
+            (
+                init.cfg.experts,
+                init.cfg.experts_used,
+                init.cfg.expert_ffn,
+                init.cfg.shared_ffn,
+                init.cfg.aux_coef,
+                init::LEARNING_RATE,
+            )
+        } else {
+            let (_, size, _) = shape(&manifest, manifest.vocab_size)?;
+            (
+                size.experts,
+                size.experts_used,
+                size.expert_ffn,
+                size.shared_ffn,
+                size.aux_coef,
+                size.peak_lr(),
+            )
+        };
+    if experts > 0 {
+        value["moe"] = serde_json::json!({"experts":experts,"used":used,"width":width,"shared_width":shared_width});
+        value["moe"]["balance"] = serde_json::from_str(&balance.to_string())?;
+    }
+    value["learning_rate"] = serde_json::from_str(&learning_rate.to_string())?;
+    for (repo, parsed) in value["repositories"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(&manifest.repositories)
+    {
+        repo["weight"] = parsed.weight.into();
+    }
+    let result = Manifest::parse(&serde_json::to_string(value)?)?;
+    parse_context(&result.context_size)?;
+    Ftype::parse(&result.quantization)?;
+    Ok(())
 }
 
 /// The layout and metadata options of the command line.
@@ -2483,6 +2593,107 @@ fn bytes(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wizard_is_separate_from_training_and_conversion() {
+        let args = Args::try_parse_from(["orangu-gguf", "wizard"]).unwrap();
+        assert!(
+            matches!(args.command, Some(Command::Wizard { file, .. }) if file == Path::new("training.yaml"))
+        );
+        let args = Args::try_parse_from(["orangu-gguf", "wizard", "my training.yml"]).unwrap();
+        assert!(
+            matches!(args.command, Some(Command::Wizard { file, .. }) if file == Path::new("my training.yml"))
+        );
+        for given in [
+            vec!["orangu-gguf", "wizard", "-m", "a.gguf"],
+            vec!["orangu-gguf", "wizard", "--worker"],
+            vec!["orangu-gguf", "wizard", "--info", "a.gguf"],
+            vec!["orangu-gguf", "wizard", "-q", "bf16"],
+            vec!["orangu-gguf", "wizard", "one.yaml", "two.yaml"],
+        ] {
+            assert!(Args::try_parse_from(given.clone()).is_err(), "{given:?}");
+        }
+        let help = Args::try_parse_from(["orangu-gguf", "wizard", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("training.yaml"));
+        assert!(Args::try_parse_from(["orangu-gguf", "wizard", "--tiny", "--smoke"]).is_err());
+        assert!(Args::try_parse_from(["orangu-gguf", "wizard", "--directory", "."]).is_err());
+        assert!(
+            Args::try_parse_from(["orangu-gguf", "wizard", "--tiny", "--directory", "."]).is_ok()
+        );
+    }
+
+    #[test]
+    fn wizard_defaults_pass_the_training_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("training.yaml");
+        let input = "\n\n\n\n\n\n\n\n\n./my corpus\nMIT\n\n";
+        let mut questions = wizard::ui::Lines {
+            input: input.as_bytes(),
+            output: Vec::new(),
+        };
+        let mut value = wizard::collect(&mut questions, &[], |_| None).unwrap();
+        prepare_wizard(&mut value).unwrap();
+        let yaml = wizard::render(&value).unwrap();
+        std::fs::write(&path, yaml).unwrap();
+        let manifest = Manifest::load(&path).unwrap();
+        let (_, size, _) = shape(&manifest, manifest.vocab_size).unwrap();
+        assert_eq!(parse_context(&manifest.context_size).unwrap(), 262144);
+        assert!(Ftype::parse(&manifest.quantization).is_ok());
+        assert_eq!(manifest.moe.experts, Some(32));
+        assert_eq!(manifest.moe.used, Some(4));
+        assert_eq!(manifest.learning_rate, Some(size.peak_lr()));
+        assert_eq!(
+            (
+                manifest.log_every,
+                manifest.eval_every,
+                manifest.checkpoint_every
+            ),
+            (60, 200, 200)
+        );
+    }
+
+    #[test]
+    fn wizard_custom_active_moe_and_mtp_settings_pass_the_size_resolver() {
+        let input = "3B\n1B\n16\nYes\ncustom-model\n\n\n\n\n./corpus\nMIT\n\n";
+        let mut questions = wizard::ui::Lines {
+            input: input.as_bytes(),
+            output: Vec::new(),
+        };
+        let mut value = wizard::collect(&mut questions, &[], |_| None).unwrap();
+        prepare_wizard(&mut value).unwrap();
+        let manifest = Manifest::parse_yaml(&wizard::render(&value).unwrap()).unwrap();
+        assert_eq!(manifest.training_size, "3B-A1B");
+        assert_eq!(manifest.moe.experts, Some(16));
+        assert!(manifest.mtp);
+        assert!(shape(&manifest, manifest.vocab_size).is_ok());
+    }
+
+    #[test]
+    fn wizard_conversation_tools_match_the_training_tool_registry() {
+        let tools = orangu::tools::ToolExecutor::new(Path::new("."))
+            .definitions()
+            .into_iter()
+            .map(|tool| tool.function.name)
+            .collect::<Vec<_>>();
+        let mut questions = wizard::ui::Lines {
+            input: &b"\n\n\n\nadapted\nbase.gguf\nchat.jsonl\n\n\n\n\n"[..],
+            output: Vec::new(),
+        };
+        let value = wizard::collect(&mut questions, &tools, |_| None).unwrap();
+        let manifest = Manifest::parse(&serde_json::to_string(&value).unwrap()).unwrap();
+        assert_eq!(manifest.tools, tools);
+        assert_eq!(
+            manifest
+                .tool_definitions()
+                .unwrap()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            tools.len()
+        );
+    }
 
     #[test]
     fn info_accepts_a_file_without_a_training_manifest() {

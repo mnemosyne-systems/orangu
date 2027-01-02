@@ -53,7 +53,7 @@ _orangu_gguf_paths() {
 }
 
 _orangu_gguf() {
-    local cur prev
+    local cur prev candidate
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     COMPREPLY=()
@@ -63,6 +63,17 @@ _orangu_gguf() {
         case "${COMP_WORDS[COMP_CWORD-2]}" in
             --compare|--kl) prev="${COMP_WORDS[COMP_CWORD-2]}" ;;
         esac
+    fi
+
+    if [[ "${COMP_WORDS[1]}" == wizard ]]; then
+        if [[ "$prev" == --directory ]]; then
+            _orangu_gguf_paths < <(compgen -d -- "$cur")
+        elif [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "--tiny --smoke --directory -h --help" -- "$cur") )
+        else
+            _orangu_gguf_paths < <(compgen -f -- "$cur")
+        fi
+        return 0
     fi
 
     case "$prev" in
@@ -105,6 +116,9 @@ _orangu_gguf() {
         return 0
     fi
 
+    if [[ "$COMP_CWORD" == 1 ]]; then
+        while IFS= read -r candidate; do COMPREPLY+=("$candidate"); done < <(compgen -W wizard -- "$cur")
+    fi
     _orangu_gguf_paths < <(
         compgen -f -X '!*.json' -- "$cur"
         compgen -f -X '!*.yaml' -- "$cur"
@@ -135,7 +149,20 @@ _orangu_gguf_quantizations() {
     compadd -a candidates
 }
 
+_orangu_gguf_manifest_or_command() {
+    _alternative 'commands:command:(wizard)' 'manifests:manifest:_files -g "*.(json|yaml|yml)"'
+}
+
 _orangu_gguf() {
+    if [[ "$words[2]" == wizard ]]; then
+        local -a words=("${words[@]:1}")
+        local CURRENT=$(( CURRENT - 1 ))
+        _arguments '(--smoke)--tiny[Use the tiny shape and a recursive directory source]' \
+            '(--tiny)--smoke[Use the smoke shape and a recursive directory source]' \
+            '--directory[Directory for tiny/smoke mode]:directory:_files -/' \
+            '(-h --help)'{-h,--help}'[Print help]' '1:training YAML:_files'
+        return
+    fi
     _arguments \
         '(-m --model)'{-m,--model}'[Convert this GGUF file, checkpoint directory or HF repo instead of training]:model:_files -g "*.gguf"' \
         '(-a --architecture)'{-a,--architecture}'[Architecture trained, overriding the manifest]:architecture:(qwen4exp qwen35moe)' \
@@ -185,7 +212,7 @@ _orangu_gguf() {
         '(-s --shell-completions)'{-s,--shell-completions}'[Print shell completion script for the detected shell and exit]' \
         '(-h --help)'{-h,--help}'[Print help]' \
         '(-V --version)'{-V,--version}'[Print version]' \
-        '1:manifest:_files -g "*.(json|yaml|yml)"'
+        '1:manifest or command:_orangu_gguf_manifest_or_command'
 }
 
 _orangu_gguf "$@"
@@ -206,6 +233,10 @@ function __orangu_gguf_quantizations
 end
 
 # The positional MANIFEST: a JSON or YAML file.
+complete -c orangu-gguf -n '__fish_is_first_arg' -f -a wizard -d 'Create a training YAML manifest'
+complete -c orangu-gguf -n '__fish_seen_subcommand_from wizard' -l tiny -d 'Use the tiny shape and a recursive directory source'
+complete -c orangu-gguf -n '__fish_seen_subcommand_from wizard' -l smoke -d 'Use the smoke shape and a recursive directory source'
+complete -c orangu-gguf -n '__fish_seen_subcommand_from wizard' -l directory -r -a '(__fish_complete_directories)' -d 'Directory for tiny/smoke mode'
 complete -c orangu-gguf -n '__fish_is_first_arg' -k -a '(__fish_complete_suffix .json; __fish_complete_suffix .yaml; __fish_complete_suffix .yml)'
 complete -c orangu-gguf -s m -l model              -r -k -a '(__fish_complete_suffix .gguf)' -d 'Convert this GGUF file, checkpoint directory or HF repo instead of training'
 complete -c orangu-gguf -s a -l architecture       -x -a 'qwen4exp qwen35moe' -d 'Architecture trained, overriding the manifest'
@@ -276,6 +307,17 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         $words = $words[0..($words.Count - 2)]
     }
     $prev = $words[-1]
+
+    if ($words.Count -gt 1 -and $words[1] -eq 'wizard') {
+        if ($wordToComplete.StartsWith('-')) {
+            foreach ($name in @('--tiny', '--smoke', '--directory', '-h', '--help')) {
+                if ($name -like "$wordToComplete*") {
+                    [System.Management.Automation.CompletionResult]::new($name, $name, 'ParameterName', 'Print help')
+                }
+            }
+        }
+        return
+    }
 
     $flags = @(
         @('-m', '--model', 'Convert this GGUF file, checkpoint directory or HF repo instead of training'),
@@ -351,6 +393,9 @@ Register-ArgumentCompleter -Native -CommandName 'orangu-gguf' -ScriptBlock {
         { $_ -in '-ts', '--training-size', '--moe', '-cs', '--context-size', '--flamegraph-freq' } { return }
     }
 
+    if ($words.Count -eq 1 -and -not $wordToComplete.StartsWith('-')) {
+        Offer @('wizard')
+    }
     if ($wordToComplete.StartsWith('-')) {
         foreach ($flag in $flags) {
             $tooltip = $flag[-1]
@@ -518,6 +563,20 @@ for candidate in "${COMPREPLY[@]}"; do printf '%s\0' "$candidate"; done
         for previous in [&[][..], &["-m"][..], &["--output"][..]] {
             assert!(complete(previous, "missing", &["model.gguf"], &[]).is_empty());
         }
+    }
+
+    #[test]
+    fn bash_offers_the_wizard_and_its_file_argument() {
+        assert_eq!(complete(&[], "wiz", &[], &[]), ["wizard"]);
+        assert_eq!(
+            complete(&["wizard"], "my", &["my training.yaml"], &[]),
+            ["my training.yaml"]
+        );
+        assert_eq!(complete(&["wizard"], "--he", &[], &[]), ["--help"]);
+        assert!(complete(&["wizard"], "--mo", &[], &[]).is_empty());
+        assert_eq!(complete(&["wizard"], "--ti", &[], &[]), ["--tiny"]);
+        assert_eq!(complete(&["wizard"], "--sm", &[], &[]), ["--smoke"]);
+        assert_eq!(complete(&["wizard"], "--di", &[], &[]), ["--directory"]);
     }
 
     #[test]
