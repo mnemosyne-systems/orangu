@@ -49,12 +49,13 @@ fn section<'a>(doc: &'a str, heading: &str) -> &'a str {
     &rest[..end]
 }
 
-/// Every path a `.route("…"` in `source` serves.
+/// Every path a `.route("…"` in `source` serves, normalizing Axum `{*param}`
+/// catch-all parameters to `{param}` to match API documentation placeholders.
 fn routes_in(source: &str) -> Vec<String> {
     Regex::new(r#"\.route\(\s*"([^"]+)""#)
         .unwrap()
         .captures_iter(source)
-        .map(|c| c[1].to_string())
+        .map(|c| c[1].replace("{*", "{"))
         .collect()
 }
 
@@ -278,5 +279,13 @@ fn the_documented_weight_types_match_the_backends() {
         missing.is_empty(),
         "doc/ENGINE.md, Weight types by backend, must have:\n{}",
         missing.join("\n")
+    );
+}
+
+#[test]
+fn routes_in_normalizes_wildcard_parameters() {
+    assert_eq!(
+        routes_in(r#".route("/v1/models/{*id}", get(retrieve_model))"#),
+        vec!["/v1/models/{id}"]
     );
 }
