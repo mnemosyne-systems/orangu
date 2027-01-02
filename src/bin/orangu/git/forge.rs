@@ -1078,11 +1078,7 @@ pub(crate) fn fetch_comments(
     };
     let mut comments = Vec::new();
     for endpoint in &endpoints {
-        let output = match std::process::Command::new(cli)
-            .args(["api", "--paginate", endpoint])
-            .current_dir(repo_root)
-            .output()
-        {
+        let output = match forge_read(repo_root, cli, &["api", "--paginate", endpoint]) {
             Ok(output) => output,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(anyhow!(
@@ -1350,7 +1346,8 @@ pub struct IssueDetail {
 /// `deletions`) is not available either.
 ///
 /// Unlike [`fetch_active_pull_requests`] (used for silent startup caching),
-/// this surfaces CLI/network failures as `Err`, since `/export pr` is an
+/// this surfaces CLI/network failures as `Err` once [`forge_read`]'s retries
+/// are used up, since `/export pr` is an
 /// explicit user action that should report why the report could not be
 /// built rather than silently producing an empty one.
 ///
@@ -1358,7 +1355,8 @@ pub struct IssueDetail {
 /// further CLI calls per pull request (see [`fetch_pull_request_checks`] and
 /// [`fetch_comments`]) — neither forge's list endpoint carries per-check
 /// detail or every comment (GitHub's stops at 100 and leaves out inline
-/// review comments; GitLab's carries only a count). A checks failure is never
+/// review comments, so it is not asked for them; GitLab's carries only a
+/// count). A checks failure is never
 /// fatal to the report: a pull request with no CI configured or an
 /// unauthenticated CLI just reports no checks. A comments failure is, since
 /// the report would otherwise silently leave comments out.
@@ -1379,7 +1377,7 @@ pub fn fetch_pull_request_details(
             "1000",
             "--json",
             "number,title,author,createdAt,updatedAt,baseRefName,headRefName,isDraft,mergeable,\
-             comments,reviews,reviewRequests,assignees,labels,files,url",
+             reviews,reviewRequests,assignees,labels,files,url",
         ],
         Forge::GitLab => vec![
             "api",
@@ -1387,11 +1385,7 @@ pub fn fetch_pull_request_details(
             "--paginate",
         ],
     };
-    let output = match std::process::Command::new(cli)
-        .args(&args)
-        .current_dir(&repo_root)
-        .output()
-    {
+    let output = match forge_read(&repo_root, cli, &args) {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(anyhow!("export pr requires the {cli} CLI to be installed"));
@@ -1425,6 +1419,70 @@ pub fn fetch_pull_request_details(
         Ok(())
     })?;
     Ok(details)
+}
+
+/// How long to wait before each retry of a forge CLI call that failed in
+/// passing (see [`is_transient_failure`]).
+const FORGE_RETRY_DELAYS: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(10),
+];
+
+/// Run a forge CLI call that only reads, retrying when it fails in passing.
+/// Returns the last attempt's output. Not for calls that change something on
+/// the forge: one that reports a gateway error may still have gone through.
+fn forge_read(repo_root: &Path, cli: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    retry_transient(&FORGE_RETRY_DELAYS, || {
+        std::process::Command::new(cli)
+            .args(args)
+            .current_dir(repo_root)
+            .output()
+    })
+}
+
+/// Call `run`, then again after each of `delays` for as long as it keeps
+/// failing in passing.
+fn retry_transient(
+    delays: &[std::time::Duration],
+    mut run: impl FnMut() -> std::io::Result<std::process::Output>,
+) -> std::io::Result<std::process::Output> {
+    for delay in delays {
+        let output = run()?;
+        if output.status.success()
+            || !is_transient_failure(&String::from_utf8_lossy(&output.stderr))
+        {
+            return Ok(output);
+        }
+        std::thread::sleep(*delay);
+    }
+    run()
+}
+
+/// Whether a forge CLI's error output describes a failure worth retrying: a
+/// server-side error, a response cut short, or a dropped connection — as
+/// opposed to, say, a missing login or an unknown repository.
+fn is_transient_failure(stderr: &str) -> bool {
+    let stderr = stderr.to_lowercase();
+    [
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "unexpected end of json input",
+        "unexpected eof",
+        "connection reset",
+        "timed out",
+        "i/o timeout",
+        "tls handshake timeout",
+        "stream error",
+    ]
+    .iter()
+    .any(|sign| stderr.contains(sign))
 }
 
 /// How many forge CLI calls the `/export pr` and `/export issue` reports run
@@ -1474,18 +1532,19 @@ pub fn parse_pull_request_details(stdout: &[u8], forge: Forge) -> Result<Vec<Pul
 }
 
 /// Fetch every open issue in the repository containing `workspace`, with as
-/// much detail as the forge CLI can return in one call: comments, assignees,
-/// labels, milestone, and the description. Used by `/export issue`.
+/// much detail as the forge CLI can return in one call: assignees, labels,
+/// milestone, and the description. Used by `/export issue`.
 ///
 /// GitHub: `gh issue list --json ...` — a single call that already excludes
 /// pull requests. GitLab: `glab api projects/:id/issues?state=opened` (the
 /// REST list endpoint), paginated so a repository with more than one page of
 /// issues is reported in full. Each issue's comments are then fetched with
 /// one further CLI call per issue (see [`fetch_comments`]): GitHub's list
-/// stops at 100 comments and GitLab's carries only a count.
+/// stops at 100 comments, so it is not asked for them, and GitLab's carries
+/// only a count.
 ///
 /// Like [`fetch_pull_request_details`], CLI/network failures surface as
-/// `Err`, since `/export issue` is an explicit user action that should
+/// `Err` once the retries are used up, since `/export issue` is an explicit user action that should
 /// report why the report could not be built rather than silently producing
 /// an empty one.
 pub fn fetch_issue_details(workspace: &Path, forge: Forge) -> Result<Vec<IssueDetail>> {
@@ -1501,7 +1560,7 @@ pub fn fetch_issue_details(workspace: &Path, forge: Forge) -> Result<Vec<IssueDe
             "--limit",
             "1000",
             "--json",
-            "number,title,author,createdAt,updatedAt,milestone,comments,assignees,labels,body,url",
+            "number,title,author,createdAt,updatedAt,milestone,assignees,labels,body,url",
         ],
         Forge::GitLab => vec![
             "api",
@@ -1509,11 +1568,7 @@ pub fn fetch_issue_details(workspace: &Path, forge: Forge) -> Result<Vec<IssueDe
             "--paginate",
         ],
     };
-    let output = match std::process::Command::new(cli)
-        .args(&args)
-        .current_dir(&repo_root)
-        .output()
-    {
+    let output = match forge_read(&repo_root, cli, &args) {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(anyhow!(
@@ -1943,11 +1998,7 @@ pub fn fetch_pull_request_checks(
 }
 
 fn command_json(repo_root: &Path, cli: &str, args: &[&str]) -> Option<serde_json::Value> {
-    let output = std::process::Command::new(cli)
-        .args(args)
-        .current_dir(repo_root)
-        .output()
-        .ok()?;
+    let output = forge_read(repo_root, cli, args).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2294,6 +2345,58 @@ mod tests {
                 .expect("parse")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn transient_failures_are_told_from_lasting_ones() {
+        for stderr in [
+            "unexpected end of JSON input",
+            "HTTP 502: 502 Bad Gateway (https://api.github.com/graphql)",
+            "HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)",
+            "read tcp 10.0.0.1:1->10.0.0.2:443: read: connection reset by peer",
+        ] {
+            assert!(is_transient_failure(stderr), "{stderr}");
+        }
+        for stderr in [
+            "",
+            "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+            "GraphQL: Could not resolve to a Repository with the name 'o/r'.",
+            "To get started with GitHub CLI, please run:  gh auth login",
+        ] {
+            assert!(!is_transient_failure(stderr), "{stderr}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_stops_at_success_a_lasting_failure_or_the_last_attempt() {
+        use std::os::unix::process::ExitStatusExt;
+        // Runs `outcomes` in order (`None` succeeds, `Some` fails with that
+        // error output) and reports the attempts made and the final success.
+        let run = |outcomes: &[Option<&str>]| {
+            let mut attempts = 0;
+            let output = retry_transient(&[std::time::Duration::ZERO; 2], || {
+                let outcome = outcomes[attempts];
+                attempts += 1;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(if outcome.is_some() {
+                        1 << 8
+                    } else {
+                        0
+                    }),
+                    stdout: Vec::new(),
+                    stderr: outcome.unwrap_or_default().into(),
+                })
+            })
+            .expect("output");
+            (attempts, output.status.success())
+        };
+        let bad_gateway = Some("HTTP 502: 502 Bad Gateway");
+        assert_eq!(run(&[None]), (1, true));
+        assert_eq!(run(&[bad_gateway, None]), (2, true));
+        assert_eq!(run(&[bad_gateway, bad_gateway, None]), (3, true));
+        assert_eq!(run(&[bad_gateway; 3]), (3, false));
+        assert_eq!(run(&[Some("HTTP 401: Bad credentials")]), (1, false));
     }
 
     #[test]

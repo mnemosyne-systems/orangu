@@ -69,8 +69,9 @@ use orangu::tui::TranscriptLine;
 
 use crate::VERSION;
 use crate::git::{
-    ForgeWeb, IssueComment, IssueDetail, PullRequestCheck, PullRequestDetail, PullRequestReviewer,
-    discover_git_root, forge_web_from_origin, git_repository_name, workspace_branch_name,
+    ChangedFile, ForgeWeb, IssueComment, IssueDetail, PullRequestCheck, PullRequestDetail,
+    PullRequestReviewer, discover_git_root, forge_web_from_origin, git_repository_name,
+    workspace_branch_name,
 };
 use crate::render::{SyntaxHighlightAssets, syntax_highlight_assets};
 
@@ -574,6 +575,10 @@ pub fn export_duplicates(
 ///   deletions in red — every comment, oldest first, each body rendered
 ///   from its Markdown, and finally the CI checks, name
 ///   and coloured status aligned in a borderless two-column table.
+/// - **Last chapter — changed files.** Every file changed by the open pull
+///   requests, with its added and removed lines summed across all of them,
+///   then a table of the total lines added and removed.
+///   Left out when the forge returned no changed files.
 ///
 /// A repository with no open pull requests still gets its status page,
 /// followed by a short note instead of a table of contents and PR pages.
@@ -609,8 +614,11 @@ pub fn export_pr(workspace: &Path, prs: &[PullRequestDetail], model: &str) -> Re
         starts.push(page);
         let header_height = pr_header_height_mm(pr, &pdf.fonts);
         let start_cursor = (CONTENT_TOP_MM - header_height).max(CONTENT_BOTTOM_MM);
-        let (mut pages_for_pr, cursor_after_files) =
-            paginate_from(&build_changed_file_blocks(pr), &pdf.fonts, start_cursor);
+        let (mut pages_for_pr, cursor_after_files) = paginate_from(
+            &build_changed_file_blocks(&pr.files),
+            &pdf.fonts,
+            start_cursor,
+        );
         let (comment_pages, cursor_after_comment) = paginate_from(
             &build_comment_blocks(&pr.comments),
             &pdf.fonts,
@@ -638,25 +646,41 @@ pub fn export_pr(workspace: &Path, prs: &[PullRequestDetail], model: &str) -> Re
         pages_for_pr += (comment_pages - 1) + (heading_pages - 1) + (rows_pages - 1);
         page += pages_for_pr;
     }
+    // The changed-files chapter follows the last pull request.
+    let all_files = total_changed_files(prs);
+    let mut files_start = page;
 
-    let toc_entries: Vec<(&str, bool)> =
+    let mut toc_entries: Vec<(&str, bool)> =
         titles.iter().map(|title| (title.as_str(), true)).collect();
+    if !all_files.is_empty() {
+        toc_entries.push((CHANGED_FILES_TITLE, false));
+    }
     let toc_extra = toc_page_count(&toc_entries, &pdf.fonts) - 1;
     starts.iter_mut().for_each(|start| *start += toc_extra);
+    files_start += toc_extra;
 
-    let toc_rows: Vec<(&str, usize, Option<TocIcon>)> = titles
+    let mut toc_rows: Vec<(&str, usize, Option<TocIcon>)> = titles
         .iter()
         .map(String::as_str)
         .zip(starts.iter().copied())
         .zip(prs.iter())
         .map(|((title, start), pr)| (title, start, Some(pr_toc_icon(pr))))
         .collect();
+    if !all_files.is_empty() {
+        toc_rows.push((CHANGED_FILES_TITLE, files_start, None));
+    }
     pdf.new_page();
     pdf.draw_toc(&toc_rows);
 
     for pr in prs {
         pdf.new_page();
         pdf.draw_pr_detail_page(pr);
+    }
+
+    if !all_files.is_empty() {
+        pdf.new_page();
+        debug_assert_eq!(pdf.current_page(), files_start);
+        pdf.draw_changed_files_chapter(&all_files);
     }
 
     pdf.save(&path)?;
@@ -699,7 +723,8 @@ fn detail_title_block(number: u64, title: &str, url: &str) -> Block {
 /// A [`Pdf::draw_kv_table`] row's value: plain text for most rows; a URL for
 /// a pull request's "Link" row, drawn brand-coloured and clickable; a URL
 /// followed by plain text (for the stats page's "Oldest"/"Newest" rows — the
-/// pull request's link, then its creation date); or — for a pull request's
+/// pull request's link, then its creation date); a count of added (green `+`)
+/// or removed (red `-`) lines; or — for a pull request's
 /// "Reviewers" row — the reviewer list itself, drawn with a status icon per
 /// name instead of the review state spelled out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -707,6 +732,8 @@ enum RowValue {
     Text(String),
     Link(String),
     LinkWithText(String, String),
+    Added(u64),
+    Removed(u64),
     Reviewers(Vec<PullRequestReviewer>),
 }
 
@@ -975,12 +1002,51 @@ fn detail_header_height_mm(title: &Block, row_count: usize, fonts: &DocFonts) ->
 /// it identically.
 const SECTION_GAP_MM: f32 = 6.0;
 
+/// The title of the pull request report's last chapter, in the table of
+/// contents and as its heading.
+const CHANGED_FILES_TITLE: &str = "Changed Files";
+
+/// Every file changed by `prs`, sorted by path, with its added and removed
+/// lines summed across all of the pull requests that change it.
+fn total_changed_files(prs: &[PullRequestDetail]) -> Vec<ChangedFile> {
+    let mut totals: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for file in prs.iter().flat_map(|pr| &pr.files) {
+        let (additions, deletions) = totals.entry(&file.path).or_default();
+        *additions += file.additions;
+        *deletions += file.deletions;
+    }
+    totals
+        .into_iter()
+        .map(|(path, (additions, deletions))| ChangedFile {
+            path: path.to_string(),
+            additions,
+            deletions,
+        })
+        .collect()
+}
+
+/// The rows of the table closing the changed-files chapter: the lines added
+/// and removed across all of `files`.
+fn changed_lines_rows(files: &[ChangedFile]) -> Vec<(String, RowValue, bool)> {
+    vec![
+        (
+            "Total lines added".to_string(),
+            RowValue::Added(files.iter().map(|file| file.additions).sum()),
+            false,
+        ),
+        (
+            "Total lines removed".to_string(),
+            RowValue::Removed(files.iter().map(|file| file.deletions).sum()),
+            false,
+        ),
+    ]
+}
+
 /// One line per changed file: its full path, then its added-line count in
 /// green and removed-line count in red. Empty when the forge did not return a
 /// diff (GitLab's merge-request list endpoint never does).
-fn build_changed_file_blocks(pr: &PullRequestDetail) -> Vec<Block> {
-    let mut blocks: Vec<Block> = pr
-        .files
+fn build_changed_file_blocks(files: &[ChangedFile]) -> Vec<Block> {
+    let mut blocks: Vec<Block> = files
         .iter()
         .map(|file| Block {
             spans: vec![
@@ -2914,10 +2980,25 @@ impl Pdf {
         self.draw_block(&pr_title_block(pr));
         self.draw_kv_table(&pr_header_rows(pr));
         if !pr.files.is_empty() {
-            self.draw_blocks(&build_changed_file_blocks(pr));
+            self.draw_blocks(&build_changed_file_blocks(&pr.files));
         }
         self.draw_blocks(&build_comment_blocks(&pr.comments));
         self.draw_check_section(pr);
+    }
+
+    /// The pull request report's last chapter: every changed file (see
+    /// [`total_changed_files`]), then a table of the total lines added and
+    /// removed. The table moves to a fresh page when it would not fit whole
+    /// below the files.
+    fn draw_changed_files_chapter(&mut self, files: &[ChangedFile]) {
+        self.draw_block(&heading(CHANGED_FILES_TITLE, BODY_SIZE + 5.0));
+        self.draw_blocks(&build_changed_file_blocks(files));
+        let rows = changed_lines_rows(files);
+        let table_height = rows.len() as f32 * BODY_SIZE * 1.9 * PT_TO_MM;
+        if self.cursor_y - table_height < CONTENT_BOTTOM_MM {
+            self.new_page();
+        }
+        self.draw_kv_table(&rows);
     }
 
     /// Page 1 of the issue export: the repository name, generation time,
@@ -3033,6 +3114,21 @@ impl Pdf {
                 }
                 RowValue::LinkWithText(_, text) => {
                     self.text(text, *bold, divider + 3.0, baseline, BODY_SIZE, TEXT_COLOR);
+                }
+                RowValue::Added(lines) => {
+                    let text = format!("+{lines}");
+                    self.text(
+                        &text,
+                        *bold,
+                        divider + 3.0,
+                        baseline,
+                        BODY_SIZE,
+                        STATUS_GREEN,
+                    );
+                }
+                RowValue::Removed(lines) => {
+                    let text = format!("-{lines}");
+                    self.text(&text, *bold, divider + 3.0, baseline, BODY_SIZE, STATUS_RED);
                 }
                 RowValue::Reviewers(reviewers) => {
                     self.draw_reviewer_list(reviewers, divider + 3.0, baseline);
@@ -4752,7 +4848,10 @@ mod tests {
             .find(|(key, _, _)| key == label)
             .and_then(|(_, value, bold)| match value {
                 RowValue::Text(text) | RowValue::Link(text) => Some((text.as_str(), *bold)),
-                RowValue::LinkWithText(_, _) | RowValue::Reviewers(_) => None,
+                RowValue::LinkWithText(_, _)
+                | RowValue::Added(_)
+                | RowValue::Removed(_)
+                | RowValue::Reviewers(_) => None,
             })
     }
 
@@ -4908,7 +5007,7 @@ mod tests {
     #[test]
     fn changed_file_blocks_color_additions_green_and_deletions_red() {
         let pr = sample_pull_request();
-        let blocks = build_changed_file_blocks(&pr);
+        let blocks = build_changed_file_blocks(&pr.files);
         assert_eq!(blocks.len(), 2);
         let main_rs = &blocks[0];
         assert_eq!(main_rs.spans[0].text, "src/main.rs  ");
@@ -4922,7 +5021,85 @@ mod tests {
     fn no_changed_files_yields_no_blocks() {
         let mut pr = sample_pull_request();
         pr.files.clear();
-        assert!(build_changed_file_blocks(&pr).is_empty());
+        assert!(build_changed_file_blocks(&pr.files).is_empty());
+    }
+
+    #[test]
+    fn total_changed_files_sums_each_file_across_pull_requests() {
+        let first = sample_pull_request();
+        let mut second = sample_pull_request();
+        second.files = vec![
+            ChangedFile {
+                path: "src/main.rs".to_string(),
+                additions: 5,
+                deletions: 1,
+            },
+            ChangedFile {
+                path: "README.md".to_string(),
+                additions: 3,
+                deletions: 0,
+            },
+        ];
+        let totals: Vec<(String, u64, u64)> = total_changed_files(&[first, second])
+            .into_iter()
+            .map(|file| (file.path, file.additions, file.deletions))
+            .collect();
+        assert_eq!(
+            totals,
+            vec![
+                ("README.md".to_string(), 3, 0),
+                ("src/lib.rs".to_string(), 2, 2),
+                ("src/main.rs".to_string(), 13, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_lines_rows_total_every_file() {
+        let rows = changed_lines_rows(&sample_pull_request().files);
+        let values: Vec<&RowValue> = rows.iter().map(|(_, value, _)| value).collect();
+        assert_eq!(values, [&RowValue::Added(10), &RowValue::Removed(4)]);
+    }
+
+    #[test]
+    fn changed_lines_table_never_runs_into_the_footer() {
+        let file = sample_pull_request().files.remove(0);
+        let mut tables_moved = 0;
+        for count in 1..=80 {
+            let files = vec![file.clone(); count];
+            let mut pdf = Pdf::new("t", "m").expect("pdf");
+            pdf.draw_block(&heading(CHANGED_FILES_TITLE, BODY_SIZE + 5.0));
+            pdf.draw_blocks(&build_changed_file_blocks(&files));
+            let file_pages = pdf.current_page();
+
+            let mut pdf = Pdf::new("t", "m").expect("pdf");
+            pdf.draw_changed_files_chapter(&files);
+            // `draw_kv_table` leaves 8 mm below its last rule.
+            assert!(pdf.cursor_y + 8.0 >= CONTENT_BOTTOM_MM, "{count} files");
+            tables_moved += pdf.current_page() - file_pages;
+        }
+        assert!(tables_moved > 0, "no file count exercised the page break");
+    }
+
+    #[test]
+    fn export_pr_without_changed_files_leaves_the_chapter_out() {
+        let workspace = tempdir().expect("workspace");
+        let page_count = |prs: &[PullRequestDetail]| {
+            let path = export_pr(workspace.path(), prs, "gemma").expect("export");
+            let bytes = std::fs::read(&path).expect("read pdf");
+            printpdf::PdfDocument::parse(
+                &bytes,
+                &printpdf::PdfParseOptions::default(),
+                &mut Vec::new(),
+            )
+            .expect("parse pdf")
+            .pages
+            .len()
+        };
+        let mut pr = sample_pull_request();
+        assert_eq!(page_count(std::slice::from_ref(&pr)), 4);
+        pr.files.clear();
+        assert_eq!(page_count(std::slice::from_ref(&pr)), 3);
     }
 
     #[test]
@@ -5055,8 +5232,11 @@ mod tests {
         let mut pdf = Pdf::new("t", "m").expect("pdf");
         let header_height = pr_header_height_mm(&pr, &pdf.fonts);
         let start_cursor = (CONTENT_TOP_MM - header_height).max(CONTENT_BOTTOM_MM);
-        let (file_pages, cursor) =
-            paginate_from(&build_changed_file_blocks(&pr), &pdf.fonts, start_cursor);
+        let (file_pages, cursor) = paginate_from(
+            &build_changed_file_blocks(&pr.files),
+            &pdf.fonts,
+            start_cursor,
+        );
         let (comment_pages, cursor) =
             paginate_from(&build_comment_blocks(&pr.comments), &pdf.fonts, cursor);
         let (heading_pages, cursor) = paginate_from(
