@@ -316,7 +316,7 @@ pub async fn infill(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use orangu::gguf::{GgufFile, GgufValue};
 
@@ -328,7 +328,7 @@ mod tests {
     const PAD: u32 = 261;
 
     /// One token per byte, then the frame's tokens, spelled in `specials`.
-    fn tokenizer(specials: &[&str]) -> Tokenizer {
+    pub(crate) fn tokenizer(specials: &[&str]) -> Tokenizer {
         let mut tokens: Vec<GgufValue> = (0..=255u8)
             .map(|b| GgufValue::String(format!("<0x{b:02X}>")))
             .collect();

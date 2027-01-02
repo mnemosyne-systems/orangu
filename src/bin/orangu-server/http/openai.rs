@@ -956,10 +956,10 @@ pub(crate) const MINIMAX_EMPTY_THINK_BLOCK: &str = "</mm:think>";
 pub(crate) const MISTRAL_EMPTY_THINK_BLOCK: &str = "[THINK][/THINK]";
 
 /// The empty reasoning pair of the vocabulary whose opening marker is `open`.
-fn empty_think_block(open: Option<&str>) -> &'static str {
+fn empty_think_block(open: &str) -> &'static str {
     match open {
-        Some("<mm:think>") => MINIMAX_EMPTY_THINK_BLOCK,
-        Some("[THINK]") => MISTRAL_EMPTY_THINK_BLOCK,
+        "<mm:think>" => MINIMAX_EMPTY_THINK_BLOCK,
+        "[THINK]" => MISTRAL_EMPTY_THINK_BLOCK,
         _ => EMPTY_THINK_BLOCK,
     }
 }
@@ -1024,9 +1024,19 @@ pub(crate) fn append_empty_think_block(
 ) {
     if tokenizer.message_framing().is_none()
         && tokenizer.content_kinds().is_none()
-        && let Some((open, _)) = tokenizer.think_framing()
+        && let Some((open, close)) = tokenizer.think_framing()
+        && let (Some(open), Some(close)) = (tokenizer.token_text(open), tokenizer.token_text(close))
     {
-        prompt.push_str(empty_think_block(tokenizer.token_text(open)));
+        let tail = prompt.trim_end();
+        // Qwen3's template closes the reasoning itself.
+        if tail.ends_with(close) {
+            return;
+        }
+        // QwQ's always opens it, so the block replaces that marker.
+        if let Some(at) = tail.strip_suffix(open).map(str::len) {
+            prompt.truncate(at);
+        }
+        prompt.push_str(empty_think_block(open));
     }
 }
 
@@ -2797,9 +2807,32 @@ mod tests {
     /// Each format closes its reasoning with its own markers.
     #[test]
     fn the_empty_think_block_is_spelled_as_the_vocabulary_spells_it() {
-        assert_eq!(empty_think_block(Some("[THINK]")), "[THINK][/THINK]");
-        assert_eq!(empty_think_block(Some("<mm:think>")), "</mm:think>");
-        assert_eq!(empty_think_block(Some("<think>")), EMPTY_THINK_BLOCK);
+        assert_eq!(empty_think_block("[THINK]"), "[THINK][/THINK]");
+        assert_eq!(empty_think_block("<mm:think>"), "</mm:think>");
+        assert_eq!(empty_think_block("<think>"), EMPTY_THINK_BLOCK);
+    }
+
+    #[test]
+    fn the_reasoning_is_closed_exactly_once() {
+        let turn = "<|im_start|>assistant\n";
+        for (open, close, block) in [
+            ("<think>", "</think>", EMPTY_THINK_BLOCK),
+            ("<mm:think>", "</mm:think>", MINIMAX_EMPTY_THINK_BLOCK),
+            ("[THINK]", "[/THINK]", MISTRAL_EMPTY_THINK_BLOCK),
+        ] {
+            let tokenizer = crate::http::infill::tests::tokenizer(&[open, close]);
+            let earlier = format!("{open}{close}Hi<|im_end|>\n{turn}");
+            for (rendered, want) in [
+                (turn.to_string(), format!("{turn}{block}")),
+                (format!("{turn}{block}"), format!("{turn}{block}")),
+                (format!("{turn}{open}\n"), format!("{turn}{block}")),
+                (earlier.clone(), format!("{earlier}{block}")),
+            ] {
+                let mut prompt = rendered;
+                append_empty_think_block(&mut prompt, &tokenizer);
+                assert_eq!(prompt, want);
+            }
+        }
     }
 
     /// A raw completion's text holds the reasoning, so its `logprobs` do too;
