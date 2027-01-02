@@ -3254,14 +3254,23 @@ token.
 | Endpoint | |
 | :-- | :-- |
 | `POST /api/sign-in` | `{"password": "…"}`: `204` with the session cookie, `401` for a wrong password, `429` with `Retry-After` after too many of them |
-| `POST /api/sign-out` | `204`, clearing the cookie |
+| `POST /api/sign-out` | `204`, clearing the cookie; after a sign-in through Keycloak, `200` with `{"url": "…"}`, the page that signs out there |
+| `GET /api/sign-in/keycloak` | with `[keycloak]`: `303` to Keycloak's sign-in page |
+| `GET /api/sign-in/keycloak/callback` | where Keycloak sends the browser back: `303` to `/` with the session cookie, or the sign-in page saying what went wrong |
 
 The cookie is `orangu_console_<port>`, `HttpOnly` and `SameSite=Lax`, `Secure`
-under TLS, and valid for 30 days. When the console has a password, a request
+under TLS, and valid for 30 days, or 10 hours after a sign-in through Keycloak.
+When the console has a password or `[keycloak]`, a request
 without a valid cookie gets a `401` with `x-orangu-sign-in: required`; on
 `GET /` its body is the sign-in page. `/static/…`, `/manifest.webmanifest` and
-`/api/sign-in` need no cookie. A console without a password needs none
+`/api/sign-in…` need no cookie. A console without either needs none
 anywhere.
+
+With `[keycloak]`, a user without the `admin_role` gets a `403` from everything
+under `/api/` but the chat sessions, `/api/diagrams/…`, `GET /api/props`,
+`/api/asset-version`, `/api/transcriptions`, `/api/speech` and
+`/api/sign-out`. A chat of someone else is a `404`, and the lists, **Clear
+all** included, hold the caller's own chats.
 
 Before that, every request is checked for where it was sent and from: a `Host`
 that is not an IP address, `localhost`, the machine's own name or in

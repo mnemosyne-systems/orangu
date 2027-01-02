@@ -5056,8 +5056,25 @@ ends every session and one server's cookie means nothing to another. Signing
 out clears the cookie; it cannot revoke a copy of it. Wrong passwords are
 counted per address, per /64 on IPv6.
 
+`web::keycloak` is the other way to a session: the authorization code flow with
+PKCE. The state, nonce and verifier wait in an encrypted cookie rather than in
+the process, for the same `execve`. The tokens come straight from Keycloak's
+token endpoint over TLS, which OpenID Connect Core 3.1.3.7 accepts in place of
+checking their signature, so there is no key set to fetch; the claims are
+checked, and `[keycloak].url` has to be `https://` or loopback. Such a session
+is `<expiry>.<person>.<HMAC-SHA256>`, the person being the id, name and admin
+flag as base64url JSON, and the signature covers the `[keycloak]` settings.
+
+`guard` turns the session into a `Caller` and hands it to the handlers as a
+request extension. It also holds the two rules, so that no handler can forget
+them: `user_may` lists what a user who is not an admin may ask for, and
+everything else under `/api/` is a `403`; and a path under
+`/api/sessions/{id}` is a `404` unless `Caller::may_open` accepts the chat's
+`owner`, a field of its `chat.json`. A new route is the admins' until it is
+added to `user_may`.
+
 `bind_listeners` applies `ServerConfiguration::web_may_be_public`: a console
-with neither a password nor `[web].allow_open` is bound to loopback whatever
+with no password, `[keycloak]` or `[web].allow_open` is bound to loopback whatever
 host it resolved to, and an adopted descriptor bound wider than that is closed
 and bound again. `bind_guarded` does this for the metrics listener too, whose
 only opening is `[prometheus].allow_open`. That listener runs behind

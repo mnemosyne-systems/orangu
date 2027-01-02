@@ -28,6 +28,10 @@
 //! table, so it outlives the restart that loading another model is
 //! (`crate::reexec`). The signature covers the password, which makes changing
 //! the password the way to end every session.
+//!
+//! With `[keycloak]` a session also says whose it is ([`Caller`]). The guard
+//! alone decides which chats and which requests a caller gets: a route added
+//! to the console is the admins' until [`user_may`] lists it.
 
 use std::{
     collections::HashMap,
@@ -39,21 +43,41 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Extension, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Authority},
     middleware::Next,
     response::{Html, IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use orangu::secrets;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::{
+    hidden_unless, html_escape,
+    keycloak::{Failure, Flow, Keycloak, Person},
+    sessions,
+};
+
 const SIGN_IN_HTML: &str = include_str!("assets/sign-in.html");
 
 /// How long a sign-in lasts.
 const SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// How long a sign-in through Keycloak lasts: a user it no longer lets in,
+/// or a role it took away, counts until then.
+const KEYCLOAK_SESSION_SECONDS: u64 = 10 * 60 * 60;
+
+/// How long signing in at Keycloak may take.
+const FLOW_SECONDS: u64 = 10 * 60;
+const FLOW_PATH: &str = "/api/sign-in/keycloak";
+/// Marks a sign-in already sent on to `console_url`, so that a proxy which
+/// rewrites `Host` does not make it go round for ever.
+const FLOW_MOVED: &str = "moved";
+const CALLBACK_PATH: &str = "/api/sign-in/keycloak/callback";
+const FLOW_PURPOSE: &str = "console keycloak sign-in";
 
 /// Marks a `401` that means "sign in", so the page's script can tell it from
 /// a `401` a route relays from somewhere else.
@@ -76,6 +100,7 @@ pub struct Access {
     /// `[web].password`, else `[orangu-server].api_key`. `None` leaves the
     /// console open.
     password: Option<String>,
+    keycloak: Option<Keycloak>,
     /// Signs the session cookie — see [`load_key`].
     key: [u8; 32],
     hosts: Hosts,
@@ -85,6 +110,71 @@ pub struct Access {
     /// Whether the console is served over TLS.
     secure: bool,
     failures: Mutex<HashMap<IpAddr, Failures>>,
+}
+
+/// Whose request this is; every one that reaches a handler carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// Without `[keycloak]` the console is one user's, or shared by all.
+    Everyone,
+    /// Signed in with the password of a console that also has `[keycloak]`.
+    Operator,
+    Person(Person),
+}
+
+impl Caller {
+    pub fn is_admin(&self) -> bool {
+        match self {
+            Self::Everyone | Self::Operator => true,
+            Self::Person(person) => person.admin,
+        }
+    }
+
+    /// The owner of a chat this caller starts.
+    pub fn owner(&self) -> Option<&str> {
+        match self {
+            Self::Everyone | Self::Operator => None,
+            Self::Person(person) => Some(&person.id),
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Everyone | Self::Operator => None,
+            Self::Person(person) => Some(&person.name),
+        }
+    }
+
+    /// Whether a chat of `owner` is this caller's to see. A chat nobody owns
+    /// is from before `[keycloak]`, or the operator's.
+    pub fn may_open(&self, owner: Option<&str>) -> bool {
+        match (self, owner) {
+            (Self::Everyone, _) => true,
+            (_, None) => self.is_admin(),
+            (_, Some(owner)) => self.owner() == Some(owner),
+        }
+    }
+}
+
+/// What a user who is not an admin may ask for.
+fn user_may(method: &Method, path: &str) -> bool {
+    if !path.starts_with("/api/") {
+        return true;
+    }
+    path == "/api/sessions"
+        || path.starts_with("/api/sessions/")
+        || path.starts_with("/api/diagrams/")
+        || matches!(
+            path,
+            "/api/sign-out" | "/api/transcriptions" | "/api/speech" | "/api/asset-version"
+        )
+        || (path == "/api/props" && matches!(*method, Method::GET | Method::HEAD))
+}
+
+/// The chat `path` is about, as it stands there.
+fn chat_of(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/api/sessions/")?.split('/').next()?;
+    (id != "import").then_some(id)
 }
 
 /// The names one listener answers to.
@@ -172,24 +262,59 @@ enum Refused {
 impl Access {
     pub fn new(
         password: Option<String>,
+        keycloak: Option<crate::config::KeycloakConfiguration>,
         key: [u8; 32],
         allowed_hosts: &[String],
         port: u16,
         secure: bool,
     ) -> Self {
+        let mut allowed_hosts = allowed_hosts.to_vec();
+        allowed_hosts.extend(
+            keycloak
+                .as_ref()
+                .and_then(|k| k.console_host())
+                .map(str::to_string),
+        );
         Self {
             password,
+            keycloak: keycloak.map(Keycloak::new),
             key,
-            hosts: Hosts::new(crate::config::WEB_SECTION, allowed_hosts),
+            hosts: Hosts::new(crate::config::WEB_SECTION, &allowed_hosts),
             cookie: format!("orangu_console_{port}"),
             secure,
             failures: Mutex::default(),
         }
     }
 
-    /// Whether the console asks for a password.
-    pub fn has_password(&self) -> bool {
-        self.password.is_some()
+    /// Whether the console asks who is there.
+    pub fn asks(&self) -> bool {
+        self.password.is_some() || self.keycloak.is_some()
+    }
+
+    /// What the signature of a Keycloak session covers in place of a
+    /// password: a change to the section ends every session.
+    fn keycloak_credential(&self) -> Option<String> {
+        self.keycloak
+            .as_ref()
+            .map(|keycloak| format!("keycloak {:?}", keycloak.config))
+    }
+
+    fn person_session(&self, person: &Person, expires: u64) -> Option<String> {
+        let person = URL_SAFE_NO_PAD.encode(serde_json::to_vec(person).ok()?);
+        let session = format!("{expires}.{person}");
+        let signature = self
+            .signature(&self.keycloak_credential()?, &session)
+            .finalize()
+            .into_bytes();
+        Some(format!("{session}.{}", hex(&signature)))
+    }
+
+    fn person_of(&self, value: &str, now: u64) -> Option<Person> {
+        if !self.session_valid(&self.keycloak_credential()?, value, now) {
+            return None;
+        }
+        let person = value.split('.').nth(1)?;
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(person).ok()?).ok()
     }
 
     fn signature(&self, password: &str, session: &str) -> Hmac<Sha256> {
@@ -226,19 +351,22 @@ impl Access {
                 .is_some_and(|expires| now < expires)
     }
 
-    /// Whether the request carries a session, or needs none.
-    fn signed_in(&self, headers: &HeaderMap) -> bool {
-        let Some(password) = self.password.as_deref() else {
-            return true;
-        };
-        headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .filter(|(name, _)| *name == self.cookie)
-            .any(|(_, value)| self.session_valid(password, value, unix_now()))
+    /// Whose session the request carries; `None` when it needs one.
+    fn caller(&self, headers: &HeaderMap) -> Option<Caller> {
+        if !self.asks() {
+            return Some(Caller::Everyone);
+        }
+        let now = unix_now();
+        cookies(headers, &self.cookie).find_map(|value| {
+            let password = self.password.as_deref();
+            if password.is_some_and(|password| self.session_valid(password, value, now)) {
+                return Some(match self.keycloak {
+                    Some(_) => Caller::Operator,
+                    None => Caller::Everyone,
+                });
+            }
+            self.person_of(value, now).map(Caller::Person)
+        })
     }
 
     /// Checks one attempt from `peer`, counting it when it is wrong. The
@@ -297,13 +425,47 @@ impl Access {
     /// it. `Lax` rather than `Strict`, so that following a link to the
     /// console from another page arrives signed in; what another page may
     /// *do* here is `Origin`'s to decide.
-    fn set_cookie(&self, value: &str, max_age: u64) -> String {
+    fn set_cookie(&self, value: &str, max_age: u64, secure: bool) -> String {
         format!(
             "{}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{}",
             self.cookie,
-            if self.secure { "; Secure" } else { "" }
+            if secure { "; Secure" } else { "" }
         )
     }
+
+    /// Whether the page that sent `headers` came over TLS. A browser drops a
+    /// `Secure` cookie set over plain HTTP.
+    fn page_secure(&self, headers: &HeaderMap) -> bool {
+        self.secure
+            || headers
+                .get(header::ORIGIN)
+                .is_some_and(|origin| origin.as_bytes().starts_with(b"https://"))
+    }
+
+    fn console_url(&self) -> Option<&str> {
+        self.keycloak.as_ref()?.config.console_url.as_deref()
+    }
+
+    /// As [`Self::page_secure`], for the sign-in through Keycloak, which
+    /// happens at `console_url`.
+    fn flow_secure(&self) -> bool {
+        self.secure
+            || self
+                .console_url()
+                .is_some_and(|url| url.starts_with("https://"))
+    }
+}
+
+/// The values of the cookies called `name`.
+fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(move |(found, _)| *found == name)
+        .map(|(_, value)| value)
 }
 
 /// One client per address — per /64 on IPv6, which is what one machine is
@@ -370,6 +532,8 @@ pub fn protect(router: Router, access: Arc<Access>) -> Router {
             Router::new()
                 .route("/api/sign-in", post(sign_in))
                 .route("/api/sign-out", post(sign_out))
+                .route(FLOW_PATH, get(keycloak_start))
+                .route(CALLBACK_PATH, get(keycloak_callback))
                 .with_state(access.clone()),
         )
         .layer(axum::middleware::from_fn_with_state(access, guard))
@@ -408,7 +572,11 @@ fn bad_host() -> Response {
 /// What the sign-in page itself needs. Everything else needs a session,
 /// a route nobody thought about included.
 fn open_path(path: &str) -> bool {
-    path.starts_with("/static/") || matches!(path, "/manifest.webmanifest" | "/api/sign-in")
+    path.starts_with("/static/")
+        || matches!(
+            path,
+            "/manifest.webmanifest" | "/api/sign-in" | FLOW_PATH | CALLBACK_PATH
+        )
 }
 
 async fn guard(State(access): State<Arc<Access>>, request: Request, next: Next) -> Response {
@@ -428,7 +596,7 @@ async fn guard(State(access): State<Arc<Access>>, request: Request, next: Next) 
     response
 }
 
-async fn check(access: &Access, request: Request, next: Next) -> Response {
+async fn check(access: &Access, mut request: Request, next: Next) -> Response {
     let headers = request.headers();
     let Some(host) = requested_host(&request).flatten() else {
         return (StatusCode::BAD_REQUEST, "the request names no valid Host\n").into_response();
@@ -449,7 +617,24 @@ async fn check(access: &Access, request: Request, next: Next) -> Response {
             .into_response();
     }
     let path = request.uri().path();
-    if open_path(path) || access.signed_in(headers) {
+    if open_path(path) {
+        return next.run(request).await;
+    }
+    if let Some(caller) = access.caller(headers) {
+        if !caller.is_admin() && !user_may(request.method(), path) {
+            return (
+                StatusCode::FORBIDDEN,
+                "this takes an admin of the console\n",
+            )
+                .into_response();
+        }
+        if caller != Caller::Everyone
+            && let Some(id) = chat_of(path)
+            && !sessions::owner(id).is_ok_and(|owner| caller.may_open(owner.as_deref()))
+        {
+            return (StatusCode::NOT_FOUND, "there is no such chat\n").into_response();
+        }
+        request.extensions_mut().insert(caller);
         return next.run(request).await;
     }
     let refusal = [
@@ -457,7 +642,12 @@ async fn check(access: &Access, request: Request, next: Next) -> Response {
         (header::CACHE_CONTROL.as_str(), "no-store"),
     ];
     if path == "/" && matches!(*request.method(), Method::GET | Method::HEAD) {
-        return (StatusCode::UNAUTHORIZED, refusal, Html(SIGN_IN_HTML)).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            refusal,
+            Html(sign_in_page(access, "")),
+        )
+            .into_response();
     }
     (
         StatusCode::UNAUTHORIZED,
@@ -465,6 +655,19 @@ async fn check(access: &Access, request: Request, next: Next) -> Response {
         "sign in to the console\n",
     )
         .into_response()
+}
+
+fn sign_in_page(access: &Access, error: &str) -> String {
+    SIGN_IN_HTML
+        .replace(
+            "{{PASSWORD_HIDDEN}}",
+            hidden_unless(access.password.is_some()),
+        )
+        .replace(
+            "{{KEYCLOAK_HIDDEN}}",
+            hidden_unless(access.keycloak.is_some()),
+        )
+        .replace("{{ERROR}}", &html_escape(error))
 }
 
 #[derive(Deserialize)]
@@ -475,20 +678,25 @@ struct SignIn {
 async fn sign_in(
     State(access): State<Arc<Access>>,
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(request): Json<SignIn>,
 ) -> Response {
     let peer = peer.map(|peer| peer.0.0.ip());
     match access.check_password(peer, &request.password, Instant::now()) {
         Ok(()) => {
             let Some(password) = access.password.as_deref() else {
-                return StatusCode::NO_CONTENT.into_response();
+                return match access.keycloak {
+                    Some(_) => (StatusCode::NOT_FOUND, "This console takes no password."),
+                    None => (StatusCode::NO_CONTENT, ""),
+                }
+                .into_response();
             };
             let session = access.new_session(password, unix_now() + SESSION_SECONDS);
             (
                 StatusCode::NO_CONTENT,
                 [(
                     header::SET_COOKIE,
-                    access.set_cookie(&session, SESSION_SECONDS),
+                    access.set_cookie(&session, SESSION_SECONDS, access.page_secure(&headers)),
                 )],
             )
                 .into_response()
@@ -512,12 +720,195 @@ async fn sign_in(
     }
 }
 
-async fn sign_out(State(access): State<Arc<Access>>) -> Response {
-    (
-        StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, access.set_cookie("", 0))],
-    )
-        .into_response()
+/// Ends the session here. For someone who came through Keycloak the answer
+/// names the page that ends the one there.
+async fn sign_out(
+    State(access): State<Arc<Access>>,
+    Extension(caller): Extension<Caller>,
+    request: Request,
+) -> Response {
+    let secure = access.page_secure(request.headers());
+    let cleared = [(header::SET_COOKIE, access.set_cookie("", 0, secure))];
+    if let (Caller::Person(_), Some(keycloak)) = (caller, &access.keycloak)
+        && let Some(home) = access.address(&request)
+    {
+        match keycloak.sign_out_url(&format!("{home}/")).await {
+            Ok(Some(url)) => {
+                return (cleared, Json(serde_json::json!({ "url": url }))).into_response();
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("orangu-server: Keycloak sign-out: {err:#}"),
+        }
+    }
+    (StatusCode::NO_CONTENT, cleared).into_response()
+}
+
+impl Access {
+    /// The console's address as the browser that sent `request` sees it.
+    fn address(&self, request: &Request) -> Option<String> {
+        if let Some(url) = self.console_url() {
+            return Some(url.to_string());
+        }
+        let scheme = if self.secure { "https" } else { "http" };
+        let host = requested_host(request).flatten()?;
+        Some(format!("{scheme}://{host}"))
+    }
+
+    fn flow_cookie(&self, value: &str, max_age: u64) -> String {
+        format!(
+            "{}_flow={value}; Path={FLOW_PATH}; Max-Age={max_age}; HttpOnly; SameSite=Lax{}",
+            self.cookie,
+            if self.flow_secure() { "; Secure" } else { "" }
+        )
+    }
+
+    /// The flow cookie holds secrets, so it is encrypted, with a key of its
+    /// own.
+    fn flow_key(&self) -> [u8; 32] {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC takes a key of any length");
+        mac.update(FLOW_PURPOSE.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
+    fn seal_flow(&self, flow: &Flow) -> Result<String> {
+        secrets::encrypt(
+            &self.flow_key(),
+            FLOW_PURPOSE,
+            &serde_json::to_string(flow)?,
+        )
+    }
+
+    /// The sign-in `state` belongs to, when this browser started it.
+    fn open_flow(&self, headers: &HeaderMap, state: &str, now: u64) -> Option<Flow> {
+        let name = format!("{}_flow", self.cookie);
+        cookies(headers, &name)
+            .filter_map(|value| secrets::decrypt(&self.flow_key(), FLOW_PURPOSE, value))
+            .filter_map(|flow| serde_json::from_str::<Flow>(&flow).ok())
+            .find(|flow| {
+                now < flow.expires
+                    && crate::http::constant_time_eq(flow.state.as_bytes(), state.as_bytes())
+            })
+    }
+
+    /// The sign-in page again, saying what went wrong.
+    fn refused(&self, status: StatusCode, error: &str) -> Response {
+        (
+            status,
+            [
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (header::SET_COOKIE, self.flow_cookie("", 0)),
+            ],
+            Html(sign_in_page(self, error)),
+        )
+            .into_response()
+    }
+}
+
+/// Sends the browser on, storing `cookies`.
+fn go_to(url: &str, cookies: &[String]) -> Response {
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(url) = HeaderValue::from_str(url) {
+        headers.insert(header::LOCATION, url);
+    }
+    for cookie in cookies {
+        if let Ok(cookie) = HeaderValue::from_str(cookie) {
+            headers.append(header::SET_COOKIE, cookie);
+        }
+    }
+    response
+}
+
+const KEYCLOAK_FAILED: &str =
+    "Signing in through Keycloak did not work. The server's log says why.";
+
+async fn keycloak_start(State(access): State<Arc<Access>>, request: Request) -> Response {
+    let Some(keycloak) = &access.keycloak else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(home) = access.address(&request) else {
+        return bad_host();
+    };
+    // The flow cookie has to be set where Keycloak sends the browser back.
+    if let Some(url) = access.console_url()
+        && request.uri().query() != Some(FLOW_MOVED)
+        && !requested_host(&request)
+            .flatten()
+            .is_some_and(|host| url.split_once("://").is_some_and(|(_, at)| host == at))
+    {
+        return go_to(&format!("{url}{FLOW_PATH}?{FLOW_MOVED}"), &[]);
+    }
+    let started = keycloak
+        .start(format!("{home}{CALLBACK_PATH}"), unix_now() + FLOW_SECONDS)
+        .await
+        .and_then(|(url, flow)| Ok((url, access.seal_flow(&flow)?)));
+    match started {
+        Ok((url, flow)) => go_to(&url, &[access.flow_cookie(&flow, FLOW_SECONDS)]),
+        Err(err) => {
+            log::warn!("orangu-server: Keycloak sign-in: {err:#}");
+            access.refused(StatusCode::BAD_GATEWAY, KEYCLOAK_FAILED)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Callback {
+    #[serde(default)]
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+async fn keycloak_callback(
+    State(access): State<Arc<Access>>,
+    Query(callback): Query<Callback>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(keycloak) = &access.keycloak else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let now = unix_now();
+    let Some(flow) = access.open_flow(&headers, &callback.state, now) else {
+        return access.refused(
+            StatusCode::BAD_REQUEST,
+            "This sign-in has expired or was started elsewhere. Try again.",
+        );
+    };
+    let Some(code) = callback.code else {
+        log::warn!(
+            "orangu-server: Keycloak refused a sign-in: {:?}",
+            callback.error.unwrap_or_default()
+        );
+        return access.refused(StatusCode::UNAUTHORIZED, "Keycloak did not sign you in.");
+    };
+    match keycloak.finish(&flow, &code, now).await {
+        Ok(person) => {
+            let Some(session) = access.person_session(&person, now + KEYCLOAK_SESSION_SECONDS)
+            else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            go_to(
+                "/",
+                &[
+                    access.set_cookie(&session, KEYCLOAK_SESSION_SECONDS, access.flow_secure()),
+                    access.flow_cookie("", 0),
+                ],
+            )
+        }
+        Err(Failure::NotAllowed(name)) => {
+            log::warn!("orangu-server: {name:?} lacks the role this console takes");
+            access.refused(
+                StatusCode::FORBIDDEN,
+                &format!("{name} may not use this console."),
+            )
+        }
+        Err(Failure::Broken(err)) => {
+            log::warn!("orangu-server: Keycloak sign-in: {err:#}");
+            access.refused(StatusCode::BAD_GATEWAY, KEYCLOAK_FAILED)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +919,7 @@ mod tests {
     fn access(password: Option<&str>) -> Access {
         let mut access = Access::new(
             password.map(str::to_string),
+            None,
             [7; 32],
             &["Console.Example.com".to_string()],
             8200,
@@ -740,6 +1132,332 @@ mod tests {
         assert!(cookie.contains("Max-Age=0"), "{cookie}");
     }
 
+    fn person(admin: bool) -> Person {
+        Person {
+            id: "u-1".to_string(),
+            name: "Ada".to_string(),
+            admin,
+        }
+    }
+
+    fn with_keycloak(password: Option<&str>, url: &str) -> Access {
+        let config = super::super::keycloak::tests::config(url);
+        Access::new(
+            password.map(str::to_string),
+            Some(config),
+            [7; 32],
+            &[],
+            8200,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_keycloak_session_says_whose_it_is_until_the_settings_change() {
+        let access = with_keycloak(Some("secret"), "https://sso.example.com");
+        let session = access.person_session(&person(false), 1_000).unwrap();
+        assert_eq!(access.person_of(&session, 999), Some(person(false)));
+        assert_eq!(access.person_of(&session, 1_000), None);
+        // Neither kind of session passes for the other.
+        assert!(!access.session_valid("secret", &session, 999));
+        assert_eq!(
+            access.person_of(&access.new_session("secret", 1_000), 999),
+            None
+        );
+
+        let admin = access.person_session(&person(true), 1_000).unwrap();
+        let (payload, _) = admin.rsplit_once('.').unwrap();
+        let (_, signature) = session.rsplit_once('.').unwrap();
+        assert_eq!(
+            access.person_of(&format!("{payload}.{signature}"), 999),
+            None
+        );
+
+        let mut stricter = with_keycloak(None, "https://sso.example.com");
+        stricter.keycloak.as_mut().unwrap().config.role = Some("vip".to_string());
+        assert_eq!(stricter.person_of(&session, 999), None);
+    }
+
+    #[test]
+    fn a_user_gets_chats_and_nothing_that_changes_the_server() {
+        for (method, path) in [
+            (Method::GET, "/"),
+            (Method::DELETE, "/api/sessions"),
+            (Method::POST, "/api/sessions/import"),
+            (Method::GET, "/api/props"),
+            (Method::POST, "/api/speech"),
+            (Method::POST, "/api/sign-out"),
+        ] {
+            assert!(user_may(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::POST, "/api/props"),
+            (Method::GET, "/api/models"),
+            (Method::POST, "/api/models/select"),
+            (Method::POST, "/api/models/download"),
+            (Method::PUT, "/api/mcps"),
+            (Method::GET, "/api/mcps/files"),
+            (Method::GET, "/api/system-report"),
+            (Method::GET, "/api/workers"),
+            (Method::GET, "/api/a-route-added-later"),
+        ] {
+            assert!(!user_may(&method, path), "{method} {path}");
+        }
+    }
+
+    /// A stand-in Keycloak whose token endpoint takes the code `good` once
+    /// its PKCE verifier matches, and grants `roles`.
+    async fn fake_keycloak(roles: &'static [&'static str]) -> String {
+        use serde_json::{Value, json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = format!("{url}/realms/orangu");
+        let endpoints = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/auth"),
+            "token_endpoint": format!("{issuer}/token"),
+            "end_session_endpoint": format!("{issuer}/logout"),
+        });
+        // The code is the challenge and the nonce, as no browser is here to
+        // tell this server of them.
+        let token = move |body: String| {
+            let issuer = issuer.clone();
+            async move {
+                let form = reqwest::Url::parse(&format!("http://form/?{body}")).unwrap();
+                let form: HashMap<String, String> = form.query_pairs().into_owned().collect();
+                let (challenge, nonce) = form["code"].split_once('~').unwrap_or_default();
+                let proof =
+                    URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
+                if proof != challenge || form["client_secret"] != "s3cret & more" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "invalid_grant"})),
+                    );
+                }
+                let jwt =
+                    |claims: Value| format!("e30.{}.x", URL_SAFE_NO_PAD.encode(claims.to_string()));
+                let id = json!({
+                    "iss": issuer, "aud": "console", "azp": "console", "sub": "u-1",
+                    "name": "Ada <b>", "nonce": nonce, "exp": unix_now() + 60,
+                });
+                let access = json!({"realm_access": {"roles": roles}});
+                (
+                    StatusCode::OK,
+                    Json(json!({"id_token": jwt(id), "access_token": jwt(access)})),
+                )
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/realms/orangu/.well-known/openid-configuration",
+                get(async move || Json(endpoints.clone())),
+            )
+            .route("/realms/orangu/token", post(token));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    fn browser() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    fn stored_cookies(response: &reqwest::Response) -> String {
+        response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|c| c.to_str().ok()?.split(';').next())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Starts a sign-in: its cookie, the state, and a code Keycloak takes.
+    async fn started(url: &str) -> (String, String, String) {
+        let start = browser()
+            .get(format!("{url}{FLOW_PATH}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), 303);
+        let to = reqwest::Url::parse(start.headers()["location"].to_str().unwrap()).unwrap();
+        let query: HashMap<String, String> = to.query_pairs().into_owned().collect();
+        assert_eq!(query["redirect_uri"], format!("{url}{CALLBACK_PATH}"));
+        assert_eq!(query["code_challenge_method"], "S256");
+        let code = format!("{}~{}", query["code_challenge"], query["nonce"]);
+        (stored_cookies(&start), query["state"].clone(), code)
+    }
+
+    async fn called_back(url: &str, cookie: &str, state: &str, code: &str) -> reqwest::Response {
+        browser()
+            .get(format!("{url}{CALLBACK_PATH}?state={state}&code={code}"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_keycloak_user_signs_in_and_out() {
+        let url = serve(with_keycloak(None, &fake_keycloak(&["user"]).await)).await;
+        let page = browser()
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(page.contains(FLOW_PATH));
+
+        let (cookie, state, code) = started(&url).await;
+        let done = called_back(&url, &cookie, &state, &code).await;
+        assert_eq!(done.status(), 303);
+        assert_eq!(done.headers()["location"], "/");
+        let session = stored_cookies(&done);
+
+        let send = |method: Method, path: &str| {
+            browser()
+                .request(method, format!("{url}{path}"))
+                .header("cookie", &session)
+                .send()
+        };
+        assert_eq!(send(Method::GET, "/").await.unwrap().status(), 200);
+        assert_eq!(
+            send(Method::GET, "/api/sessions").await.unwrap().status(),
+            200
+        );
+        assert_eq!(
+            send(Method::GET, "/api/models").await.unwrap().status(),
+            403
+        );
+        for chat in ["00000000-0000-4000-8000-000000000000", "nonsense", ""] {
+            let path = format!("/api/sessions/{chat}");
+            assert_eq!(
+                send(Method::GET, &path).await.unwrap().status(),
+                404,
+                "{chat}"
+            );
+        }
+
+        let out = send(Method::POST, "/api/sign-out").await.unwrap();
+        assert_eq!(out.status(), 200);
+        assert!(stored_cookies(&out).ends_with('='));
+        let next: serde_json::Value = out.json().await.unwrap();
+        assert!(
+            next["url"]
+                .as_str()
+                .unwrap()
+                .contains("/realms/orangu/logout?client_id=console")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_callback_this_browser_did_not_start_is_refused() {
+        let url = serve(with_keycloak(None, &fake_keycloak(&["user"]).await)).await;
+        let (cookie, state, code) = started(&url).await;
+        let (_, other_state, other_code) = started(&url).await;
+        for (cookie, state, code, status) in [
+            ("", &state, &code, 400),
+            (cookie.as_str(), &other_state, &code, 400),
+            (cookie.as_str(), &state, &other_code, 502),
+        ] {
+            let refused = called_back(&url, cookie, state, code).await;
+            assert_eq!(refused.status(), status);
+            assert_eq!(stored_cookies(&refused), "orangu_console_8200_flow=");
+        }
+        let cancelled = browser()
+            .get(format!(
+                "{url}{CALLBACK_PATH}?state={state}&error=access_denied"
+            ))
+            .header("cookie", &cookie)
+            .send();
+        assert_eq!(cancelled.await.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_user_without_the_role_is_told_so() {
+        let url = serve(with_keycloak(None, &fake_keycloak(&["other"]).await)).await;
+        let (cookie, state, code) = started(&url).await;
+        let refused = called_back(&url, &cookie, &state, &code).await;
+        assert_eq!(refused.status(), 403);
+        let page = refused.text().await.unwrap();
+        assert!(
+            page.contains("Ada &lt;b&gt; may not use this console."),
+            "{page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_password_still_works_when_keycloak_is_down() {
+        let url = serve(with_keycloak(Some("secret"), "http://127.0.0.1:9")).await;
+        let start = browser().get(format!("{url}{FLOW_PATH}")).send();
+        assert_eq!(start.await.unwrap().status(), 502);
+        let right = browser()
+            .post(format!("{url}/api/sign-in"))
+            .json(&serde_json::json!({ "password": "secret" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(right.status(), 204);
+        let models = browser()
+            .get(format!("{url}/api/models"))
+            .header("cookie", stored_cookies(&right))
+            .send();
+        // Past the guard; the stand-in console has no such route.
+        assert_eq!(models.await.unwrap().status(), 404);
+    }
+
+    #[tokio::test]
+    async fn with_a_console_url_keycloak_is_reached_from_there() {
+        let mut access = with_keycloak(Some("secret"), &fake_keycloak(&["user"]).await);
+        let config = &mut access.keycloak.as_mut().unwrap().config;
+        config.console_url = Some("https://console.example.com".to_string());
+        access.hosts.allowed_hosts = vec!["console.example.com".to_string()];
+        let url = serve(access).await;
+        let start = |path: String, host: Option<&'static str>| {
+            let request = browser().get(format!("{url}{path}"));
+            match host {
+                Some(host) => request.header("host", host),
+                None => request,
+            }
+            .send()
+        };
+
+        let moved = start(FLOW_PATH.to_string(), None).await.unwrap();
+        assert_eq!(moved.status(), 303);
+        assert_eq!(
+            moved.headers()["location"],
+            format!("https://console.example.com{FLOW_PATH}?{FLOW_MOVED}")
+        );
+        assert_eq!(stored_cookies(&moved), "");
+
+        // There, and behind a proxy that rewrites `Host`.
+        for (path, host) in [
+            (FLOW_PATH.to_string(), Some("Console.example.com")),
+            (format!("{FLOW_PATH}?{FLOW_MOVED}"), None),
+        ] {
+            let started = start(path, host).await.unwrap();
+            let to = started.headers()["location"].to_str().unwrap();
+            assert!(to.contains("/realms/orangu/auth?"), "{to}");
+            let cookie = started.headers()["set-cookie"].to_str().unwrap();
+            assert!(cookie.ends_with("; Secure"), "{cookie}");
+        }
+
+        let direct = browser()
+            .post(format!("{url}/api/sign-in"))
+            .header("origin", &url)
+            .json(&serde_json::json!({ "password": "secret" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(direct.status(), 204);
+        let cookie = direct.headers()["set-cookie"].to_str().unwrap();
+        assert!(!cookie.contains("Secure"), "{cookie}");
+    }
+
     #[tokio::test]
     async fn an_open_console_still_refuses_other_sites() {
         let url = serve(access(None)).await;
@@ -801,8 +1519,15 @@ mod tests {
     #[test]
     fn the_cookie_is_secure_over_tls() {
         let mut access = access(Some("secret"));
-        assert!(!access.set_cookie("x", 1).contains("Secure"));
+        let page = |origin: &'static str| {
+            HeaderMap::from_iter([(header::ORIGIN, HeaderValue::from_static(origin))])
+        };
+        assert!(!access.page_secure(&HeaderMap::new()));
+        assert!(!access.page_secure(&page("http://192.168.1.5:8200")));
+        assert!(access.page_secure(&page("https://console.example.com")));
         access.secure = true;
-        assert!(access.set_cookie("x", 1).contains("; Secure"));
+        assert!(access.page_secure(&HeaderMap::new()));
+        assert!(!access.set_cookie("x", 1, false).contains("Secure"));
+        assert!(access.set_cookie("x", 1, true).contains("; Secure"));
     }
 }

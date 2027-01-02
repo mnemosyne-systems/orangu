@@ -2727,7 +2727,10 @@ img.plantuml-dark {
 }
 
 #open-notice[hidden],
-#sign-out-btn[hidden] {
+#sign-out-btn[hidden],
+#sign-in-form [hidden],
+body[data-limited] #settings-nav .settings-tab:not([data-pane="chat"], [data-pane="audio"]),
+body[data-limited] #audio-form {
   display: none;
 }
 
@@ -2831,7 +2834,8 @@ img.plantuml-dark {
   font-size: 13px;
 }
 
-#sign-in-btn {
+#sign-in-btn,
+#sign-in-keycloak {
   min-height: 44px;
   background: var(--brand-text);
   border: 1px solid var(--brand-border);
@@ -2840,6 +2844,13 @@ img.plantuml-dark {
   font: inherit;
   font-weight: 600;
   cursor: pointer;
+}
+
+#sign-in-keycloak {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
 }
 
 #sign-in-btn:disabled {

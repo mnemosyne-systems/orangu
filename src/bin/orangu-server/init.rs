@@ -16,11 +16,11 @@
 //! Interactive `--init` flow that writes `~/.orangu/orangu-server.conf`.
 
 use crate::config::{
-    BUNDLED_HOST, DEFAULT_DRAFT_TOKENS, DEFAULT_READ_SIZE, HOST_ALL, HOST_ALL_ALIAS, KvCache,
-    PROMETHEUS_SECTION, Role, WEB_SECTION, WORKERS_SECTION, WebAccess, default_delete,
-    default_download, default_host, default_npu_cache_gb, default_npu_precompile, default_port,
-    default_prometheus_port, default_reexec, default_web_port, default_workers_port,
-    is_public_host,
+    BUNDLED_HOST, DEFAULT_DRAFT_TOKENS, DEFAULT_READ_SIZE, HOST_ALL, HOST_ALL_ALIAS,
+    KEYCLOAK_SECTION, KeycloakConfiguration, KvCache, PROMETHEUS_SECTION, Role, WEB_SECTION,
+    WORKERS_SECTION, WebAccess, default_delete, default_download, default_host,
+    default_npu_cache_gb, default_npu_precompile, default_port, default_prometheus_port,
+    default_reexec, default_web_port, default_workers_port, is_public_host,
 };
 use crate::workers::protocol::ActivationFormat;
 use anyhow::{Context, Result, anyhow};
@@ -288,6 +288,9 @@ pub fn run_init() -> Result<()> {
             ));
         }
         contents.push_str(&render_web_access(access));
+        if let Some(keycloak) = &access.keycloak {
+            contents.push_str(&render_keycloak(keycloak));
+        }
     }
     if let Some((metrics_host, metrics_port, allow_open, allowed_hosts)) = &metrics {
         contents.push_str(&format!(
@@ -1886,7 +1889,13 @@ impl WorkersAnswers {
 /// console takes when it has no password of its own, already answers that.
 fn prompt_web_access(host: &str, has_api_key: bool) -> Result<WebAccess> {
     let mut access = WebAccess::default();
-    if !is_public_host(host) {
+    if prompt_bool("Sign in with Keycloak", false)? {
+        access.keycloak = Some(prompt_keycloak()?);
+        access.password = Some(prompt_line(
+            "password (blank = Keycloak only; one still works when Keycloak is down)",
+            "",
+        )?);
+    } else if !is_public_host(host) {
         let label = match has_api_key {
             true => "password (blank = the api_key)",
             false => "password (blank = none, only this machine can connect)",
@@ -1917,6 +1926,63 @@ fn prompt_web_access(host: &str, has_api_key: bool) -> Result<WebAccess> {
         .filter(|p| !p.is_empty());
     access.allowed_hosts = prompt_allowed_hosts(WEB_SECTION)?;
     Ok(access)
+}
+
+/// Asks for the `[keycloak]` keys until they are ones the loader accepts.
+fn prompt_keycloak() -> Result<KeycloakConfiguration> {
+    loop {
+        let mut answers = std::collections::HashMap::new();
+        for (key, label) in [
+            ("url", "url (Keycloak's address, https://…)"),
+            ("realm", "realm"),
+            ("client_id", "client_id"),
+        ] {
+            answers.insert(key.to_string(), prompt_required(label)?);
+        }
+        for (key, label) in [
+            ("client_secret", "client_secret (blank = a public client)"),
+            ("role", "role (needed to sign in; blank = the whole realm)"),
+            (
+                "admin_role",
+                "admin_role (needed to change models and settings; blank = nobody)",
+            ),
+            (
+                "console_url",
+                "console_url (the console's address behind a proxy; blank = as requested)",
+            ),
+        ] {
+            answers.insert(key.to_string(), prompt_line(label, "")?);
+        }
+        let secret = answers["client_secret"].clone();
+        match KeycloakConfiguration::parse(&answers) {
+            // Not the environment's, which is not to be written down.
+            Ok(keycloak) => {
+                return Ok(KeycloakConfiguration {
+                    client_secret: Some(secret).filter(|s| !s.is_empty()),
+                    ..keycloak
+                });
+            }
+            Err(error) => println!("{error}"),
+        }
+    }
+}
+
+fn render_keycloak(keycloak: &KeycloakConfiguration) -> String {
+    let mut section = format!(
+        "\n[{KEYCLOAK_SECTION}]\nurl = {}\nrealm = {}\nclient_id = {}\n",
+        keycloak.url, keycloak.realm, keycloak.client_id
+    );
+    for (key, value) in [
+        ("client_secret", &keycloak.client_secret),
+        ("role", &keycloak.role),
+        ("admin_role", &keycloak.admin_role),
+        ("console_url", &keycloak.console_url),
+    ] {
+        if let Some(value) = value {
+            section.push_str(&format!("{key} = {value}\n"));
+        }
+    }
+    section
 }
 
 /// Asks which names, besides addresses and this machine's own, `section`'s
@@ -2048,6 +2114,7 @@ mod tests {
             password: Some("open sesame".to_string()),
             allow_open: true,
             allowed_hosts: vec!["a.example.com".to_string(), "box".to_string()],
+            keycloak: None,
         };
         let sections = orangu::config::parse_ini_sections(&format!(
             "[{WEB_SECTION}]\n{}",
@@ -2065,6 +2132,28 @@ mod tests {
             access.allowed_hosts
         );
     }
+
+    #[test]
+    fn the_keycloak_section_round_trips() {
+        let mut keycloak = KeycloakConfiguration {
+            url: "https://sso.example.com".to_string(),
+            realm: "orangu".to_string(),
+            client_id: "console".to_string(),
+            client_secret: None,
+            role: Some("user".to_string()),
+            admin_role: Some("boss".to_string()),
+            console_url: Some("https://console.example.com".to_string()),
+        };
+        for role in [Some("user".to_string()), None] {
+            keycloak.role = role;
+            let sections = orangu::config::parse_ini_sections(&render_keycloak(&keycloak)).unwrap();
+            assert_eq!(
+                KeycloakConfiguration::parse(&sections[KEYCLOAK_SECTION]).unwrap(),
+                keycloak
+            );
+        }
+    }
+
     use orangu::model_spec::ModelGroup;
 
     fn group(label: &str) -> ModelGroup {

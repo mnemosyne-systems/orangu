@@ -34,6 +34,7 @@ The newest `orangu-server` under `target` is tested, or the one named by
 | | |
 |---|---|
 | `tests/sign-in.spec.js` | The password, sign-out, and what is closed without it |
+| `tests/keycloak.spec.js` | Signing in through Keycloak, whose chats are whose, and what takes an admin |
 | `tests/chat.spec.js` | Asking, stopping, editing, regenerating, statistics, failures |
 | `tests/history.spec.js` | Reopening, searching, renaming, branching and deleting chats |
 | `tests/answers.spec.js` | Markdown, code, math, diagrams, copying, saving, preview |
@@ -42,6 +43,7 @@ The newest `orangu-server` under `target` is tested, or the one named by
 | `tests/media.spec.js` | Image, video, audio, speech and workers |
 | `tests/page.spec.js` | Theme, keyboard, screen sizes, names for screen readers |
 | `lib/server.js` | Starts one `orangu-server`, with a home directory of its own |
+| `lib/keycloak.js` | A stand-in for Keycloak |
 | `lib/console.js` | The page, as the tests speak of it |
 | `lib/model.js`, `lib/replies.js` | The model, and what it says |
 
