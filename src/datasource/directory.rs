@@ -27,6 +27,7 @@
 //! and a PDF is found by the text it has until then.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
@@ -264,7 +265,7 @@ fn refresh(
             .and_then(|at| now.duration_since(at).ok())
             .is_some_and(|age| age > SETTLED);
         let name: Arc<str> = name_of(root, &path).into();
-        let (key, chunks) = match read(&path, size, cache, files.get(&path), scans) {
+        let (key, chunks) = match read(root, &path, cache, files.get(&path), scans) {
             Ok(read) => read,
             Err(err) => {
                 log::debug!("data source directory: {name} is left out: {err:#}");
@@ -301,19 +302,53 @@ fn name_of(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Opens the file at `path`, a canonical path under `root`. Such a path has no
+/// links in it, so one that is met was put there after the path was resolved,
+/// and may lead anywhere: it is not followed.
+#[cfg(unix)]
+fn open_inside(root: &Path, path: &Path) -> Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    // Not to wait for a writer, should it be a pipe by now.
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let mut at = std::fs::File::open(root)?;
+    for part in path.strip_prefix(root)?.components() {
+        let name = std::ffi::CString::new(part.as_os_str().as_bytes())?;
+        // SAFETY: `name` ends with a NUL and `at` is open.
+        let fd = unsafe { libc::openat(at.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: `fd` was just opened, and nothing else has it.
+        at = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(at)
+}
+
+#[cfg(not(unix))]
+fn open_inside(_root: &Path, path: &Path) -> Result<std::fs::File> {
+    Ok(std::fs::File::open(path)?)
+}
+
 /// A file's cache key and passages: `before`'s when the content is the same,
 /// the cache's when it has them, and the file's own text otherwise.
 fn read(
+    root: &Path,
     path: &Path,
-    size: u64,
     cache: &Path,
     before: Option<&File>,
     scans: Option<&mpsc::Sender<Scan>>,
 ) -> Result<(String, Arc<Vec<Chunk>>)> {
-    if size > MAX_FILE_BYTES {
+    let mut file = open_inside(root, path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("not a file");
+    }
+    if metadata.len() > MAX_FILE_BYTES {
         bail!("larger than {} MiB", MAX_FILE_BYTES >> 20);
     }
-    let bytes = std::fs::read(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let key = key_of(path, &bytes);
     if let Some(before) = before.filter(|b| b.key.trim_end_matches(UNSCANNED) == key) {
         return Ok((before.key.clone(), before.chunks.clone()));
@@ -986,6 +1021,27 @@ mod tests {
         assert!(ask(&source, "walnut password").await.is_empty());
         // A file two names lead to is one file.
         assert_eq!(sources(&ask(&source, "almond").await), ["real/inside.txt"]);
+    }
+
+    /// The state a file or its directory is in when it is swapped between
+    /// being found and being read.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_became_a_link_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.txt"), "password walnut").unwrap();
+        let tree = Tree::new(&[("docs/a.txt", "almond")]);
+        let root = std::fs::canonicalize(tree.root.path()).unwrap();
+        let (docs, path) = (root.join("docs"), root.join("docs/a.txt"));
+        let read = || read(&root, &path, tree.data.path(), None, None);
+        assert_eq!(read().unwrap().1[0].text, "almond");
+        std::fs::remove_file(&path).unwrap();
+        symlink(outside.path().join("a.txt"), &path).unwrap();
+        assert!(read().is_err());
+        std::fs::remove_dir_all(&docs).unwrap();
+        symlink(outside.path(), &docs).unwrap();
+        assert!(read().is_err());
     }
 
     #[tokio::test]
