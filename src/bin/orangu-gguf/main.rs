@@ -88,6 +88,7 @@ mod speed;
 mod spread;
 mod stages;
 mod state;
+mod suggest;
 mod train;
 mod vector;
 mod virtual_model;
@@ -110,6 +111,9 @@ const HELP: &str = "\
 
 Arguments:
 {positionals}
+
+Commands:
+  suggest <MANIFEST>          Suggest model settings from the training data
 
 Options:
   -m,  --model <PATH>          Convert this GGUF file, checkpoint directory or HF repo instead of training
@@ -175,6 +179,7 @@ Options:
     // read and no model to convert — so show what the arguments are rather
     // than a one-line complaint about their absence.
     arg_required_else_help = true,
+    args_conflicts_with_subcommands = true,
     // The options block is written out rather than generated, for one
     // reason: `-ts` and `-cs` are two letters behind a single dash, and an
     // argument parser's flags column has room for one. They are what this
@@ -183,6 +188,9 @@ Options:
     help_template = HELP
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// JSON or YAML manifest describing the model and what to train on.
     #[arg(value_name = "MANIFEST")]
     manifest: Option<PathBuf>,
@@ -397,8 +405,24 @@ fn tune_allocator() {
     }
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Inspect training text and suggest a starting model configuration.
+    Suggest {
+        /// Training manifest in YAML or JSON.
+        manifest: PathBuf,
+        /// Fetch missing sources into the manifest's work directory first.
+        #[arg(long)]
+        fetch: bool,
+    },
+}
+
 fn main() -> Result<()> {
     let args = Args::parse_from(normalize(std::env::args_os()));
+
+    if let Some(Command::Suggest { manifest, fetch }) = &args.command {
+        return suggest::run(manifest, *fetch, suggest_model);
+    }
 
     if args.shell_completions {
         return shell_completions::print("orangu-gguf", &COMPLETION_SCRIPTS);
@@ -661,6 +685,44 @@ fn main() -> Result<()> {
             "nothing to do: pass a manifest to train from, or --model to convert an \
              existing file — orangu-gguf --help lists both"
         ),
+    }
+}
+
+/// Fit the selected corpus profile with the same constraints training uses.
+fn suggest_model(manifest: &Manifest, tokens: u64) -> Result<suggest::Model> {
+    let profile = suggest::profile(tokens);
+    let resolve = |training_size: &str, experts: Option<usize>, mtp: bool, trial: bool| {
+        let mut request = manifest.clone();
+        request.training_size = training_size.to_string();
+        if let Some(experts) = experts {
+            request.moe.experts = request.moe.experts.or(Some(experts));
+        }
+        let (arch, size, _) = shape(&request, request.vocab_size)?;
+        let counts = Config::from_size(arch, &size, request.vocab_size, 0, 8192).counts();
+        Ok::<_, anyhow::Error>(suggest::Model {
+            training_size: training_size.to_string(),
+            parameters: counts.total as u64,
+            active: counts.active as u64,
+            experts: size.experts,
+            used: size.experts_used,
+            width: size.expert_ffn,
+            shared_width: size.shared_ffn,
+            balance: size.aux_coef,
+            mtp,
+            trial,
+            note: None,
+        })
+    };
+    match resolve(profile.size, profile.experts, profile.mtp, profile.trial) {
+        Ok(model) => Ok(model),
+        Err(error) if profile.experts.is_some() => {
+            let mut model = resolve("1b", None, false, false)?;
+            model.note = Some(format!(
+                "Using the 1b preset after custom fit failed: {error}"
+            ));
+            Ok(model)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -2483,6 +2545,59 @@ fn bytes(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggest_has_its_own_manifest_and_opt_in_fetch_flag() {
+        let args = Args::try_parse_from(["orangu-gguf", "suggest", "data.yaml"]).unwrap();
+        assert!(
+            matches!(args.command,Some(Command::Suggest { manifest,fetch:false }) if manifest == Path::new("data.yaml"))
+        );
+        assert!(Args::try_parse_from(["orangu-gguf", "suggest", "data.yaml", "--fetch"]).is_ok());
+        assert!(Args::try_parse_from(["orangu-gguf", "suggest"]).is_err());
+        assert!(
+            Args::try_parse_from(["orangu-gguf", "suggest", "data.yaml", "-m", "model.gguf"])
+                .is_err()
+        );
+        let help = Args::try_parse_from(["orangu-gguf", "suggest", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("--fetch"));
+        use clap::CommandFactory;
+        let mut command = Args::command();
+        command.build();
+        let subcommand = command.find_subcommand("suggest").unwrap();
+        assert!(shell_completions::unoffered(subcommand, &COMPLETION_SCRIPTS).is_empty());
+    }
+
+    #[test]
+    fn suggested_settings_round_trip_through_the_training_resolver() {
+        let manifest =
+            Manifest::parse(r#"{"repositories":[{"url":"data","license":"MIT"}]}"#).unwrap();
+        for (tokens, training_size, mtp) in [(0, "tiny", false), (1_000_000_000, "3B-A1B", true)] {
+            let plan = suggest_model(&manifest, tokens).unwrap();
+            assert_eq!(plan.training_size, training_size);
+            assert_eq!(plan.mtp, mtp);
+            if mtp {
+                assert_eq!(plan.experts, 16);
+            }
+            let mut request = manifest.clone();
+            request.training_size = plan.training_size;
+            request.mtp = plan.mtp;
+            request.moe = moe::Moe {
+                experts: Some(plan.experts),
+                used: Some(plan.used),
+                width: Some(plan.width),
+                shared_width: Some(plan.shared_width),
+                balance: Some(plan.balance),
+            };
+            let (arch, size, _) = shape(&request, request.vocab_size).unwrap();
+            let counts = Config::from_size(arch, &size, request.vocab_size, 0, 8192).counts();
+            assert_eq!(
+                (plan.parameters, plan.active),
+                (counts.total as u64, counts.active as u64)
+            );
+            assert_eq!((plan.experts, plan.used), (size.experts, size.experts_used));
+        }
+    }
 
     #[test]
     fn info_accepts_a_file_without_a_training_manifest() {

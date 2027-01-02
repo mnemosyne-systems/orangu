@@ -139,6 +139,7 @@ pub struct ScanReport {
     pub skipped_extension: usize,
     pub skipped_large: usize,
     pub excluded: usize,
+    pub unreadable: usize,
 }
 
 /// The manifest's `exclude` patterns: those without a `/` matched against a
@@ -546,7 +547,14 @@ pub fn scan(roots: &[Root], exclude: &Exclude) -> (Vec<PathBuf>, ScanReport) {
                         .to_str()
                         .is_some_and(|n| SKIP_DIRS.contains(&n))
             });
-        for entry in walk.filter_map(|e| e.ok()) {
+        for entry in walk {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    report.unreadable += 1;
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -571,7 +579,7 @@ pub fn scan(roots: &[Root], exclude: &Exclude) -> (Vec<PathBuf>, ScanReport) {
                     files.push(entry.into_path());
                 }
                 Ok(_) => report.skipped_large += 1,
-                Err(_) => report.skipped_large += 1,
+                Err(_) => report.unreadable += 1,
             }
         }
     }

@@ -62,6 +62,30 @@ out, whose file name carries the size:
 orangu-server ./my-model-*-BF16.gguf
 ```
 
+## Suggesting a training size
+
+```sh
+orangu-gguf suggest corpus.yaml
+orangu-gguf suggest corpus.yaml --fetch
+```
+
+The advisor reads a training manifest and prints starting settings for
+total and active parameters, MoE and MTP. It estimates one-pass tokens
+from unique decoded text, using four UTF-8 bytes per token.
+
+The default reads local and cached sources. With `offline: true`, it uses
+`<work_dir>/corpus` and any configured cached Wikipedia text, as training
+does. `--fetch` brings sources into the training cache and can download
+substantial data. Missing sources and read errors stop the recommendation.
+Plain text, including large Wikipedia shards, is streamed.
+
+The data-size profiles start with `tiny` or `smoke` for pipeline trials,
+then move to `1b` at roughly 100 million tokens. At a billion tokens the
+advisor tries `3B-A1B` with 16 experts and MTP enabled. The training size
+resolver chooses the concrete shape and honours explicit MoE settings.
+Use the printed YAML settings as an experiment and measure model quality
+on held-out data.
+
 ## Supported formats
 
 Every format `orangu-gguf` reads or writes, in one place. The sections
