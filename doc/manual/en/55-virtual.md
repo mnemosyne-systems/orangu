@@ -471,8 +471,8 @@ At startup the server looks up the tool and its arguments without calling it,
 and refuses to start when the tool needs an argument this section does not set.
 
 **What becomes a passage.** A result that is a list, or an object with a list
-called `results`, `passages`, `documents` or `items`, gives one passage for each
-entry:
+called `results`, `passages`, `documents`, `items` or `result`, gives one passage
+for each entry:
 
 | Passage | The first of these fields the entry has |
 |:---|:---|
@@ -480,9 +480,11 @@ entry:
 | Title | `title`, `name` |
 | Source | `source`, `url`, `uri`, `path`, `id` |
 
-An entry without a text is left out. Any other result gives one passage for each
-of its text parts, whose source is `<server>/<tool>`. The first `limit` passages
-are taken, in the tool's order.
+Numeric IDs are converted to strings. An entry without text is left out.
+If the structured result yields no passages, Orangu reads the tool's content
+parts. A nonempty result list in a text part is kept as plain text if none of
+its entries yield a passage. Plain text uses `<server>/<tool>` as its source.
+The first `limit` passages are taken in the tool's order.
 
 ## prometheus
 
